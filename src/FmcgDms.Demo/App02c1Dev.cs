@@ -64,6 +64,7 @@ internal static class App02c1Dev
         bool d3 = d4 || increment == "App02D3";
         bool d2 = increment == "App02D2";
         bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C4") && D2PeerWitness.Enabled;
+        bool f05LoadWitness = returns && persistent is null && mode == "Verify" && DevF05LoadWitness.Enabled;
         bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
         bool d1 = d3 || d2 || increment == "App02D1";
         if (d1 && mode != "Verify") throw new ArgumentException("D.1 requires Verify mode.");
@@ -289,7 +290,7 @@ internal static class App02c1Dev
             }
             if (d3) apiStart.Environment["App02D2__Enabled"] = "true";
             apiStart.Environment.Remove("App02D2__PeerWitness");
-            if (sharedHttpWitness)
+            if (sharedHttpWitness || f05LoadWitness)
                 apiStart.Environment["App02D2__PeerWitness"] = "true";
             if (field)
             {
@@ -327,14 +328,14 @@ internal static class App02c1Dev
             // diagnostic host uses the fenced programmatic DEV launcher.
             var viteStart = traceProxy
                 ? StartInfo("node", web, Path.Combine(web, "ci", "run-app03-resume-vite.mjs"), portArg)
-                : sharedHttpWitness
+                : (sharedHttpWitness || f05LoadWitness)
                     ? StartInfo("node", web, Path.Combine(web, "ci", "run-dev-http-vite.mjs"), portArg)
                     : StartInfo("node", web, vite, "--host", "127.0.0.1", "--port", portArg, "--strictPort");
             if (d4) viteStart.Environment["NODE_OPTIONS"] = "--dns-result-order=ipv4first";
             viteStart.Environment.Remove("FMCG_APP03_RESUME_PROXY");
             if (traceProxy) viteStart.Environment["FMCG_APP03_RESUME_PROXY"] = "1";
             viteStart.Environment.Remove("FMCG_DEV_HTTP_PROXY");
-            if (sharedHttpWitness) viteStart.Environment["FMCG_DEV_HTTP_PROXY"] = "1";
+            if (sharedHttpWitness || f05LoadWitness) viteStart.Environment["FMCG_DEV_HTTP_PROXY"] = "1";
             viteProcess = Start(viteStart, childJob);
             await WaitFor(viteProcess, client, webUrl + "/sales/customers", lifetime.Token);
 
@@ -537,6 +538,8 @@ internal static class App02c1Dev
             browserStart.Environment["APP02C1_RUN_ID"] = run.Id;
             browserStart.Environment["APP02C1_BROWSER_TOKEN_A"] = tokenA;
             browserStart.Environment["APP02C1_BROWSER_TOKEN_B"] = tokenB;
+            browserStart.Environment.Remove("FMCG_DEV_F05_SOURCE");
+            browserStart.Environment.Remove("FMCG_DEV_F05_PRIVATE_HANDOFF");
             browserStart.Environment.Remove("FMCG_C4_CONNECT_SOURCE");
             if (c4ConnectWitness) browserStart.Environment["FMCG_C4_CONNECT_SOURCE"] = sourceHead;
             if (advance)
@@ -676,6 +679,9 @@ internal static class App02c1Dev
             await using var c4BrowserWitness = c4ConnectWitness
                 ? await D2PeerWitness.TryStart(root, source, run, "app02c4", "browser",
                     () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
+            await using var f05Witness = f05LoadWitness
+                ? await DevF05LoadWitness.Start(root, sourceHead, run, api!.Id, viteProcess!.Id, browserStart, lifetime.Token)
+                : null;
             browser = Start(browserStart);
             if (d1Run is not null)
             {
@@ -726,7 +732,11 @@ internal static class App02c1Dev
                 ? await DevF08Evidence.ServeCheckpoints(run, root, browser, lifetime.Token)
                 : null;
             await browser.WaitForExitAsync(lifetime.Token);
-            if (browser.ExitCode != 0) throw new InvalidOperationException($"{feature} browser verification exited {browser.ExitCode}.");
+            if (browser.ExitCode != 0)
+            {
+                if (f05Witness is not null) await f05Witness.CaptureFailure();
+                throw new InvalidOperationException($"{feature} browser verification exited {browser.ExitCode}.");
+            }
             if (advanceBefore is not null)
             {
                 await DevF02Evidence.Verify(run, root, source, apiSha256, advanceBefore);

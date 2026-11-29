@@ -16,9 +16,14 @@ const posts = new Map([
 export function resumeIdentity(req) {
   const path = req.url?.split('?')[0]
   const c4 = /^\/api\/synthetic\/app02c4\/trips\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/(lines|ar|cases)$/.exec(path ?? '')
+  const c3Rights = /^\/api\/synthetic\/app02c3\/trips\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/rights$/.test(path ?? '')
   const route = req.method === 'POST' ? posts.get(path)
     : req.method === 'GET' && path === '/api/synthetic/app02c1/session' ? 'C1_SESSION'
     : req.method === 'GET' && path === '/api/synthetic/app02c2/session' ? 'C2_SESSION'
+    : req.method === 'GET' && path === '/api/synthetic/app02c2/catalog' ? 'C2_CATALOG'
+    : req.method === 'GET' && path === '/api/synthetic/app02c2/orders' ? 'C2_ORDERS'
+    : req.method === 'GET' && path === '/api/synthetic/app02c3/trips' ? 'C3_TRIPS'
+    : req.method === 'GET' && c3Rights ? 'C3_RIGHTS'
     : req.method === 'GET' && path === '/api/synthetic/app02c4/trips' ? 'C4_TRIPS'
     : req.method === 'GET' && c4 ? 'C4_' + c4[1].toUpperCase()
     : req.method === 'GET' && /^\/api\/synthetic\/app02d2\/sales\/[^/]+\/[^/]+$/.test(path ?? '') ? 'D2_LOOKUP' : null

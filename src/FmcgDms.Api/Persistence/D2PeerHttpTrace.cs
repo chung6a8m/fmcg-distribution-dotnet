@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using Microsoft.Data.SqlClient;
 
 namespace FmcgDms.Api.Persistence;
 
@@ -27,6 +28,16 @@ internal static class D2PeerHttpTrace
             };
         if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c1/session") return "C1_SESSION";
         if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c2/session") return "C2_SESSION";
+        if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c2/catalog") return "C2_CATALOG";
+        if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c2/orders") return "C2_ORDERS";
+        if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c3/trips") return "C3_TRIPS";
+        const string c3Trips = "/api/synthetic/app02c3/trips/";
+        if (HttpMethods.IsGet(method) && path is not null && path.StartsWith(c3Trips, StringComparison.Ordinal))
+        {
+            string[] parts3 = path[c3Trips.Length..].Split('/');
+            if (parts3.Length == 2 && parts3[1] == "rights" && Guid.TryParseExact(parts3[0], "D", out _))
+                return "C3_RIGHTS";
+        }
         if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c4/trips") return "C4_TRIPS";
         const string c4Trips = "/api/synthetic/app02c4/trips/";
         if (HttpMethods.IsGet(method) && path is not null && path.StartsWith(c4Trips, StringComparison.Ordinal))
@@ -57,13 +68,20 @@ internal static class D2PeerHttpTrace
         Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "start",
             apiPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow });
         bool faulted = true;
+        int? sqlNumber = null, sqlState = null, sqlSeverity = null;
         try { await next(); faulted = false; }
+        catch (SqlException ex)
+        {
+            sqlNumber = ex.Number; sqlState = ex.State; sqlSeverity = ex.Class;
+            throw;
+        }
         finally
         {
             Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,
                 utc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds,
                 status = context.Response.StatusCode, responseStarted = context.Response.HasStarted,
-                requestAborted = context.RequestAborted.IsCancellationRequested, faulted });
+                requestAborted = context.RequestAborted.IsCancellationRequested, faulted,
+                sqlNumber, sqlState, sqlSeverity });
         }
 
         void Emit(object row)
