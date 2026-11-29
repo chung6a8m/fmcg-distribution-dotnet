@@ -34,10 +34,15 @@ class IoEvidenceTests(unittest.TestCase):
     def test_sample_count_does_not_prove_request_window(self):
         start="2026-11-29T15:00:01Z"
         end="2026-11-29T15:00:02Z"
-        interval=dict(startUtc="2026-11-29T15:00:00Z",endStartedUtc="2026-11-29T15:00:03Z",endUtc="2026-11-29T15:00:03Z")
+        interval=dict(fileId=2,drive="C:",startUtc="2026-11-29T15:00:00Z",endStartedUtc="2026-11-29T15:00:03Z",endUtc="2026-11-29T15:00:03Z")
         self.assertEqual(classify_window([interval],start,end),"bracketed")
         self.assertEqual(classify_window([dict(interval,startUtc="2026-11-29T15:00:01.5Z")],start,end),"overlapOnly")
         self.assertEqual(classify_window([],start,end),"unavailable")
+        first=dict(interval,endStartedUtc="2026-11-29T15:00:01.4Z",endUtc="2026-11-29T15:00:01.5Z")
+        second=dict(interval,startUtc=first["endUtc"])
+        self.assertEqual(classify_window([first,second],start,end),"bracketed")
+        self.assertEqual(classify_window([first,dict(second,startUtc="2026-11-29T15:00:01.6Z")],start,end),"overlapOnly")
+        self.assertEqual(classify_window([first,dict(second,fileId=3)],start,end),"overlapOnly")
     def test_stream_identity_and_complete(self):
         row=dict(schema="REL755C6_IO_V1",ordinal=1,kind="start",source="a",
                  utc="2026-11-29T15:00:00Z",elapsedMs=0)

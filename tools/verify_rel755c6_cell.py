@@ -59,8 +59,16 @@ def disk_latency_ms(before, after, op):
 def classify_window(intervals, started, ended):
     a, b = utc(started), utc(ended)
     require(a <= b, "requestWindow")
-    if any(utc(x["startUtc"]) <= a and utc(x["endStartedUtc"]) >= b for x in intervals):
-        return "bracketed"
+    # Consecutive same-file deltas may jointly bracket a request longer
+    # than one sample period. Never join across a missing/reset sample.
+    chains = {}
+    for x in sorted(intervals, key=lambda x: utc(x["startUtc"])):
+        key = (x["fileId"], x["drive"])
+        prior = chains.get(key)
+        first = prior[0] if prior and prior[1] == x["startUtc"] else utc(x["startUtc"])
+        chains[key] = (first, x["endUtc"])
+        if first <= a and utc(x["endStartedUtc"]) >= b:
+            return "bracketed"
     if any(utc(x["startUtc"]) <= b and utc(x["endUtc"]) >= a for x in intervals):
         return "overlapOnly"
     return "unavailable"
