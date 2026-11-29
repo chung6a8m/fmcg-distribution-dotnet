@@ -120,7 +120,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Observer protocol regression failed' }
           dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 3 -- --filter-class FmcgDms.Api.Tests.Rel755c7ClientTraceTests --report-trx --results-directory TestResults/rel755c8-coverage
           if ($LASTEXITCODE -ne 0) { throw 'Trace regression failed' }
-          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 3 -- --filter-class FmcgDms.Api.Tests.Rel755c8SqlTraceTests --report-trx --results-directory TestResults/rel755c8-sql
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 4 -- --filter-class FmcgDms.Api.Tests.Rel755c8SqlTraceTests --report-trx --results-directory TestResults/rel755c8-sql
           if ($LASTEXITCODE -ne 0) { throw 'Request-local SQL regression failed' }
           dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 3 -- --filter-class FmcgDms.Api.Tests.Rel755c8TransportTests --report-trx --results-directory TestResults/rel755c8-transport
           if ($LASTEXITCODE -ne 0) { throw 'Transport regression failed' }

@@ -75,7 +75,7 @@ def inspect_trace(q, p, mode):
 def attribution_gaps(t, arm):
     rows=t["attribution"]
     require(isinstance(rows,list) and len(rows)<=256 and type(t["attributionDropped"]) is int and t["attributionDropped"]>=0 and type(t["unboundStream"]) is int and t["unboundStream"]>=0,"attributionBound")
-    stages={"event-ConnectionEstablished","event-ConnectionClosed","event-ConnectStart","event-ConnectStop","event-ConnectFailed","event-RequestHeadersStart","event-RequestLeftQueue","event-ResponseHeadersStart","event-ResponseHeadersStop","stream-write-start","stream-read-start","stream-read-issued","stream-read-complete","stream-read-fault","scheduler-enqueue","scheduler-run","scheduler-rejected"}
+    stages={"event-ConnectionEstablished","event-ConnectionClosed","event-ConnectStart","event-ConnectStop","event-ConnectFailed","event-RequestHeadersStart","event-RequestLeftQueue","event-ResponseHeadersStart","event-ResponseHeadersStop","stream-write-start","stream-read-start","stream-read-issued","stream-read-task-terminal","stream-read-complete","stream-read-fault","scheduler-enqueue","scheduler-run","scheduler-rejected"}
     prev=-1
     for x in rows:
         require(x["phase"] in stages and type(x["elapsedMs"]) in (int,float) and math.isfinite(x["elapsedMs"]) and prev<=x["elapsedMs"]<1800000 and x["elapsedMs"]>=0,"attributionTime")
@@ -86,7 +86,7 @@ def attribution_gaps(t, arm):
         q=x["queueMs"]
         require(q is None or type(q) in (int,float) and math.isfinite(q) and q>=0,"queueDuration")
         require(x["synchronous"] is None or type(x["synchronous"]) is bool,"syncFlag")
-        require(x["probe"] in (None,"send-enter","request-headers-stop"),"probe")
+        require(x["probe"] in (None,"send-enter","request-headers-stop","read-pending"),"probe")
     gaps=[]
     if t["attributionDropped"]: gaps.append("attributionOverflow")
     if t["outcome"]=="RESPONSE_PARSED" and t["route"]!="LOCAL_DROP_ACK":
@@ -95,10 +95,48 @@ def attribution_gaps(t, arm):
             writes={x["streamId"] for x in rows if x["phase"]=="stream-write-start"}
             reads={x["streamId"] for x in rows if x["phase"]=="stream-read-complete" and (x["bytes"] or 0)>0}
             if not ((writes & reads)-{None}): gaps.append("streamUnbound")
-            for probe in ("send-enter","request-headers-stop"):
+            for x in rows:
+                if x["phase"]=="stream-read-issued" and x["synchronous"] is False:
+                    terminal=[y for y in rows if y["phase"]=="stream-read-task-terminal" and y["streamId"]==x["streamId"] and y["operation"]==x["operation"]]
+                    if len(terminal)!=1 or terminal[0]["elapsedMs"]<x["elapsedMs"]: gaps.append("readTerminalUnobserved")
+            probes=["send-enter","request-headers-stop"]
+            if any(x["phase"]=="scheduler-enqueue" and x["probe"]=="read-pending" for x in rows): probes.append("read-pending")
+            for probe in probes:
                 enqueued=[x["elapsedMs"] for x in rows if x["phase"]=="scheduler-enqueue" and x["probe"]==probe]
                 ran=[x["elapsedMs"] for x in rows if x["phase"]=="scheduler-run" and x["probe"]==probe]
                 if len(enqueued)!=1 or len(ran)!=1 or ran[0]<enqueued[0]: gaps.append("schedulerUnobserved:"+probe)
+    return gaps
+
+SQL_ROUTES={"C1_SESSION","C1_SHIP_TO","C2_SESSION","C2_DRAFT","C2_CONFIRM","C2_RESERVE","D2_POST","D2_LOOKUP"}
+SQL_SCHEMAS={"REL755C8_SQL_TRACE_V1","REL755C8_SQL_ABORT_V1","REL755C8_SQL_COMPLETION_V1"}
+
+def inspect_sql(row, p):
+    require(row["schema"] in SQL_SCHEMAS and row["id"]==p["id"] and row["route"]==p["route"] and row["apiPid"]==p["apiPid"],"sqlRequestIdentity")
+    if row["schema"]=="REL755C8_SQL_COMPLETION_V1":
+        require(row["row"]["stage"]=="response-on-completed","completionStage")
+        return []
+    stages=[]
+    prior=-1
+    require(type(row["truncated"]) is bool and isinstance(row["rows"],list) and 0<len(row["rows"])<=80,"sqlBound")
+    for event in row["rows"]:
+        x=event["elapsedMs"]
+        require(type(x) in (int,float) and math.isfinite(x) and prior<=x<1800000 and x>=0,"sqlTime")
+        utc(event["utc"])
+        require(event["kind"] in ("phase","fault") and isinstance(event["stage"],str),"sqlStage")
+        if event["spid"] is not None:
+            require(type(event["spid"]) is int and event["spid"]>0 and event["tenant"] in ("tenant-a","tenant-b") and
+                re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",event["connectionId"] or ""),"sqlOwnedConnection")
+        prior=x
+        stages.append(event["stage"])
+    require(stages[0]=="request-start","sqlStart")
+    gaps=[]
+    if row["truncated"]: gaps.append("sqlTruncated")
+    if row["schema"]=="REL755C8_SQL_ABORT_V1":
+        require(row["last"]["kind"]=="abort" and row["last"]["elapsedMs"]>=prior,"abortSnapshot")
+        return gaps
+    if p["outcome"]=="RESPONSE_PARSED" and p["status"]==200 and p["route"]!="C2_SESSION":
+        if "ownership-verified" not in stages or "connection-ready" not in stages: gaps.append("sqlOwnershipMissing")
+        if p["route"]!="D2_LOOKUP" and not {"commit-complete","replay-commit-complete"}.intersection(stages): gaps.append("sqlCommitMarkerMissing")
     return gaps
 
 def verify(root, expected):
@@ -181,7 +219,36 @@ def verify(root, expected):
     if scopes-flushed: gaps.append("missingFlush")
     for t in traces:
         gaps.extend(g+":"+t["id"] for g in attribution_gaps(t,cell["mode"]))
-    result.update(clientPairs=len(pairs),traces=traces,gaps=gaps,flushScopes=sorted(flushed),sqlAttribution="REQUIRES_INDEPENDENT_RAW_JOB_LOG_REVIEW")
+    sql_pairs={p["id"]:p for p in pairs if p["route"] in SQL_ROUTES}
+    capture_files=list(folder.glob("rel755c8-api-*-capture.json"))
+    sql_rows={}
+    sql_captures=[]
+    for path in capture_files:
+        capture=read(path.relative_to(root))
+        cid=capture["captureId"]
+        require(capture["schema"]=="REL755C8_API_CAPTURE_V1" and capture["source"]==source and capture["runId"]==run_id and
+            NONCE.fullmatch(cid) and path.name==f"rel755c8-api-{cid}-capture.json" and capture["eof"] is True and
+            type(capture["apiPid"]) is int and capture["apiPid"]>0 and type(capture["dropped"]) is int and capture["dropped"]>=0,"sqlCapture")
+        records=stream(rel/f"rel755c8-api-{cid}.ndjson",limit=17*1024*1024)
+        require(capture["count"]==len(records)<=2048,"sqlCaptureCount")
+        sql_captures.append(capture)
+        if capture["dropped"]: gaps.append("sqlCaptureDropped:"+cid)
+        for row in records:
+            require(row["apiPid"]==capture["apiPid"],"sqlCapturePid")
+            ident=row["id"]
+            if ident not in sql_pairs:
+                gaps.append("sqlOrphan:"+ident)
+                continue
+            key=(ident,row["schema"])
+            require(key not in sql_rows,"duplicateSqlWitness")
+            sql_rows[key]=row
+            gaps.extend(g+":"+ident for g in inspect_sql(row,sql_pairs[ident]))
+    for ident,p in sql_pairs.items():
+        if (ident,"REL755C8_SQL_TRACE_V1") not in sql_rows:
+            gaps.append(("sqlAbortOnly:" if (ident,"REL755C8_SQL_ABORT_V1") in sql_rows else "sqlNotObserved:")+ident)
+    result.update(clientPairs=len(pairs),traces=traces,gaps=gaps,flushScopes=sorted(flushed),
+        sqlCaptureCount=len(sql_captures),sqlWitnessCount=len(sql_rows),sqlAborts=sum(schema=="REL755C8_SQL_ABORT_V1" for _,schema in sql_rows),
+        sqlAttribution="REQUIRES_INDEPENDENT_RAW_JOB_LOG_REVIEW")
     if (folder/"sql-review.json").exists():
         sql=read(rel/"sql-review.json")
         require(sql["source"]==source and sql["runId"]==run_id,"sqlSource")
