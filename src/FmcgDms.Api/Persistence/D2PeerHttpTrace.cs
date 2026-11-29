@@ -57,7 +57,10 @@ internal static class D2PeerHttpTrace
         Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "start",
             apiPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow });
         bool faulted = true;
+        using var sqlTrace = Rel755c4SqlTrace.Begin(id, route,
+            Environment.GetEnvironmentVariable("FMCG_REL755C4_WITNESS") == "1", write);
         try { await next(); faulted = false; }
+        catch (Exception ex) { Rel755c4SqlTrace.Fault(ex); throw; }
         finally
         {
             Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,

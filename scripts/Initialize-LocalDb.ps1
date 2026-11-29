@@ -2,7 +2,8 @@
 param(
     [string]$InstanceName = 'MSSQLLocalDB',
     [ValidateRange(1, 60)][int]$DeadlineSeconds = 60,
-    [switch]$RequireWarm
+    [switch]$RequireWarm,
+    [ValidateSet('Legacy15','Win2025LocalDb17')][string]$EnginePolicy = 'Legacy15'
 )
 
 Set-StrictMode -Version Latest
@@ -13,6 +14,8 @@ function Test-LocalDbHostedWindows {
     return $IsWindows -and $env:GITHUB_ACTIONS -ceq 'true' -and
         $env:RUNNER_OS -ceq 'Windows' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
 }
+
+function Get-LocalDbRunnerBuild { return [Environment]::OSVersion.Version.Build }
 
 function Stop-LocalDbBootstrap([string]$Failure) {
     $exception = [InvalidOperationException]::new('LocalDB bootstrap failed.')
@@ -98,7 +101,7 @@ function Invoke-LocalDbBootstrapStage {
     }
     if ($errorKind -eq 'None' -and $Stage -in 'create', 'start') {
         $expected = if ($Stage -eq 'create') {
-            '^LocalDB instance "MSSQLLocalDB" created with version 15\.0(?:\.\d+){0,2}\.$'
+            '^LocalDB instance "MSSQLLocalDB" created with version ' + [regex]::Escape($Context.expectedVersion) + '(?:\.\d+){0,2}\.$'
         } else { '^LocalDB instance "MSSQLLocalDB" started\.$' }
         if ($native.stdout.Trim() -notmatch $expected -or $native.stderr.Trim()) {
             $errorKind = 'UnclassifiedError'
@@ -127,7 +130,7 @@ function Assert-LocalDbBootstrapStage([hashtable]$Stage) {
     }
 }
 
-function Read-LocalDbBootstrapInstance([hashtable]$Stage) {
+function Read-LocalDbBootstrapInstance([hashtable]$Stage, [string]$ExpectedVersion = '15.0', [string]$ExactVersion = '') {
     Assert-LocalDbBootstrapStage $Stage
     $text = $Stage.native.stdout
     $fields = @{}
@@ -141,24 +144,29 @@ function Read-LocalDbBootstrapInstance([hashtable]$Stage) {
         $state -notin 'Running', 'Stopped' -or $automatic -ine 'Yes') {
         Stop-LocalDbBootstrap 'InstanceMetadataMismatch'
     }
-    if ($version -notmatch '^15\.0\.') { Stop-LocalDbBootstrap 'VersionMismatch' }
+    if ($version -notmatch ('^' + [regex]::Escape($ExpectedVersion) + '\.') -or
+        ($ExactVersion -and $version -cne $ExactVersion)) { Stop-LocalDbBootstrap 'VersionMismatch' }
     return @{ state = $state; version = $version }
 }
 
 function Initialize-LocalDb {
     [CmdletBinding()]
     param([string]$InstanceName = 'MSSQLLocalDB', [ValidateRange(1, 60)][int]$DeadlineSeconds = 60,
-        [switch]$RequireWarm)
+        [switch]$RequireWarm, [ValidateSet('Legacy15','Win2025LocalDb17')][string]$EnginePolicy = 'Legacy15')
 
+    $candidate = $EnginePolicy -eq 'Win2025LocalDb17'
+    $expectedVersion = if ($candidate) { '17.0' } else { '15.0' }
+    $exactVersion = ''
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $context = @{
         watch = $watch; deadlineMilliseconds = [long]$DeadlineSeconds * 1000
+        expectedVersion = $expectedVersion
         history = [Collections.Generic.List[object]]::new()
     }
     $report = [ordered]@{
         schemaVersion = 'CI_LOCALDB_BOOTSTRAP_V1'; startedUtc = [DateTime]::UtcNow.ToString('o')
         status = 'FAILED'; failure = $null; mode = 'UNKNOWN'; instance = 'MSSQLLocalDB'
-        expectedVersion = '15.0'; selectedVersion = $null; engineVersion = $null; installedVersions = @(); readinessAttempts = 0
+        expectedVersion = $expectedVersion; selectedVersion = $null; engineVersion = $null; installedVersions = @(); readinessAttempts = 0
         deadlineSeconds = $DeadlineSeconds; elapsedMilliseconds = 0; attempts = @(); requireWarm = [bool]$RequireWarm
         sourceHeadSha = if ($env:CI_LOCALDB_SOURCE_HEAD_SHA -cmatch '\A[a-f0-9]{40}\z') { $env:CI_LOCALDB_SOURCE_HEAD_SHA }
         workflowSha = if ($env:GITHUB_SHA -cmatch '\A[a-f0-9]{40}\z') { $env:GITHUB_SHA }
@@ -171,11 +179,40 @@ function Initialize-LocalDb {
     try {
         if ($InstanceName -cne 'MSSQLLocalDB') { Stop-LocalDbBootstrap 'ForeignInstanceDenied' }
         if (!(Test-LocalDbHostedWindows)) { Stop-LocalDbBootstrap 'HostedWindowsRequired' }
+        if ($candidate) {
+            $report['compatibilityPolicy'] = 'Win2025LocalDb17'
+            $report['runnerBuild'] = Get-LocalDbRunnerBuild
+            if ($report.runnerBuild -ne 26100 -or $env:GITHUB_EVENT_NAME -cne 'pull_request') {
+                Stop-LocalDbBootstrap 'CompatibilityRunnerMismatch'
+            }
+        }
         foreach ($tool in 'SqlLocalDB.exe', 'SQLCMD.EXE') {
             $version = Get-LocalDbToolVersion $tool
             $report.tools[$tool] = $version
             if ($version.status -eq 'ACCESS_DENIED') { Stop-LocalDbBootstrap 'AccessDenied' }
             if ($version.status -ne 'OK') { Stop-LocalDbBootstrap 'ToolUnavailable' }
+        }
+        if ($candidate) {
+            # Explicit CI-only policy. Verify the sole registered runtime and
+            # actual launcher file version even on the warm path.
+            $versions = Invoke-LocalDbBootstrapStage $context 'versions' @('versions')
+            Assert-LocalDbBootstrapStage $versions
+            $installed = @(foreach ($line in ($versions.native.stdout -split "`n")) {
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                $match = [regex]::Match($line.Trim(), '\AMicrosoft SQL Server 2025 \((17\.0\.[0-9]+\.[0-9]+)\)\z')
+                if (!$match.Success) { Stop-LocalDbBootstrap 'InstanceMetadataMismatch' }
+                $match.Groups[1].Value
+            })
+            $report.installedVersions = $installed
+            if ($installed.Count -ne 1) { Stop-LocalDbBootstrap 'InstanceMetadataMismatch' }
+            $exactVersion = $installed[0]
+            $report.selectedVersion = $exactVersion
+            $toolVersion = [regex]::Match($report.tools['SqlLocalDB.exe'].version,
+                '\A(?:2025\.170|17\.0)\.([0-9]+)\.([0-9]+)\z')
+            if (!$toolVersion.Success -or
+                "17.0.$($toolVersion.Groups[1].Value).$($toolVersion.Groups[2].Value)" -cne $exactVersion) {
+                Stop-LocalDbBootstrap 'VersionMismatch'
+            }
         }
         $info = Invoke-LocalDbBootstrapStage $context 'info' @('info', 'MSSQLLocalDB')
         if ($info.record.deadlineExpired) { Stop-LocalDbBootstrap 'DeadlineExceeded' }
@@ -183,34 +220,36 @@ function Initialize-LocalDb {
             $info.native.status -in 'OK', 'COMMAND_FAILED') {
             if ($RequireWarm) { Stop-LocalDbBootstrap 'WarmInstanceRequired' }
             $report.mode = 'COLD'
-            # An executable file version does not prove a runtime is registered.
-            # Inspect the read-only runtime inventory before any cold mutation.
-            $versions = Invoke-LocalDbBootstrapStage $context 'versions' @('versions')
-            Assert-LocalDbBootstrapStage $versions
-            $installed = @(foreach ($line in ($versions.native.stdout -split "`n")) {
-                if ([string]::IsNullOrWhiteSpace($line)) { continue }
-                $match = [regex]::Match($line.Trim(), '\AMicrosoft SQL Server [0-9]{4} \(([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)\)\z')
-                if (!$match.Success) { Stop-LocalDbBootstrap 'InstanceMetadataMismatch' }
-                $match.Groups[1].Value
-            })
-            $report.installedVersions = $installed
-            $matching = @($installed | Where-Object { $_ -match '\A15\.0\.' })
-            if ($matching.Count -eq 0) { Stop-LocalDbBootstrap 'EngineUnavailable' }
-            if ($matching.Count -ne 1 -or $installed.Count -ne 1) { Stop-LocalDbBootstrap 'InstanceMetadataMismatch' }
-            # Use the documented automatic-instance command only after proving
-            # the tool default and sole registered runtime are the expected 15.0.
-            $report.selectedVersion = $matching[0]
-            $toolVersion = [regex]::Match($report.tools['SqlLocalDB.exe'].version,
-                '\A(?:2019\.150|15\.0)\.([0-9]+)\.([0-9]+)\z')
-            if (!$toolVersion.Success -or
-                "15.0.$($toolVersion.Groups[1].Value).$($toolVersion.Groups[2].Value)" -cne $report.selectedVersion) {
-                Stop-LocalDbBootstrap 'VersionMismatch'
+            if (!$candidate) {
+                # An executable file version does not prove a runtime is registered.
+                # Inspect the read-only runtime inventory before any cold mutation.
+                $versions = Invoke-LocalDbBootstrapStage $context 'versions' @('versions')
+                Assert-LocalDbBootstrapStage $versions
+                $installed = @(foreach ($line in ($versions.native.stdout -split "`n")) {
+                    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                    $match = [regex]::Match($line.Trim(), '\AMicrosoft SQL Server [0-9]{4} \(([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)\)\z')
+                    if (!$match.Success) { Stop-LocalDbBootstrap 'InstanceMetadataMismatch' }
+                    $match.Groups[1].Value
+                })
+                $report.installedVersions = $installed
+                $matching = @($installed | Where-Object { $_ -match '\A15\.0\.' })
+                if ($matching.Count -eq 0) { Stop-LocalDbBootstrap 'EngineUnavailable' }
+                if ($matching.Count -ne 1 -or $installed.Count -ne 1) { Stop-LocalDbBootstrap 'InstanceMetadataMismatch' }
+                # Use the documented automatic-instance command only after proving
+                # the tool default and sole registered runtime are the expected 15.0.
+                $report.selectedVersion = $matching[0]
+                $toolVersion = [regex]::Match($report.tools['SqlLocalDB.exe'].version,
+                    '\A(?:2019\.150|15\.0)\.([0-9]+)\.([0-9]+)\z')
+                if (!$toolVersion.Success -or
+                    "15.0.$($toolVersion.Groups[1].Value).$($toolVersion.Groups[2].Value)" -cne $report.selectedVersion) {
+                    Stop-LocalDbBootstrap 'VersionMismatch'
+                }
             }
             $create = Invoke-LocalDbBootstrapStage $context 'create' @('create', 'MSSQLLocalDB')
             Assert-LocalDbBootstrapStage $create
             $info = Invoke-LocalDbBootstrapStage $context 'info' @('info', 'MSSQLLocalDB')
         }
-        $instance = Read-LocalDbBootstrapInstance $info
+        $instance = Read-LocalDbBootstrapInstance $info -ExpectedVersion $expectedVersion -ExactVersion $exactVersion
         if ($RequireWarm -and $instance.state -ine 'Running') { Stop-LocalDbBootstrap 'WarmInstanceRequired' }
         $report.engineVersion = $instance.version
         if ($report.mode -eq 'UNKNOWN') {
@@ -220,10 +259,14 @@ function Initialize-LocalDb {
             $start = Invoke-LocalDbBootstrapStage $context 'start' @('start', 'MSSQLLocalDB')
             Assert-LocalDbBootstrapStage $start
             $info = Invoke-LocalDbBootstrapStage $context 'info' @('info', 'MSSQLLocalDB')
-            $instance = Read-LocalDbBootstrapInstance $info
+            $instance = Read-LocalDbBootstrapInstance $info -ExpectedVersion $expectedVersion -ExactVersion $exactVersion
         }
         if ($instance.state -ine 'Running') { Stop-LocalDbBootstrap 'InstanceNotRunning' }
         $query = "SET NOCOUNT ON; SELECT CASE WHEN CONVERT(int, SERVERPROPERTY('IsLocalDB')) = 1 AND CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) LIKE '15.0.%' AND DB_NAME() = 'master' THEN 1 ELSE 0 END;"
+        if ($candidate) {
+            # Exact registered version, not merely a major-family match.
+            $query = "SET NOCOUNT ON; SELECT CASE WHEN CONVERT(int, SERVERPROPERTY('IsLocalDB')) = 1 AND CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) = '$exactVersion' AND DB_NAME() = 'master' THEN 1 ELSE 0 END;"
+        }
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             $report.readinessAttempts = $attempt
             $ready = Invoke-LocalDbBootstrapStage $context 'readiness' @(
@@ -241,13 +284,13 @@ function Initialize-LocalDb {
             # A timeout is retryable only while the exact instance still runs.
             # Never restart it, retry create, or execute a business statement here.
             $info = Invoke-LocalDbBootstrapStage $context 'info' @('info', 'MSSQLLocalDB') $attempt
-            $instance = Read-LocalDbBootstrapInstance $info
+            $instance = Read-LocalDbBootstrapInstance $info -ExpectedVersion $expectedVersion -ExactVersion $exactVersion
             if ($instance.state -ine 'Running') { Stop-LocalDbBootstrap 'InstanceNotRunning' }
             $remaining = $context.deadlineMilliseconds - $watch.ElapsedMilliseconds
             if ($remaining -le 2000) { Stop-LocalDbBootstrap 'DeadlineExceeded' }
             Start-Sleep -Milliseconds 2000
             $info = Invoke-LocalDbBootstrapStage $context 'info' @('info', 'MSSQLLocalDB') $attempt
-            $instance = Read-LocalDbBootstrapInstance $info
+            $instance = Read-LocalDbBootstrapInstance $info -ExpectedVersion $expectedVersion -ExactVersion $exactVersion
             if ($instance.state -ine 'Running') { Stop-LocalDbBootstrap 'InstanceNotRunning' }
         }
     } catch {
@@ -297,7 +340,7 @@ function Write-LocalDbBootstrapOutputs([System.Collections.IDictionary]$Report, 
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        $result = Initialize-LocalDb -InstanceName $InstanceName -DeadlineSeconds $DeadlineSeconds -RequireWarm:$RequireWarm
+        $result = Initialize-LocalDb -InstanceName $InstanceName -DeadlineSeconds $DeadlineSeconds -RequireWarm:$RequireWarm -EnginePolicy $EnginePolicy
         $path = Write-LocalDbBootstrapReport $result
         Write-LocalDbBootstrapOutputs $result $path
         Write-Host "LocalDB bootstrap $($result.status); mode=$($result.mode); readinessAttempts=$($result.readinessAttempts); elapsedMs=$($result.elapsedMilliseconds); report=$([IO.Path]::GetFileName($path))"

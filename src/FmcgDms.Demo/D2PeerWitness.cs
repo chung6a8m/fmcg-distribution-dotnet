@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using FmcgDms.Api.Persistence;
 
 namespace FmcgDms.Demo;
 
@@ -16,6 +17,12 @@ internal sealed class D2PeerWitness : IAsyncDisposable
 
     internal static bool Enabled => DevSqlObserver.Hosted &&
         Environment.GetEnvironmentVariable("FMCG_D2_PEER_WITNESS") == "1";
+
+    internal static bool EarlyEnabled => Enabled &&
+        Environment.GetEnvironmentVariable("FMCG_REL755C4_WITNESS") == "1";
+    internal bool IsEarlySeed => DevSqlObserverProtocol.IsEarlyD2Scope(direction);
+    internal Task CaptureConfirmFailure(DemoRun run, Ticket ticket, string actor, C2ConfirmInput input) =>
+        Rel755c4ConfirmFailure.Capture(output, source, run, ticket, actor, input);
 
     private D2PeerWitness(string output, string source, DemoRun run, string scope,
         Func<(int ApiPid, int VitePid)> pids, DevSqlObserver?[] observers)
@@ -85,6 +92,7 @@ internal sealed class D2PeerWitness : IAsyncDisposable
                     && path["/api/synthetic/app02d2/sales/".Length..].Split('/') is { Length: 2 } parts
                     && parts.All(p => p.Length != 0) ? "D2_LOOKUP" : null;
             if (route is null || tenant is not ("tenant-a" or "tenant-b")) return null;
+            if (IsEarlySeed && route != "C2_CONFIRM") return null;
             var pid = pids();
             string id = Guid.NewGuid().ToString("N");
             if (!request.Headers.TryAddWithoutValidation("X-Fmcg-D2-Peer-Witness", id)) return null;
