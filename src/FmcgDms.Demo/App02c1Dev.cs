@@ -63,7 +63,8 @@ internal static class App02c1Dev
         bool d4 = increment == "App02D4";
         bool d3 = d4 || increment == "App02D3";
         bool d2 = increment == "App02D2";
-        bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment == "DevF01") && D2PeerWitness.Enabled;
+        bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C4") && D2PeerWitness.Enabled;
+        bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
         bool d1 = d3 || d2 || increment == "App02D1";
         if (d1 && mode != "Verify") throw new ArgumentException("D.1 requires Verify mode.");
         bool c5 = returnLane || pricing || fefo || d1 || c6 || increment == "App02C5";
@@ -338,9 +339,9 @@ internal static class App02c1Dev
             await WaitFor(viteProcess, client, webUrl + "/sales/customers", lifetime.Token);
 
             // Preserve the merged APP-03 resume/catalog path and its original session assertions.
-            // The shared witness is exclusive to standalone, explicitly opted-in D2/F01/F06.
+            // The initial-session witness is exclusive to standalone D2/F01/F06; C.4 observes the browser phase.
             {
-                await using var initialWitness = sharedHttpWitness
+                await using var initialWitness = sharedHttpWitness && !c4ConnectWitness
                     ? await D2PeerWitness.TryStart(root, source, run,
                         d2 ? "app02d2" : adjustments ? "dev-f06" : "dev-f01", "initial",
                         () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
@@ -536,6 +537,8 @@ internal static class App02c1Dev
             browserStart.Environment["APP02C1_RUN_ID"] = run.Id;
             browserStart.Environment["APP02C1_BROWSER_TOKEN_A"] = tokenA;
             browserStart.Environment["APP02C1_BROWSER_TOKEN_B"] = tokenB;
+            browserStart.Environment.Remove("FMCG_C4_CONNECT_SOURCE");
+            if (c4ConnectWitness) browserStart.Environment["FMCG_C4_CONNECT_SOURCE"] = sourceHead;
             if (advance)
             {
                 browserStart.Environment["DEV_F02_FINANCE"] = financeToken!;
@@ -670,6 +673,9 @@ internal static class App02c1Dev
             var advanceBefore = advance ? await DevF02Evidence.Capture(run) : null;
             var fefoBefore = fefo ? await DevF03Evidence.CaptureStock(run, lifetime.Token) : null;
             d1Run?.ConfigureBrowser(browserStart);
+            await using var c4BrowserWitness = c4ConnectWitness
+                ? await D2PeerWitness.TryStart(root, source, run, "app02c4", "browser",
+                    () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
             browser = Start(browserStart);
             if (d1Run is not null)
             {

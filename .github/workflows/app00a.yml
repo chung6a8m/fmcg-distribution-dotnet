@@ -929,6 +929,8 @@ jobs:
         run: ./scripts/Run-App02C3.ps1 -Verify
       - name: APP-02C.4 Load, partial Delivery, due-dated AR and rollback through browser, API and LocalDB
         shell: pwsh
+        env:
+          FMCG_D2_PEER_WITNESS: '1'
         run: ./scripts/Run-App02C4.ps1 -Verify
       - name: APP-02C.5 Sales A workspace and historical AR through browser, API and LocalDB
         shell: pwsh

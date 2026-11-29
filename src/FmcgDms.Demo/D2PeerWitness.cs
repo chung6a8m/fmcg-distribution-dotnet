@@ -36,6 +36,17 @@ internal sealed class D2PeerWitness : IAsyncDisposable
         witness.Write($"d2-peer-{scope}-startup.json", new { schema = "D2_PEER_STARTUP_V1",
             source, runId = run.Id, direction = scope, profile, utc = DateTimeOffset.UtcNow,
             tenantAStarted = observers[0] is not null, tenantBStarted = observers[1] is not null });
+        if (profile == "app02c4" && scope == "browser")
+        {
+            try
+            {
+                var pid = pids();
+                witness.Write("c4-host.json", new { schema = "C4_CONNECT_HOST_V1",
+                    source, runId = run.Id, profile, scope, utc = DateTimeOffset.UtcNow,
+                    apiPid = pid.ApiPid, vitePid = pid.VitePid });
+            }
+            catch { SafeNotice(); }
+        }
         return witness;
     }
 

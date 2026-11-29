@@ -15,8 +15,12 @@ const posts = new Map([
 ])
 export function resumeIdentity(req) {
   const path = req.url?.split('?')[0]
+  const c4 = /^\/api\/synthetic\/app02c4\/trips\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/(lines|ar|cases)$/.exec(path ?? '')
   const route = req.method === 'POST' ? posts.get(path)
     : req.method === 'GET' && path === '/api/synthetic/app02c1/session' ? 'C1_SESSION'
+    : req.method === 'GET' && path === '/api/synthetic/app02c2/session' ? 'C2_SESSION'
+    : req.method === 'GET' && path === '/api/synthetic/app02c4/trips' ? 'C4_TRIPS'
+    : req.method === 'GET' && c4 ? 'C4_' + c4[1].toUpperCase()
     : req.method === 'GET' && /^\/api\/synthetic\/app02d2\/sales\/[^/]+\/[^/]+$/.test(path ?? '') ? 'D2_LOOKUP' : null
   const id = req.headers[header]
   return route && typeof id === 'string' && id.length === 32 && /^[0-9a-f]{32}$/.test(id) ? { route, id } : null

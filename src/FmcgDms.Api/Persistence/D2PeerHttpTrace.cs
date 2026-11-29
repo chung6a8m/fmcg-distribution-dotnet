@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace FmcgDms.Api.Persistence;
 
-// Only the D.2 synthetic integration-test host opts into this middleware.
+// Only the explicitly opted-in synthetic hosted CI investigation hosts use this middleware.
 // Never log the lookup's path parameters, query, authorization, body or exception text.
 internal static class D2PeerHttpTrace
 {
@@ -26,6 +26,15 @@ internal static class D2PeerHttpTrace
                 _ => null
             };
         if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c1/session") return "C1_SESSION";
+        if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c2/session") return "C2_SESSION";
+        if (HttpMethods.IsGet(method) && path == "/api/synthetic/app02c4/trips") return "C4_TRIPS";
+        const string c4Trips = "/api/synthetic/app02c4/trips/";
+        if (HttpMethods.IsGet(method) && path is not null && path.StartsWith(c4Trips, StringComparison.Ordinal))
+        {
+            string[] c4 = path[c4Trips.Length..].Split('/');
+            if (c4.Length == 2 && Guid.TryParseExact(c4[0], "D", out _))
+                return c4[1] switch { "lines" => "C4_LINES", "ar" => "C4_AR", "cases" => "C4_CASES", _ => null };
+        }
         if (!HttpMethods.IsGet(method) || path is null ||
             !path.StartsWith(Sales + "/", StringComparison.Ordinal)) return null;
         string[] parts = path[(Sales.Length + 1)..].Split('/');
