@@ -1,0 +1,181 @@
+name: REL755C8 request-local SQL and transport D2 diagnostics (nonofficial)
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/rel755c8-request-local-transport.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: REL755C8 ${{ matrix.os }} / ${{ matrix.receiptMode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        scenario: [D2]
+        receiptMode: [phases, transport]
+        include:
+          - os: windows-2022
+            build: 20348
+            policy: Legacy15
+          - os: windows-2025
+            build: 26100
+            policy: Win2025LocalDb17
+    env:
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      SCENARIO: ${{ matrix.scenario }}
+      EXPECTED_OS: ${{ matrix.os }}
+      EXPECTED_BUILD: ${{ matrix.build }}
+      EXPECTED_POLICY: ${{ matrix.policy }}
+      RECEIPT_MODE: ${{ matrix.receiptMode }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Write source-bound cell receipt before setup
+        shell: pwsh
+        run: |
+          $checkout = (git rev-parse HEAD).Trim()
+          New-Item -ItemType Directory TestResults -Force | Out-Null
+          [ordered]@{schema='REL755C8_CELL_V1';sourceHead=$env:SOURCE_HEAD;baseSha=$env:BASE_SHA;checkout=$checkout;
+            run=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;scenario=$env:SCENARIO;
+            os=$env:EXPECTED_OS;build=[Environment]::OSVersion.Version.Build;imageVersion=$env:ImageVersion;
+            policy=$env:EXPECTED_POLICY;mode=$env:RECEIPT_MODE;scope='NONOFFICIAL_DIAGNOSTIC_ONLY';startedUtc=[DateTime]::UtcNow.ToString('O')} |
+            ConvertTo-Json | Set-Content TestResults/rel755c8-cell.json -Encoding utf8
+          if ($checkout -cne $env:GITHUB_SHA -or [Environment]::OSVersion.Version.Build -ne [int]$env:EXPECTED_BUILD -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_EVENT_NAME -cne 'pull_request') { throw 'Cell identity mismatch' }
+      - name: Use runner temporary NuGet package directory
+        shell: pwsh
+        run: |
+          $packages = Join-Path $env:RUNNER_TEMP 'app00a-nuget-packages'
+          "NUGET_PACKAGES=$packages" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.404'
+      - name: Verify pinned SDK
+        shell: pwsh
+        run: |
+          $actual = (dotnet --version).Trim()
+          if ($actual -ne '10.0.404') { throw "Expected SDK 10.0.404, got $actual" }
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Verify Node.js 26 LTS
+        shell: pwsh
+        run: |
+          $actual = (node --version).Trim()
+          if ($actual -notmatch '^v26\.\d+\.\d+$') { throw "Expected Node.js >=26.13.1 <27, got $actual" }
+          if ([version]$actual.Substring(1) -lt [version]'26.13.1') { throw "Node.js 26.13.1+ security baseline is required; got $actual" }
+      - name: Start SQL Server LocalDB
+        id: localdb
+        shell: pwsh
+        env:
+          ENGINE_POLICY: ${{ matrix.policy }}
+          CI_LOCALDB_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/Initialize-LocalDb.ps1 -EnginePolicy $env:ENGINE_POLICY
+      - name: Collect redacted LocalDB startup failure diagnostics
+        if: always() && steps.localdb.outcome == 'failure'
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          LAB_E02_BOOTSTRAP: ${{ steps.localdb.outputs.bootstrap }}
+          CI_LOCALDB_BOOTSTRAP_RECEIPT: ${{ steps.localdb.outputs.receipt }}
+          LAB_E02_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/Collect-LocalDbDiagnostics.ps1
+      - name: .NET restore
+        run: dotnet restore FmcgDms.slnx
+      - name: Build .NET solution
+        run: dotnet build FmcgDms.slnx -c Release --no-restore
+      - name: Enable same-job Demo build reuse
+        shell: pwsh
+        run: |
+          $sourceCommit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the built checkout SHA.' }
+          $sourceCommit = "$sourceCommit".Trim()
+          if ($sourceCommit -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full git commit SHA for the built checkout.' }
+          $sourceStatus = git status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the built checkout is clean.' }
+          if ($sourceStatus) { throw 'Cannot reuse the Demo build from a dirty checkout.' }
+          "FMCG_CI_PREBUILT_SHA=$sourceCommit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install chromium
+      - name: Verify engine policy and witness boundaries
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tests/ci/Test-LocalDbBootstrap.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Legacy bootstrap regression failed' }
+          pwsh -NoProfile -File tests/ci/Test-Rel755C2EnginePolicy.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate bootstrap regression failed' }
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 120 -- --filter-class FmcgDms.Api.Tests.DevSqlObserverProtocolTests --report-trx --results-directory TestResults/rel755c8-protocol
+          if ($LASTEXITCODE -ne 0) { throw 'Observer protocol regression failed' }
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 3 -- --filter-class FmcgDms.Api.Tests.Rel755c7ClientTraceTests --report-trx --results-directory TestResults/rel755c8-coverage
+          if ($LASTEXITCODE -ne 0) { throw 'Trace regression failed' }
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 3 -- --filter-class FmcgDms.Api.Tests.Rel755c8SqlTraceTests --report-trx --results-directory TestResults/rel755c8-sql
+          if ($LASTEXITCODE -ne 0) { throw 'Request-local SQL regression failed' }
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 3 -- --filter-class FmcgDms.Api.Tests.Rel755c8TransportTests --report-trx --results-directory TestResults/rel755c8-transport
+          if ($LASTEXITCODE -ne 0) { throw 'Transport regression failed' }
+          # Both real Vite integration fixtures own localhost:5116; run files serially.
+          node --test --test-concurrency=1 web/tests/app03-resume-proxy.test.mjs web/tests/app03-resume-vite.integration.test.mjs web/tests/dev-http-proxy.test.mjs web/tests/dev-http-vite.integration.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Proxy regression failed' }
+          python -B -m unittest discover -s tests/ci -p test_rel755c7_cell.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Cell verifier regression failed' }
+          python -B -m unittest discover -s tests/ci -p test_rel755c8_cell.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Attribution verifier regression failed' }
+      - name: Execute original scenario exactly once
+        id: scenario
+        shell: pwsh
+        env:
+          FMCG_REL755C7_MODE: deferred
+          FMCG_REL755C8_WITNESS: "1"
+          FMCG_REL755C8_TRANSPORT: ${{ matrix.receiptMode == 'transport' && '1' || '0' }}
+          FMCG_APP03_SETTLEMENT_WITNESS: '0'
+          FMCG_D2_PEER_WITNESS: '1'
+        run: |
+          if ($env:SCENARIO -cne 'D2') { throw 'Unexpected scenario' }
+          ./scripts/Run-App02D2.ps1
+      - name: Retain outcome and bootstrap receipt
+        if: always()
+        shell: pwsh
+        env:
+          SCENARIO_OUTCOME: ${{ steps.scenario.outcome }}
+          BOOTSTRAP_OUTCOME: ${{ steps.localdb.outcome }}
+          BOOTSTRAP_RECEIPT: ${{ steps.localdb.outputs.receipt }}
+        run: |
+          if (!(Test-Path TestResults/rel755c8-cell.json -PathType Leaf)) { throw 'Missing initial cell receipt' }
+          $row = Get-Content TestResults/rel755c8-cell.json -Raw | ConvertFrom-Json
+          $row | Add-Member scenarioOutcome $env:SCENARIO_OUTCOME
+          $row | Add-Member bootstrapOutcome $env:BOOTSTRAP_OUTCOME
+          $row | Add-Member bootstrapReceipt $env:BOOTSTRAP_RECEIPT
+          $row | Add-Member endedUtc ([DateTime]::UtcNow.ToString('O'))
+          $row | ConvertTo-Json | Set-Content TestResults/rel755c8-cell.json -Encoding utf8
+      - name: Verify diagnostic cell without promoting failed scenario
+        if: always()
+        run: python -B tools/verify_rel755c8_cell.py
+      - name: Preserve original receipts even on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755c8-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-${{ matrix.receiptMode }}
+          path: |
+            TestResults/rel755c8-cell.json
+            TestResults/rel755c8-verification.json
+            TestResults/LocalDbBootstrap/
+            TestResults/LAB-E02/
+            TestResults/app02d2/
+            TestResults/rel755c8-protocol/
+            TestResults/rel755c8-coverage/
+            TestResults/rel755c8-sql/
+            TestResults/rel755c8-transport/
+            web/test-results-app02d2/
+          if-no-files-found: error
+          retention-days: 30
