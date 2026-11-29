@@ -19,7 +19,7 @@ internal static class App02c1Dev
 
     internal static async Task Run(string mode, string root, string source, string increment,
         App03DevSession? persistent = null, Func<App03DevHost, Task>? observe = null, bool catalogWitness = false,
-        App03SettlementHttpWitness.Context? resumeWitness = null, string resumeCheckpoint = "")
+        App03SettlementHttpWitness.Context? resumeWitness = null, string resumeCheckpoint = "", bool upgradeWitness = false)
     {
         if (mode is not ("Verify" or "Interactive")) throw new ArgumentException("Invalid C.1 DEV mode.");
         string web = Path.Combine(root, "web");
@@ -42,6 +42,8 @@ internal static class App02c1Dev
         Console.CancelKeyPress += cancel;
         var run = persistent?.RunId ?? new DemoRun(Guid.NewGuid().ToString("N"));
         bool traceResume = persistent?.Resume == true && observe is not null && resumeWitness is not null
+            && App03SettlementSqlObserver.Enabled;
+        bool traceUpgrade = persistent?.Resume == true && observe is not null && upgradeWitness
             && App03SettlementSqlObserver.Enabled;
         bool integrated = increment == "App03A1";
         bool field = persistent?.UsesField == true;
@@ -262,7 +264,7 @@ internal static class App02c1Dev
             {
                 apiStart.Environment["App02C6__ClockFile"] = persistent.ClockPath;
                 apiStart.Environment["App03__Workspace"] = "true";
-                if (traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled))
+                if (traceResume || traceUpgrade || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled))
                     apiStart.Environment["App03__CatalogWitness"] = "true";
                 if (persistent.UsesBusinessDay)
                     apiStart.Environment["App03__DayBootstrap"] = App03DayBootstrap.Version;
@@ -321,7 +323,7 @@ internal static class App02c1Dev
             await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
             int webPort = persistent?.WebPort ?? FreePort();
             string webUrl = $"http://127.0.0.1:{webPort}";
-            bool traceProxy = traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled);
+            bool traceProxy = traceResume || traceUpgrade || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled);
             string portArg = webPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
             // The canonical Vite configuration is unchanged. Only the hosted synthetic
             // diagnostic host uses the fenced programmatic DEV launcher.

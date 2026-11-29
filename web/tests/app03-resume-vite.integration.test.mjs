@@ -12,8 +12,9 @@ const launcher = fileURLToPath(new URL('../ci/run-app03-resume-vite.mjs', import
 const prefix = 'APP03_RESUME_PROXY '
 const session = '/api/synthetic/app02c1/session'
 const catalog = '/api/synthetic/app02c2/catalog'
+const replay = '/api/synthetic/app02c4/deliver'
 const header = 'x-fmcg-app03-catalog-witness'
-const ids = ['1', '2', '3', '4'].map(x => x.repeat(32))
+const ids = ['1', '2', '3', '4', '5'].map(x => x.repeat(32))
 
 test('launcher rejects missing opt-in and arbitrary CLI config before loading Vite', { timeout: 10000 }, async () => {
   const child = spawn(process.execPath, [launcher, '5173'], {
@@ -35,10 +36,12 @@ test('real Vite DEV proxy correlates response, client abort and upstream failure
     assert.equal(process.platform, 'win32')
     assert.equal(process.env.GITHUB_ACTIONS, 'true')
     assert.equal(process.env.RUNNER_OS, 'Windows')
-    const upstreamIds = [], upstreamHosts = []
+    const upstreamIds = [], upstreamHosts = [], upstreamMethods = []
     const upstream = createServer((req, res) => {
       upstreamIds.push(req.headers[header])
       upstreamHosts.push(req.headers.host)
+      upstreamMethods.push(req.method)
+      req.resume()
       if (req.headers[header] === ids[1]) {
         res.writeHead(200, { 'content-type': 'text/plain' })
         res.write('partial')
@@ -98,9 +101,9 @@ test('real Vite DEV proxy correlates response, client abort and upstream failure
       assert.ok(predicate(), 'Missing ' + description)
     }
     await until(() => ready, 'diagnostic Vite readiness', 20000)
-    function send(route, id, abort = false) {
+    function send(route, id, abort = false, method = 'GET') {
       return new Promise((resolve, reject) => {
-        const req = request({ host: '127.0.0.1', port, path: route, method: 'GET',
+        const req = request({ host: '127.0.0.1', port, path: route, method,
           headers: { [header]: id, authorization: 'Bearer private-token' } }, res => {
           if (abort) {
             res.once('data', () => { res.destroy(); resolve('aborted') })
@@ -115,7 +118,7 @@ test('real Vite DEV proxy correlates response, client abort and upstream failure
         })
         req.once('error', reject)
         req.setTimeout(5000, () => req.destroy(new Error('controlled proxy test deadline')))
-        req.end()
+        req.end(method === 'POST' ? 'private-body' : undefined)
       })
     }
     assert.deepEqual(await send(session + '?private=value', ids[0]), { status: 200, body: 'ok' })
@@ -125,11 +128,14 @@ test('real Vite DEV proxy correlates response, client abort and upstream failure
     await send(session, ids[2]).catch(() => undefined)
     await until(() => rows.some(r => r.id === ids[2] && r.phase === 'proxy-error'), 'upstream error witness')
     assert.deepEqual(await send('/api/unrelated', ids[3]), { status: 200, body: 'ok' })
+    assert.deepEqual(await send(replay, ids[4], false, 'POST'), { status: 200, body: 'ok' })
+    await until(() => rows.some(r => r.id === ids[4] && r.phase === 'client-finish'), 'upgrade replay finish')
     assert.deepEqual(upstreamIds, ids)
+    assert.deepEqual(upstreamMethods, ['GET', 'GET', 'GET', 'GET', 'POST'])
     assert.deepEqual(upstreamHosts, ids.map(() => 'localhost:5116'))
     assert.ok(rows.every(r => r.vitePid === child.pid && r.id !== ids[3]))
     for (const phase of ['ingress','upstream-request','upstream-headers','upstream-end','client-finish'])
-      assert.ok(rows.some(r => r.id === ids[0] && r.phase === phase), phase)
+      for (const id of [ids[0], ids[4]]) assert.ok(rows.some(r => r.id === id && r.phase === phase), phase)
     assert.ok(rows.some(r => r.id === ids[1] && r.phase === 'upstream-headers'))
     assert.ok(!JSON.stringify(rows).includes('private'))
   })

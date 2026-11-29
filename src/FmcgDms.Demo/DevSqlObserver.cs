@@ -66,6 +66,11 @@ internal sealed class DevSqlObserver : IAsyncDisposable
 
     private static (string Sample, string Receipt) Names(string profile, string scope, string tenant)
     {
+        if (scope == "upgrade")
+        {
+            string suffix = tenant == "tenant-a" ? "a" : "b";
+            return ($"sql-upgrade-{suffix}.ndjson", $"sql-upgrade-{suffix}-observer.json");
+        }
         if (scope == "resume")
         {
             if (profile == "app03-6" && tenant == "tenant-a")
@@ -370,7 +375,7 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             var identity = new { name = run.Name(tenant), id = run.Id, tenant };
             if (await db.ExecuteScalarAsync<int>(new CommandDefinition(ownership, identity, commandTimeout: 1, cancellationToken: ct)) != 1)
                 throw new InvalidOperationException();
-            if (scope == "resume" &&
+            if ((scope is "resume" or "upgrade") &&
                 await db.ExecuteScalarAsync<int>(new CommandDefinition("""
                     SELECT COUNT(*) FROM dbo.LocalApp03Session WHERE RunId=@id AND TenantId=@tenant
                     """, identity, commandTimeout: 1, cancellationToken: ct)) != 1)

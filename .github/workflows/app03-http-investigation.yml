@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/app03-http-investigation.yml'
+      - 'src/FmcgDms.Demo/App03FieldUpgradeEvidence.cs'
   workflow_dispatch:
 
 permissions:

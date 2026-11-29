@@ -7,14 +7,16 @@ internal static class App03CatalogTrace
 {
     private const string Catalog = "/api/synthetic/app02c2/catalog";
     private const string Session = "/api/synthetic/app02c1/session";
+    private const string UpgradeReplay = "/api/synthetic/app02c4/deliver";
     private const string Header = "X-Fmcg-App03-Catalog-Witness";
 
     internal static async Task Observe(HttpContext context, Func<Task> next, Action<string> write)
     {
         // No arbitrary request fields, SQL values, tokens, URLs or exception messages are recorded.
         string? route = context.Request.Path.Value;
-        if (!HttpMethods.IsGet(context.Request.Method)
-            || route is not (Catalog or Session)
+        bool eligible = HttpMethods.IsGet(context.Request.Method) && route is (Catalog or Session)
+            || HttpMethods.IsPost(context.Request.Method) && route == UpgradeReplay;
+        if (!eligible
             || !context.Request.Headers.TryGetValue(Header, out var value) || value.Count != 1
             || !Guid.TryParseExact(value.ToString(), "N", out Guid parsed)
             || parsed.ToString("N") != value.ToString())

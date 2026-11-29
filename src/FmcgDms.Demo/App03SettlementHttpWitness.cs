@@ -9,6 +9,7 @@ internal static class App03SettlementHttpWitness
     internal const string Route = "/api/synthetic/app02c2/catalog";
     internal const string Header = "X-Fmcg-App03-Catalog-Witness";
     internal const string SessionRoute = "/api/synthetic/app02c1/session";
+    internal const string UpgradeReplayRoute = "/api/synthetic/app02c4/deliver";
 
     internal sealed record Context(string Output, string Source, string RunId);
 
@@ -55,14 +56,22 @@ internal static class App03SettlementHttpWitness
         }
     }
 
+    // Only the existing same-command replay in CheckUpgrade is observed. The caller
+    // still performs its original status, JSON and independent SQL assertions.
+    internal static Task<HttpResponseMessage> ObserveUpgradeReplay(Context? witness, int apiPid, int vitePid,
+        TimeSpan timeout, CancellationToken caller, Func<string?, Task<HttpResponseMessage>> send) =>
+        witness is null ? send(null) : ObserveCore(witness.Output, witness.Source, witness.RunId,
+            "upgrade-replay", apiPid, vitePid, timeout, caller, id => send(id), UpgradeReplayRoute,
+            "tenant-a", "upgrade-replay-http", "APP03_UPGRADE_REPLAY_HTTP_V1", method: "POST");
+
     private static async Task<T> ObserveCore<T>(string output, string source, string runId, string checkpoint,
         int apiPid, int vitePid, TimeSpan timeout, CancellationToken caller, Func<string, Task<T>> send,
-        string route, string tenant, string prefix, string schema, Func<T, Task<string>>? verify = null)
+        string route, string tenant, string prefix, string schema, Func<T, Task<string>>? verify = null, string method = "GET")
     {
         string id = Guid.NewGuid().ToString("N");
         DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
         Write("start", new { schema, source, runId, checkpoint, tenant, id,
-            route, method = "GET", apiPid, vitePid, startedUtc, timeoutMs = timeout.TotalMilliseconds });
+            route, method, apiPid, vitePid, startedUtc, timeoutMs = timeout.TotalMilliseconds });
         long started = Stopwatch.GetTimestamp();
         string outcome = "UNEXPECTED_FAILURE";
         string assertion = verify is null ? "NOT_APPLICABLE" : "NOT_RUN";
@@ -107,7 +116,7 @@ internal static class App03SettlementHttpWitness
         finally
         {
             Write("end", new { schema, source, runId, checkpoint, tenant, id,
-                route, method = "GET", apiPid, vitePid, startedUtc, endedUtc = DateTimeOffset.UtcNow,
+                route, method, apiPid, vitePid, startedUtc, endedUtc = DateTimeOffset.UtcNow,
                 elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds, timeoutMs = timeout.TotalMilliseconds,
                 outcome, status, assertion, responseReceivedUtc, responseElapsedMs, callerCancelled = caller.IsCancellationRequested });
         }

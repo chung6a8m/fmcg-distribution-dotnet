@@ -87,7 +87,7 @@ internal sealed class App03DevSession
         bool verifyField = false, bool startBeforeField = false, bool settlement = false, bool finance = false,
         bool closeReadiness = false, bool tripClosure = false, bool successor = false, bool splitSuccessorLots = false,
         bool catalogWitness = false, App03SettlementHttpWitness.Context? resumeWitness = null,
-        string resumeCheckpoint = "")
+        string resumeCheckpoint = "", bool upgradeWitness = false)
     {
         if (operation == "Verify") { await App03DevSessionEvidence.Run(root, source); return; }
         if (operation == "VerifyWorkspace") { await App03WorkspaceEvidence.Run(root, source); return; }
@@ -170,7 +170,7 @@ internal sealed class App03DevSession
             if (operation == "Start") await session.Begin();
             else await session.Verify();
             await App02c1Dev.Run("Interactive", root, source, "App03A1", session, observe, catalogWitness,
-                resumeWitness, resumeCheckpoint);
+                resumeWitness, resumeCheckpoint, upgradeWitness);
         }
         finally
         {

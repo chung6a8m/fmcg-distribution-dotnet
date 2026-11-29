@@ -103,11 +103,12 @@ internal static partial class App03FieldEvidence
     }
 
     private static async Task<HttpResponseMessage> Send(App03DevHost host, string path, CancellationToken ct,
-        object? input = null, string? token = null)
+        object? input = null, string? token = null, string? witnessId = null)
     {
         using var request = new HttpRequestMessage(input is null ? HttpMethod.Get : HttpMethod.Post, host.WebUrl + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token ?? host.SourceToken);
         if (input is not null) request.Content = JsonContent.Create(input);
+        if (witnessId is not null) request.Headers.Add(App03SettlementHttpWitness.Header, witnessId);
         return await host.Client.SendAsync(request, ct);
     }
 
