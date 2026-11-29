@@ -1,0 +1,166 @@
+"""Source-bound, fail-closed client trace inventory; raw proxy/API log review remains required."""
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from verify_dev_http_evidence import read_owned, require, utc
+from verify_app00a_jobs import load_json
+
+NONCE = re.compile(r"[0-9a-f]{32}\Z")
+POLICIES = {"windows-2022": (20348, "Legacy15", "15.0"), "windows-2025": (26100, "Win2025LocalDb17", "17.0")}
+FIELDS = ("source","runId","id","route","tenant","apiPid","vitePid","direction","casePhase","ordinal")
+STAGES = {"ticket-created","start-receipt-enter","start-receipt-exit","begin-return","send-enter","send-task-return","send-complete","send-fault","read-enter","read-exit","json-enter","json-exit","observation-lock-enter","observation-lock-acquired","observation-lock-exit","assertion-enter","assertion-exit","end-enter","end-receipt-enter","end-receipt-exit","end-return"}
+NET = {"net-"+x for x in ("RequestStart","RequestStop","RequestFailed","RequestLeftQueue","RequestHeadersStart","RequestHeadersStop","ResponseHeadersStart","ResponseHeadersStop","ResponseContentStart","ResponseContentStop")}
+
+def inspect_trace(q, p, mode):
+    require(q["schema"]=="REL755C7_CLIENT_V1" and all(q[k]==p[k] for k in FIELDS)
+            and q["mode"]==mode and q["outcome"]==p["outcome"] and q["status"]==p["status"]
+            and type(q["clientPid"]) is int and q["clientPid"]>0, "traceIdentity")
+    t=q["trace"]
+    rows=t["rows"]
+    require(type(rows) is list and 0<len(rows)<=128 and type(t["dropped"]) is int and t["dropped"]>=0
+            and type(t["unboundProcessCallbacksDuringWindow"]) is int and t["unboundProcessCallbacksDuringWindow"]>=0,"traceBound")
+    phases={}
+    net={}
+    prior=-1
+    for row in rows:
+        stage=row["phase"]
+        x=row["elapsedMs"]
+        require(stage in STAGES|NET and type(x) in (int,float) and math.isfinite(x) and prior<=x<1800000, "traceOrder")
+        utc(row["utc"])
+        for key in ("thread","pending","threads","completed","gen0","gen1","gen2"):
+            require(type(row[key]) is int and row[key]>=0,"processCounter")
+        prior=x
+        if stage in NET: net.setdefault(stage,[]).append(x)
+        else:
+            require(stage not in phases,"duplicatePhase")
+            phases[stage]=x
+    mandatory=["ticket-created","start-receipt-enter","start-receipt-exit","begin-return","send-enter","end-enter","end-receipt-enter","end-receipt-exit","end-return"]
+    if p["outcome"]=="RESPONSE_PARSED":
+        mandatory += ["send-task-return","send-complete","read-enter","read-exit","json-enter","json-exit"]
+        mandatory += ["assertion-enter","assertion-exit"] if p["route"]=="C1_SESSION" else ["observation-lock-enter","observation-lock-acquired","observation-lock-exit"]
+    missing=[k for k in mandatory if k not in phases]
+    order=["ticket-created","start-receipt-enter","start-receipt-exit","begin-return","send-enter","send-task-return","send-complete","send-fault","read-enter","read-exit","json-enter","json-exit","assertion-enter","assertion-exit","observation-lock-enter","observation-lock-acquired","observation-lock-exit","end-enter","end-receipt-enter","end-receipt-exit","end-return"]
+    actual=[phases[k] for k in order if k in phases]
+    require(actual==sorted(actual) and not ("send-complete" in phases and "send-fault" in phases),"phaseOrder")
+    intervals={}
+    for name,a,b in (("begin","ticket-created","begin-return"),("startReceipt","start-receipt-enter","start-receipt-exit"),("preSend","begin-return","send-enter"),("send","send-enter","send-complete"),("read","read-enter","read-exit"),("json","json-enter","json-exit"),("lockWait","observation-lock-enter","observation-lock-acquired"),("lockHeld","observation-lock-acquired","observation-lock-exit"),("endReceipt","end-receipt-enter","end-receipt-exit")):
+        intervals[name]=phases[b]-phases[a] if a in phases and b in phases else None
+    # EventSource is a best-effort execution-context witness, never fabricate connection attribution.
+    required_net=("net-RequestStart","net-RequestStop","net-ResponseHeadersStop","net-ResponseContentStop")
+    transport_complete=all(len(net.get(k,[]))==1 for k in required_net) if p["outcome"]=="RESPONSE_PARSED" else False
+    return dict(id=p["id"],route=p["route"],tenant=p["tenant"],direction=p["direction"],outcome=p["outcome"],
+                intervals=intervals,missing=missing,dropped=t["dropped"],transportComplete=transport_complete,net=net)
+
+def verify(root, expected):
+    def raw(p, limit=2*1024*1024):
+        return read_owned(root, Path(p), limit=limit)
+    def read(p):
+        return load_json(raw(p).decode("utf-8-sig"))
+    def stream(p, limit=2*1024*1024):
+        return [load_json(x) for x in raw(p, limit).decode("utf-8-sig").splitlines()]
+    cell = read("TestResults/rel755c7-cell.json")
+    require(cell["schema"] == "REL755C7_CELL_V1" and cell["scope"] == "NONOFFICIAL_DIAGNOSTIC_ONLY" and
+            all(cell.get(k) == v for k, v in expected.items()), "cell")
+    result = dict(schema="REL755C7_VERIFICATION_V1", **expected, officialEligible=False,
+                  scenarioOutcome=cell["scenarioOutcome"], bootstrapOutcome=cell["bootstrapOutcome"],
+                  status="INCOMPLETE", correlation="REQUIRES_INDEPENDENT_RAW_LOG_REVIEW")
+    if cell["bootstrapOutcome"] != "success":
+        return dict(result, status="BOOTSTRAP_NOT_READY")
+    leaf = cell["bootstrapReceipt"]
+    require(re.fullmatch(r"bootstrap-[0-9a-f]{32}\.json", leaf), "bootstrapLeaf")
+    boot=read("TestResults/LocalDbBootstrap/" + leaf)
+    build, policy, version = POLICIES[cell["os"]]
+    require(cell["build"] == build and cell["policy"] == policy and
+            boot["sourceHeadSha"] == cell["sourceHead"] and boot["workflowSha"] == cell["checkout"] and
+            boot["runId"] == cell["run"] and boot["runAttempt"] == cell["attempt"] and
+            boot["status"] == "READY" and boot["mode"] == "COLD" and
+            boot["imageVersion"] == cell["imageVersion"] and
+            re.fullmatch(re.escape(version)+r"\.[0-9]+\.[0-9]+", boot["engineVersion"]), "bootstrap")
+    if policy == "Win2025LocalDb17":
+        require(boot["compatibilityPolicy"] == policy and boot["runnerBuild"] == build and
+                boot["installedVersions"] == [boot["engineVersion"]] and
+                boot["selectedVersion"] == boot["engineVersion"], "candidateEngine")
+    result["engineVersion"] = boot["engineVersion"]
+
+    gaps, pairs, traces = [], [], []
+    folders=[x for x in (root/"TestResults/app02d2").glob("*") if NONCE.fullmatch(x.name)]
+    if len(folders)!=1: return dict(result,status="SCENARIO_NOT_RUN_OR_INCOMPLETE")
+    folder=folders[0]
+    rel=folder.relative_to(root)
+    source,run_id=cell["checkout"],folder.name
+    result["fixtureRunId"]=run_id
+    mode=cell["mode"]
+    require(mode in ("sync","deferred"),"receiptMode")
+    starts={p.name:p for p in folder.glob("d2-peer-*-*-start.json")}
+    ends={p.name:p for p in folder.glob("d2-peer-*-*-end.json")}
+    seen=set()
+    for name,p in sorted(starts.items()):
+        a=read(p.relative_to(root))
+        end=name.removesuffix("-start.json")+"-end.json"
+        if end not in ends:
+            gaps.append("missingEnd:"+a["id"])
+            continue
+        b=read(ends.pop(end).relative_to(root))
+        require(a["schema"]==b["schema"]=="D2_PEER_CLIENT_V1" and a["phase"]=="start" and b["phase"]=="end"
+                and all(a[k]==b[k] for k in FIELDS+("startedUtc",)) and a["source"]==source and a["runId"]==run_id
+                and NONCE.fullmatch(a["id"]) and a["id"] not in seen and a["timeoutMs"]==b["timeoutMs"]==3000
+                and utc(a["startedUtc"])<=utc(b["endedUtc"]),"clientPair")
+        seen.add(a["id"])
+        pairs.append(b)
+        pth=rel/f'rel755c7-{a["direction"]}-{a["id"]}.json'
+        if not (root/pth).is_file(): gaps.append("missingTrace:"+a["id"]); continue
+        trace=inspect_trace(read(pth),b,mode)
+        traces.append(trace)
+        if trace["missing"] or trace["dropped"]: gaps.append("incompleteTrace:"+a["id"])
+        if b["outcome"]=="RESPONSE_PARSED" and not trace["transportComplete"]: gaps.append("transportUnboundOrIncomplete:"+a["id"])
+    if ends: gaps.append("orphanEnd")
+    trace_files=list(folder.glob("rel755c7-*-*.json"))
+    trace_files=[p for p in trace_files if not p.name.endswith("-flush.json")]
+    if len(trace_files)!=len(traces): gaps.append("orphanTrace")
+    scopes={p["direction"] for p in pairs}
+    flushes=list(folder.glob("rel755c7-*-flush.json"))
+    flushed=set()
+    for f in flushes:
+        row=read(f.relative_to(root))
+        scope=row["direction"]
+        require(row["schema"]=="REL755C7_FLUSH_V1" and row["source"]==source and row["runId"]==run_id and
+                row["mode"]==mode and scope not in flushed and type(row["dropped"]) is int and row["dropped"]>=0,"flush")
+        flushed.add(scope)
+        count=sum(p["direction"]==scope for p in pairs)
+        if row["dropped"] or row["traceCount"]!=count or row["deferredCount"]!=(2*count if mode=="deferred" else 0): gaps.append("flushIncomplete:"+scope)
+    if scopes-flushed: gaps.append("missingFlush")
+    result.update(clientPairs=len(pairs),traces=traces,gaps=gaps,flushScopes=sorted(flushed))
+    if (folder/"sql-review.json").exists():
+        sql=read(rel/"sql-review.json")
+        require(sql["source"]==source and sql["runId"]==run_id,"sqlSource")
+        result.update(cases=len(sql["cases"]),passedCases=sum(c["status"]=="PASS" for c in sql["cases"]))
+    if cell["scenarioOutcome"]!="success": return dict(result,status="SCENARIO_FAILED_OR_NOT_RUN")
+    require(result.get("cases")==result.get("passedCases")==36 and
+        sum(len(c["comparisons"]) for c in sql["cases"])==1860 and
+        all(c["comparisons"] and all(x["expected"]==x["actual"] and x["diff"] is None for x in c["comparisons"]) for c in sql["cases"]), "sqlOracle")
+    junit=raw(Path("web/test-results-app02d2")/run_id/"junit.xml")
+    require(b"<!DOCTYPE" not in junit.upper() and b"<!ENTITY" not in junit.upper(),"xml")
+    j=ET.fromstring(junit)
+    require(j.tag=="testsuites" and j.get("tests")=="12" and all(j.get(k)=="0" for k in ("failures","errors","skipped")) and
+            len(j.findall("./testsuite/testcase"))==12 and hashlib.sha256(junit).hexdigest()==sql["browserReportSha256"].lower(),"browser")
+    if len(pairs)!=218 or len([p for p in pairs if p["direction"]=="initial" and p["route"]=="C1_SESSION"])!=2:
+        gaps.append("canonicalClientInventory")
+    if len([p for p in pairs if p["route"]=="LOCAL_DROP_ACK" and p["outcome"]=="HTTP_TRANSPORT_FAILURE"])!=2: gaps.append("localAckInventory")
+    return dict(result,status="SCENARIO_PASS_DIAGNOSTICS_INCOMPLETE" if gaps else "SCENARIO_PASS_RAW_REVIEW_PENDING")
+
+def main():
+    expected=dict(zip(("sourceHead","baseSha","checkout","run","attempt","scenario","os","mode"),
+        (os.environ[k] for k in ("SOURCE_HEAD","BASE_SHA","GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","SCENARIO","EXPECTED_OS","RECEIPT_MODE"))))
+    try: result=verify(Path.cwd(),expected)
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError,ET.ParseError) as ex:
+        result=dict(schema="REL755C7_VERIFICATION_V1",**expected,officialEligible=False,status="EVIDENCE_REJECTED",errorType=type(ex).__name__)
+    with Path("TestResults/rel755c7-verification.json").open("x",encoding="utf-8") as f: json.dump(result,f,indent=2)
+    print(result["status"])
+    return 0 if result["status"]=="SCENARIO_PASS_RAW_REVIEW_PENDING" else 1
+
+if __name__=="__main__": sys.exit(main())
