@@ -85,7 +85,15 @@ class DevHttpEvidenceTests(unittest.TestCase):
             self.write(str(prefix) + "-observer.json",
                        {"schema": "DEV_SQL_OBSERVER_V1", **identity, "pid": 123, "status": "ready",
                         "readinessSource": "flushedSample", "startupProof": {"status": "ready", "firstSampleUtc": "sample"},
-                        "startupBudgetMs": 4000, "startupElapsedMs": 1500, "startupFailure": "none"})
+                        "startupBudgetMs": 4000, "startupElapsedMs": 1500, "startupFailure": "none",
+                        "handshakeTransport": "syncPrivatePipe", "startupPollMode": "dedicatedThread",
+                        "handshakeElapsedMs": 1,
+                        "jobAttachedUtc": "2026-11-29T00:00:00+00:00",
+                        "handshakeStartedUtc": "2026-11-29T00:00:00.001+00:00",
+                        "handshakeSentUtc": "2026-11-29T00:00:00.002+00:00",
+                        "startupPollStartedUtc": "2026-11-29T00:00:00.003+00:00",
+                        "startupPollCompletedUtc": "2026-11-29T00:00:01+00:00",
+                        "startupDecisionUtc": "2026-11-29T00:00:01.500+00:00"})
             self.write(str(prefix) + "-cleanup.json",
                        {"schema": "DEV_SQL_OBSERVER_CLEANUP_V1", **identity, "cleanup": "exited", "exitCode": 0})
             rows = [{"event": "start", **identity, "pid": 123}, {"event": "available"},
@@ -96,6 +104,13 @@ class DevHttpEvidenceTests(unittest.TestCase):
         self.assertEqual(verify(self.root, self.expected)["readyObservers"], 2)
         p = self.folder / "d2-peer-initial-tenant-a-observer.json"
         row = json.loads((self.root / p).read_text())
+        for change in ({"handshakeTransport": "asyncPipe"}, {"startupPollMode": "threadPool"},
+                       {"handshakeElapsedMs": 4000},
+                       {"startupPollCompletedUtc": "2026-11-29T00:00:02+00:00"}):
+            with self.subTest(change=change):
+                self.write(p, {**row, **change})
+                with self.assertRaisesRegex(ValueError, "observerHandshake"):
+                    verify(self.root, self.expected)
         row["status"] = "startupTimeout"
         self.write(p, row)
         with self.assertRaisesRegex(ValueError, "observerAdmission"):

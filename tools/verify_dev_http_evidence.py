@@ -192,6 +192,13 @@ def verify(root, expected):
                         observer["startupBudgetMs"] == 4000 and
                         0 <= observer["startupElapsedMs"] < 4000 and observer["startupFailure"] == "none",
                         "observerAdmission")
+                require(observer["handshakeTransport"] == "syncPrivatePipe" and
+                        observer["startupPollMode"] == "dedicatedThread" and
+                        0 <= observer["handshakeElapsedMs"] <= observer["startupElapsedMs"] and
+                        utc(observer["jobAttachedUtc"]) <= utc(observer["handshakeStartedUtc"]) <=
+                        utc(observer["handshakeSentUtc"]) <= utc(observer["startupPollStartedUtc"]) <=
+                        utc(observer["startupPollCompletedUtc"]) <= utc(observer["startupDecisionUtc"]),
+                        "observerHandshake")
                 require(cleanup["schema"] == "DEV_SQL_OBSERVER_CLEANUP_V1" and
                         cleanup["cleanup"] == "exited" and cleanup["exitCode"] == 0, "observerCleanup")
                 rows = [json.loads(line) for line in read_owned(root, folder / (prefix + "-sql.ndjson")).splitlines()]

@@ -122,6 +122,89 @@ public sealed class DevSqlObserverProtocolTests : IDisposable
             (_, _) => Task.CompletedTask, cancel.Token));
     }
 
+    private sealed class HandshakeWriter(Action onWrite, Action onFlush) : StringWriter
+    {
+        public int Writes { get; private set; }
+        public int Flushes { get; private set; }
+        public override void WriteLine(string? value)
+        {
+            Writes++;
+            onWrite();
+            base.WriteLine(value);
+        }
+        public override void Flush()
+        {
+            Flushes++;
+            onFlush();
+            base.Flush();
+        }
+    }
+
+    [Theory]
+    [InlineData("ready", "none", 1)]
+    [InlineData("late-before", "deadline", 0)]
+    [InlineData("late-after", "deadline", 1)]
+    [InlineData("exit-before", "childExited", 0)]
+    [InlineData("exit-after", "childExited", 1)]
+    public void Start_frame_is_sent_once_and_admitted_only_within_original_budget(
+        string mode, string failure, int writes)
+    {
+        int ms = mode == "late-before" ? 4000 : 10;
+        bool exited = mode == "exit-before";
+        using var writer = new HandshakeWriter(() => { }, () =>
+        {
+            if (mode == "late-after") ms = 4000;
+            if (mode == "exit-after") exited = true;
+        });
+        var result = DevSqlObserverProtocol.SendStart(writer, () => exited,
+            () => TimeSpan.FromMilliseconds(ms), TimeSpan.FromSeconds(4), CancellationToken.None);
+        Assert.Equal(failure, result.Failure);
+        Assert.Equal(writes, writer.Writes);
+        Assert.Equal(writes, writer.Flushes);
+        Assert.Equal(writes == 1 ? "start" + writer.NewLine : "", writer.ToString());
+        Assert.Equal(writes == 1, result.SentUtc.HasValue);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Start_frame_cancellation_is_not_admission(bool before)
+    {
+        using var cancel = new CancellationTokenSource();
+        if (before) cancel.Cancel();
+        using var writer = new HandshakeWriter(() => { }, () => cancel.Cancel());
+        Assert.ThrowsAny<OperationCanceledException>(() => DevSqlObserverProtocol.SendStart(writer,
+            () => false, () => TimeSpan.Zero, TimeSpan.FromSeconds(4), cancel.Token));
+        Assert.Equal(before ? 0 : 1, writer.Writes);
+    }
+
+    [Fact]
+    public void Failed_pipe_write_is_not_retried()
+    {
+        using var writer = new HandshakeWriter(() => throw new IOException(), () => { });
+        Assert.Throws<IOException>(() => DevSqlObserverProtocol.SendStart(writer, () => false,
+            () => TimeSpan.Zero, TimeSpan.FromSeconds(4), CancellationToken.None));
+        Assert.Equal(1, writer.Writes);
+        Assert.Equal(0, writer.Flushes);
+    }
+
+    [Fact]
+    public async Task Dedicated_poll_runs_outside_thread_pool_and_preserves_proof_checks()
+    {
+        WriteProof();
+        bool? poolThread = null;
+        DateTimeOffset? started = null, completed = null;
+        var decision = await DevSqlObserverProtocol.WaitForStartupDedicated(
+            () => { poolThread = Thread.CurrentThread.IsThreadPoolThread; return Read(); },
+            () => false, () => TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4),
+            CancellationToken.None, value => started = value, value => completed = value);
+        Assert.Equal("ready", decision.Proof?.Status);
+        Assert.Equal(false, poolThread);
+        Assert.NotNull(started);
+        Assert.NotNull(completed);
+        Assert.True(started <= completed);
+    }
+
     [Theory]
     [InlineData(1, "exited", 1)]
     [InlineData(2, "jobClosed", 2)]

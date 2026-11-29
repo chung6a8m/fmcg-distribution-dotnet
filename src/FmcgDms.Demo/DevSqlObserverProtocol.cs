@@ -43,6 +43,50 @@ internal static class DevSqlObserverProtocol
         DateTimeOffset FirstSampleStartedUtc, DateTimeOffset FirstSampleUtc);
 
     internal sealed record StartupDecision(StartupProof? Proof, string Failure);
+    internal sealed record HandshakeDecision(DateTimeOffset? SentUtc, string Failure);
+
+    // Only a fixed short frame on a fresh, private, empty redirected stdin pipe.
+    // No asynchronous write/flush is left pending during reap. The monotonic
+    // admission fence still rejects a late OS write or a delayed parent continuation.
+    internal static HandshakeDecision SendStart(TextWriter pipe, Func<bool> childExited,
+        Func<TimeSpan> elapsed, TimeSpan budget, CancellationToken ct)
+    {
+        string Check()
+        {
+            ct.ThrowIfCancellationRequested();
+            if (elapsed() >= budget) return "deadline";
+            return childExited() ? "childExited" : "none";
+        }
+
+        string failure = Check();
+        if (failure != "none") return new(null, failure);
+        pipe.WriteLine("start");
+        pipe.Flush();
+        DateTimeOffset sent = DateTimeOffset.UtcNow;
+        return new(sent, Check());
+    }
+
+    // Run the same proof/monotonic/cancellation checks off the ThreadPool. The
+    // dedicated thread owns its bounded polling loop; await its completion before
+    // disposing the Process. Delay never enqueues a timer continuation.
+    internal static Task<StartupDecision> WaitForStartupDedicated(Func<StartupProof?> readProof,
+        Func<bool> childExited, Func<TimeSpan> elapsed, TimeSpan budget, CancellationToken ct,
+        Action<DateTimeOffset> started, Action<DateTimeOffset> completed)
+        => Task.Factory.StartNew(() =>
+        {
+            started(DateTimeOffset.UtcNow);
+            try
+            {
+                return WaitForStartup(readProof, childExited, elapsed, budget,
+                    (delay, token) =>
+                    {
+                        token.WaitHandle.WaitOne(delay);
+                        token.ThrowIfCancellationRequested();
+                        return Task.CompletedTask;
+                    }, ct).GetAwaiter().GetResult();
+            }
+            finally { completed(DateTimeOffset.UtcNow); }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     // Read the first three flushed records from the owned child, not the async stdout marker.
     // Partial/malformed data is not proof. The caller fences admission with its monotonic deadline.

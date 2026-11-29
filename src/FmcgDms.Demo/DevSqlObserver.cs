@@ -92,8 +92,9 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         int? pid = null;
         TimeSpan startupBudget = TimeSpan.FromSeconds(scope == "resume" ? 8 : 4);
         long? startupStamp = null;
-        DateTimeOffset? handshakeStartedUtc = null, handshakeSentUtc = null, startupDecisionUtc = null;
-        double? startupElapsedMs = null;
+        DateTimeOffset? jobAttachedUtc = null, handshakeStartedUtc = null, handshakeSentUtc = null,
+            startupPollStartedUtc = null, startupPollCompletedUtc = null, startupDecisionUtc = null;
+        double? handshakeElapsedMs = null, startupElapsedMs = null;
         DevSqlObserverProtocol.StartupProof? startupProof = null;
         try
         {
@@ -116,6 +117,7 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             process = Process.Start(info) ?? throw new InvalidOperationException();
             pid = process.Id;
             job.Attach(process);
+            jobAttachedUtc = DateTimeOffset.UtcNow;
             observer = new(process, job, directory, source, runId, profile, scope, tenant, names.Receipt);
             process.OutputDataReceived += (_, e) => observer.OnOutput(e.Data);
             process.ErrorDataReceived += (_, e) =>
@@ -130,14 +132,19 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             DateTimeOffset handshakeStart = DateTimeOffset.UtcNow;
             handshakeStartedUtc = handshakeStart;
             startup.CancelAfter(startupBudget);
-            await process.StandardInput.WriteLineAsync("start").WaitAsync(startup.Token);
-            await process.StandardInput.FlushAsync().WaitAsync(startup.Token);
-            handshakeSentUtc = DateTimeOffset.UtcNow;
-            var decision = await DevSqlObserverProtocol.WaitForStartup(
-                () => DevSqlObserverProtocol.ReadStartup(Path.Combine(directory, names.Sample), source,
-                    runId, profile, scope, tenant, process.Id, handshakeStart, DateTimeOffset.UtcNow),
-                () => process.HasExited, () => Stopwatch.GetElapsedTime(budgetStart), startupBudget,
-                (delay, token) => Task.Delay(delay, token), startup.Token);
+            // The pipe is private, newly created, empty, and carries only one short start frame.
+            // Send synchronously after the job attach; do not queue async write/flush continuations.
+            var handshake = DevSqlObserverProtocol.SendStart(process.StandardInput, () => process.HasExited,
+                () => Stopwatch.GetElapsedTime(budgetStart), startupBudget, startup.Token);
+            handshakeSentUtc = handshake.SentUtc;
+            handshakeElapsedMs = Stopwatch.GetElapsedTime(budgetStart).TotalMilliseconds;
+            var decision = handshake.Failure == "none"
+                ? await DevSqlObserverProtocol.WaitForStartupDedicated(
+                    () => DevSqlObserverProtocol.ReadStartup(Path.Combine(directory, names.Sample), source,
+                        runId, profile, scope, tenant, process.Id, handshakeStart, DateTimeOffset.UtcNow),
+                    () => process.HasExited, () => Stopwatch.GetElapsedTime(budgetStart), startupBudget,
+                    startup.Token, time => startupPollStartedUtc = time, time => startupPollCompletedUtc = time)
+                : new DevSqlObserverProtocol.StartupDecision(null, handshake.Failure);
             // Recheck at the actual parent admission boundary. Never promote after timeout/cleanup.
             startup.Token.ThrowIfCancellationRequested();
             bool exited = process.HasExited;
@@ -212,8 +219,9 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                     source, runId, profile, scope, tenant, pid, status, startedUtc,
                     endedUtc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds,
                     startupStages = stages, startupStageReceipts = receivedStages, stderrObserved = stderr, startupFailure = failure,
-                    startupBudgetMs = startupBudget.TotalMilliseconds, handshakeStartedUtc, handshakeSentUtc,
-                    startupDecisionUtc, startupElapsedMs,
+                    startupBudgetMs = startupBudget.TotalMilliseconds, jobAttachedUtc, handshakeStartedUtc, handshakeSentUtc,
+                    handshakeElapsedMs, handshakeTransport = "syncPrivatePipe", startupPollMode = "dedicatedThread",
+                    startupPollStartedUtc, startupPollCompletedUtc, startupDecisionUtc, startupElapsedMs,
                     readinessSource = startupProof is null ? null : "flushedSample",
                     startupProof = startupProof is null ? null : new
                     {
