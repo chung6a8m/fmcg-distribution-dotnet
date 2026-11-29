@@ -157,6 +157,10 @@ def verify(root, row, expected):
 
     seen = set()
     for path in sorted(folder.glob("d2-peer-*-start.json")):
+        if not re.fullmatch(r"d2-peer-.+-[0-9a-f]{32}-start\.json", path.name):
+            phase = owned(path.name)
+            require(phase["schema"] == "D2_PEER_PHASE_V1", "unexpectedStart")
+            continue
         first = owned(path.name)
         ident, scope = first["id"], first["direction"]
         require(NONCE.fullmatch(ident) and ident not in seen and scope in starts and
@@ -197,6 +201,10 @@ def verify(root, row, expected):
                 pair["snapshot"] = snapshot["status"]
         pairs.append(pair)
     for path in folder.glob("d2-peer-*-end.json"):
+        if not re.fullmatch(r"d2-peer-.+-[0-9a-f]{32}-end\.json", path.name):
+            phase = owned(path.name)
+            require(phase["schema"] == "D2_PEER_PHASE_V1", "unexpectedEnd")
+            continue
         last = owned(path.name)
         require(last["id"] in seen and path.name == f"d2-peer-{last['direction']}-{last['id']}-end.json", "orphanEnd")
     read_ops = {}
