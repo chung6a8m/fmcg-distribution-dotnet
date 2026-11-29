@@ -151,10 +151,13 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
         await using SqlConnection db = d2 is null
             ? await connections.OpenSyntheticScratchAsync(principal, ct)
             : await OpenD2(principal, ct);
+        Rel755c6Trace.Mark("transaction-start");
         await using SqlTransaction tx =
             (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        Rel755c6Trace.Mark("transaction-ready");
         try
         {
+            Rel755c6Trace.Mark("command-lock-start");
             string key = "APP01A2:" + Convert.ToHexString(SHA256.HashData(
                 Encoding.UTF8.GetBytes(tenant + "\0" + request.ProducerId + "\0" + request.CommandId)));
             bool mixedRuntime = d2 is not null && (connections.UsesApp02d3 || d2.Field);
@@ -170,6 +173,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 d2 = d2 with { D3Mode = await IsD3Trip(db, tx, tenant, request.TripId, ct), D3Runtime = connections.UsesApp02d3 };
             }
 
+            Rel755c6Trace.Mark("command-lock-and-scope-complete");
             string commandKind = d2 is null ? Kind : d2.Field ? "APP03_B_SALE_DELIVERY"
                 : d2.D3Mode ? "APP02D3_B_SALE_DELIVERY" : "APP02D2_B_SALE_DELIVERY";
             byte[] hash = CommandPayloadHash.Compute(commandKind, tenant, actor, request.SourceNumber, fields.ToArray());
@@ -193,7 +197,9 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                     SELECT Id FROM dbo.BusinessSource
                     WHERE TenantId=@Tenant AND BusinessCommandId=@Command
                     """, new { Tenant = tenant, Command = existing.Id }, tx, ct));
+                Rel755c6Trace.Mark("replay-commit-start");
                 await tx.CommitAsync(ct);
+                Rel755c6Trace.Mark("replay-commit-complete");
                 return new BusinessCommandOutcome(existing.Status, existing.OutcomeCode,
                     existing.ReasonCode, true, source);
             }
@@ -211,7 +217,9 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 await db.ExecuteAsync(Sql("""
                     INSERT dbo.D2SaleCommandScope(TenantId,CommandRowId,TripId) VALUES(@Tenant,@Command,@Trip)
                     """, new { Tenant = tenant, Command = commandId, Trip = request.TripId }, tx, ct));
+            Rel755c6Trace.Mark("posting-start");
             BusinessCommandOutcome result = await ValidateAndPost(db, tx, tenant, actor, commandId, request, d2, ct);
+            Rel755c6Trace.Mark("posting-complete");
 
             if (result.Status is not ("APPLIED" or "REJECTED"))
                 throw new InvalidOperationException("Command cannot persist an incomplete outcome.");
@@ -223,12 +231,16 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 """, new { Tenant = tenant, Id = commandId, result.Status,
                     Outcome = result.OutcomeCode, Reason = result.ReasonCode }, tx, ct)) != 1)
                 throw new InvalidOperationException("Command completion was not unique.");
+            Rel755c6Trace.Mark("commit-start");
             await tx.CommitAsync(ct);
+            Rel755c6Trace.Mark("commit-complete");
             return result;
         }
-        catch
+        catch (Exception ex)
         {
-            try { await tx.RollbackAsync(CancellationToken.None); }
+            Rel755c6Trace.Fault(ex);
+            Rel755c6Trace.Mark("rollback-start");
+            try { await tx.RollbackAsync(CancellationToken.None); Rel755c6Trace.Mark("rollback-complete"); }
             catch (InvalidOperationException) { /* SQL Server already rolled back. */ }
             throw;
         }
@@ -346,6 +358,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
             || trip.VehicleKind != "VEHICLE" || !trip.VehicleActive)
             return BusinessCommandOutcome.Rejected("TRIP_NOT_ELIGIBLE");
 
+        Rel755c6Trace.Mark("customer-sku-check-start");
         bool customerSkuEligible = await db.ExecuteScalarAsync<bool>(Sql("""
             SELECT CAST(CASE WHEN EXISTS (
                 SELECT 1 FROM dbo.Customer c WITH (HOLDLOCK)
@@ -357,6 +370,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                     AND c.IsActive=1 AND k.IsActive=1 AND (@D2=0 OR k.BaseUom=N'EA')
             ) THEN 1 ELSE 0 END AS bit)
             """, p, tx, ct));
+        Rel755c6Trace.Mark("customer-sku-check-complete");
         if (!customerSkuEligible)
             return BusinessCommandOutcome.Rejected("CUSTOMER_SHIPTO_OR_SKU_NOT_ELIGIBLE");
 

@@ -149,12 +149,17 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
             (_, _, true) => await connections.OpenApp02c2Async(principal, ct),
             _ => await connections.OpenSyntheticScratchAsync(principal, ct)
         };
+        Rel755c6Trace.Mark("transaction-start");
         await using SqlTransaction tx =
             (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        Rel755c6Trace.Mark("transaction-ready");
         try
         {
+            Rel755c6Trace.Mark("role-check-start");
             if (c2Role is not null)
                 await App02a3Sql.RequireRole(db, tx, tenant, actor, c2Role, ct);
+            Rel755c6Trace.Mark("role-check-complete");
+            Rel755c6Trace.Mark("command-identity-start");
             if (kind.StartsWith("F08_", StringComparison.Ordinal))
                 await RequireRefundScope(db, tx, tenant, actor, requiredRole, ct);
             if (loadTrip is Guid trip)
@@ -231,7 +236,9 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                         if (kind == "F06_APPROVE")
                             await RequireAdjustmentWarehouseScope(db, tx, tenant, actor, returnSource, ct);
                     }
+                    Rel755c6Trace.Mark("replay-commit-start");
                     await tx.CommitAsync(ct);
+                    Rel755c6Trace.Mark("replay-commit-complete");
                     return new BusinessCommandOutcome(existing.Status, existing.OutcomeCode,
                         existing.ReasonCode, true, oldSource);
                 }
@@ -245,7 +252,9 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
             if (existing is null)
                 await InsertReceivedCommand(db, tx, tenant, actor, request, commandRowId, hash, c2Role, loadTrip, deliveryTrip, ct, d1GrantTrip, d1Load, isF05Return);
 
+            Rel755c6Trace.Mark("command-apply-start");
             BusinessCommandOutcome result = await apply(db, tx, tenant, actor, commandRowId, ct);
+            Rel755c6Trace.Mark("command-apply-complete");
             if (result.Status is not ("APPLIED" or "REJECTED"))
                 throw new InvalidOperationException("Only completed outcomes can be persisted.");
             await db.ExecuteAsync(Sql($"""
@@ -258,12 +267,16 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                     Tenant = tenant, Id = commandRowId, result.Status,
                     Outcome = result.OutcomeCode, Reason = result.ReasonCode
                 }, tx, ct));
+            Rel755c6Trace.Mark("commit-start");
             await tx.CommitAsync(ct);
+            Rel755c6Trace.Mark("commit-complete");
             return result;
         }
-        catch
+        catch (Exception ex)
         {
-            try { await tx.RollbackAsync(CancellationToken.None); }
+            Rel755c6Trace.Fault(ex);
+            Rel755c6Trace.Mark("rollback-start");
+            try { await tx.RollbackAsync(CancellationToken.None); Rel755c6Trace.Mark("rollback-complete"); }
             catch (InvalidOperationException) { /* Already rolled back by SQL Server. */ }
             throw;
         }
