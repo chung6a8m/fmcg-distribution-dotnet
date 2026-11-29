@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.REL75_SOURCE_SHA }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Freeze original collector and prove experiment-only source scope
         shell: bash
@@ -36,7 +36,8 @@ jobs:
           test "$PR_BASE_SHA" = "$REL755B4_PARENT_SHA"
           test "$GITHUB_HEAD_REF" = test/rel755b4-native-file-io
           test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
-          test "$(git rev-parse HEAD^)" = "$REL755B4_PARENT_SHA"
+          test "$(git rev-parse HEAD^^)" = "$REL755B4_PARENT_SHA"
+          test "$(git rev-parse HEAD^)" = "d6d5f8d96d39105c12ad377c224098a547f83f5d"
           expected="$(printf '%s\n' .github/workflows/rel755b4-native-io.yml docs/roadmap/rel755b4-native-file-io.md scripts/Invoke-Rel755B4InstanceRoute.ps1 scripts/Rel755B4-NativeIo.ps1 scripts/rel755b4_instance_route.py tests/ci/Test-Rel755B4NativeIo.ps1 tests/ci/test_rel755b4_instance_route.py tools/Rel755B4NativeIo/Program.cs tools/Rel755B4NativeIo/Rel755B4NativeIo.csproj)"
           test "$(git diff --name-only "$REL755B4_PARENT_SHA" HEAD | sort)" = "$expected"
       - name: Verify original and new matrix contracts
@@ -78,7 +79,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.REL75_SOURCE_SHA }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:

@@ -171,13 +171,19 @@ internal static class Program
         int? lost=null,sourceLost=null,hresult=null; bool armed=false,stopped=false,drained=false,stopSeen=false;
         string? bootEnd=null; DateTime? readyAt=null;
         Task? polling=null,consumer=null;
-        string status="UNAVAILABLE";
+        string status="UNAVAILABLE", stage="SESSION_CREATE"; string? errorStage=null,errorKind=null;
         try
         {
             string sessionName="REL755B4-"+nonce;
             using var trace=new TraceEventSession(sessionName, TraceEventSessionOptions.Create|TraceEventSessionOptions.NoRestartOnCreate);
             trace.StopOnDispose=true;
             trace.BufferSizeMB=64;
+            // In pinned TraceEvent, accessing Source starts a regular session.
+            // EnableKernelProvider must be FIRST; otherwise it throws on IsValidSession.
+            stage="ENABLE_KERNEL";
+            trace.EnableKernelProvider(KernelTraceEventParser.Keywords.Process|KernelTraceEventParser.Keywords.Thread|
+                    KernelTraceEventParser.Keywords.FileIO|KernelTraceEventParser.Keywords.FileIOInit|KernelTraceEventParser.Keywords.DiskFileIO);
+            stage="ATTACH_SOURCE";
             var source=trace.Source;
             var kernel=source.Kernel;
             kernel.ProcessStart += d =>
@@ -228,9 +234,9 @@ internal static class Program
             };
             try
             {
-                trace.EnableKernelProvider(KernelTraceEventParser.Keywords.Process|KernelTraceEventParser.Keywords.Thread|
-                    KernelTraceEventParser.Keywords.FileIO|KernelTraceEventParser.Keywords.FileIOInit|KernelTraceEventParser.Keywords.DiskFileIO);
+                stage="PROCESS_CONSUMER";
                 consumer=Task.Run(()=>source.Process());
+                stage="POLL_AND_CANARY";
                 polling=Task.Run(()=>{
                     while(!cancel.IsCancellationRequested)
                     {
@@ -264,6 +270,7 @@ internal static class Program
                 }
                 if(armed)
                 {
+                    stage="CAPTURE_WINDOW";
                     readyAt=DateTime.UtcNow;
                     using(var f=new FileStream(Path.Combine(dir,"ready.tmp"),FileMode.CreateNew,FileAccess.Write,FileShare.None))
                     using(var w=new StreamWriter(f,new UTF8Encoding(false)))w.Write(nonce);
@@ -282,8 +289,11 @@ internal static class Program
                     }
                 }
             }
+            catch (Exception ex) {errorStage=stage;errorKind=ex.GetType().Name;hresult=ex.HResult;throw;}
             finally
             {
+                if (errorStage is null && !armed) errorStage=stage;
+                stage="STOP_AND_DRAIN";
                 cancel.Cancel();
                 if(polling is not null && !polling.Wait(3000))throw new InvalidOperationException("POLL_TIMEOUT");
                 try {lost=trace.EventsLost;} catch {lost=null;}
@@ -293,7 +303,7 @@ internal static class Program
             status=armed && stopSeen && stopped && drained && lost==0 && sourceLost==0 && engineOverflow==0 &&
                 holdOverflow==0 && pairer.Overflow==0 && pairer.Collisions==0 ? "OK":"PARTIAL";
         }
-        catch(Exception ex){hresult=ex.HResult;status="UNAVAILABLE";}
+        catch(Exception ex){hresult ??= ex.HResult;errorStage ??= stage;errorKind ??= ex.GetType().Name;status="UNAVAILABLE";}
         finally
         {
             cancel.Cancel();
@@ -309,7 +319,7 @@ internal static class Program
                 }).OrderBy(e=>e.startUtc).ToArray();
                 var receipt=new {schema="REL755B4_NATIVE_IO_V1",nonce,arm,iteration=int.Parse(Env("REL755B4_ITERATION"),CultureInfo.InvariantCulture),
                     sourceHeadSha=Env("REL75_SOURCE_SHA"),workflowSha=Env("GITHUB_SHA"),runId=Env("GITHUB_RUN_ID"),runAttempt=Env("GITHUB_RUN_ATTEMPT"),
-                    status,hresult,sessionId=session,captureStartUtc=Utc(captureStart),readyUtc=readyAt is DateTime ready?Utc(ready):null,
+                    status,hresult,errorStage,errorKind,sessionId=session,captureStartUtc=Utc(captureStart),readyUtc=readyAt is DateTime ready?Utc(ready):null,
                     bootstrapEndUtc=bootEnd,captureEndUtc=Utc(DateTime.UtcNow),armed,stopSeen,stopped,drained,eventsLost=lost,sourceEventsLost=sourceLost,
                     canaryPaired=canaryPair.Rows.Any(r=>r.NtStatus==0),canaryCollisions=canaryPair.Collisions,
                     engineOverflow,holdOverflow,openOverflow=pairer.Overflow,irpCollisions=pairer.Collisions,outsideScopeCreates=outside,

@@ -166,12 +166,14 @@ def native(r, identity):
     n = r["nativeIo"]
     if n is None:
         return dict(complete=False,status=r["nativeCaptureStatus"],failedOpens=[],engineExits=[],logs=[])
-    keys={"schema","nonce","arm","iteration","sourceHeadSha","workflowSha","runId","runAttempt","status","hresult",
+    keys={"schema","nonce","arm","iteration","sourceHeadSha","workflowSha","runId","runAttempt","status","hresult","errorStage","errorKind",
           "sessionId","captureStartUtc","readyUtc","bootstrapEndUtc","captureEndUtc","armed","stopSeen","stopped","drained",
           "eventsLost","sourceEventsLost","canaryPaired","canaryCollisions","engineOverflow","holdOverflow","openOverflow","irpCollisions",
           "outsideScopeCreates","engines","opens","desiredAccessAvailable"}
     check(set(n)==keys and n["schema"]=="REL755B4_NATIVE_IO_V1" and re.fullmatch("[a-f0-9]{32}",n["nonce"])
           and (n["arm"],n["iteration"])==(r["arm"],r["iteration"]) and all(n[k]==v for k,v in identity.items()),"native-identity")
+    check(n["errorStage"] is None or n["errorStage"] in ("SESSION_CREATE","ENABLE_KERNEL","ATTACH_SOURCE","PROCESS_CONSUMER","POLL_AND_CANARY","CAPTURE_WINDOW","STOP_AND_DRAIN"),"error-stage")
+    check(n["errorKind"] is None or re.fullmatch("[A-Za-z][A-Za-z0-9]{0,63}Exception",n["errorKind"]),"error-kind")
     check(n["status"] in ("OK","PARTIAL","UNAVAILABLE") and n["status"]==r["nativeCaptureStatus"]
           and n["desiredAccessAvailable"] is False,"native-status")
     start,end=stamp(n["captureStartUtc"]),stamp(n["captureEndUtc"])

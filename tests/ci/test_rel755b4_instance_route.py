@@ -11,7 +11,7 @@ def fixture():
     e=dict(pid=42,startUtc=T+"02Z",parentPid=41,stopUtc=T+"04Z",etwExitStatus=h["exitCode"],handleMatchCount=1,handle=h)
     o=dict(sequence=1,pid=42,startUtc=T+"03Z",family="master.mdf",createOptions=1,shareAccess=3,createDisposition=1,fileAttributes=0,
            desiredAccess=None,endUtc=T+"03.001Z",ntStatus=3221225506)
-    n=dict(**ID,schema="REL755B4_NATIVE_IO_V1",nonce="d"*32,arm="instance-mount",iteration=1,status="OK",hresult=None,
+    n=dict(**ID,schema="REL755B4_NATIVE_IO_V1",nonce="d"*32,arm="instance-mount",iteration=1,status="OK",hresult=None,errorStage=None,errorKind=None,
            sessionId=1,captureStartUtc=T+"00Z",readyUtc=T+"01Z",bootstrapEndUtc=T+"05Z",captureEndUtc=T+"07Z",
            armed=True,stopSeen=True,stopped=True,drained=True,eventsLost=0,sourceEventsLost=0,canaryPaired=True,canaryCollisions=0,
            engineOverflow=0,holdOverflow=0,openOverflow=0,irpCollisions=0,outsideScopeCreates=2,engines=[e],opens=[o],desiredAccessAvailable=False)
