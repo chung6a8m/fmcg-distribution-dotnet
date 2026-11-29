@@ -1,0 +1,102 @@
+name: REL755C2 standalone cold-warm bootstrap (nonofficial)
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/rel755c2-*.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  policy_parity:
+    name: rel755c2-policy-parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source, base and canonical workflow invariance
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          SOURCE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$BASE" = 16b549a780ad3288b56a0738898466766e77a660
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$SOURCE" HEAD
+          git diff --exit-code "$BASE" HEAD -- business business.lock.json src web
+          git diff --exit-code "$BASE" HEAD -- .github/workflows ':!.github/workflows/rel755c2-*.yml'
+          python -B -m unittest discover -s tests/ci -p 'test_rel755c2_*.py' -v
+  bootstrap:
+    name: rel755c2-bootstrap-${{ matrix.policy }}
+    needs: policy_parity
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            build: 20348
+            policy: Legacy15
+          - os: windows-2025
+            build: 26100
+            policy: Win2025LocalDb17
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    env:
+      CI_LOCALDB_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      ENGINE_POLICY: ${{ matrix.policy }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify runner OS and integration identity
+        shell: pwsh
+        env:
+          EXPECTED_BUILD: ${{ matrix.build }}
+        run: |
+          if ([Environment]::OSVersion.Version.Build -ne [int]$env:EXPECTED_BUILD) { throw 'Runner build mismatch' }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+      - name: Original LocalDB bootstrap regressions
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/ci/Test-LocalDbBootstrap.ps1
+      - name: Candidate engine policy regressions
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/ci/Test-Rel755C2EnginePolicy.ps1
+      - name: Cold bootstrap on this runner
+        id: cold
+        shell: pwsh
+        run: ./scripts/Initialize-LocalDb.ps1 -EnginePolicy $env:ENGINE_POLICY
+      - name: Warm verification on the same runner
+        id: warm
+        shell: pwsh
+        run: ./scripts/Initialize-LocalDb.ps1 -RequireWarm -EnginePolicy $env:ENGINE_POLICY
+      - name: Verify cold and warm identity and receipts
+        shell: pwsh
+        env:
+          COLD_RECEIPT: ${{ steps.cold.outputs.receipt }}
+          WARM_RECEIPT: ${{ steps.warm.outputs.receipt }}
+        run: python -B tools/verify_rel755c2_bootstrap.py --root TestResults/LocalDbBootstrap --output TestResults/REL755C2/bootstrap.json
+      - name: Collect original redacted failure diagnostics
+        if: always() && (steps.cold.outcome == 'failure' || steps.warm.outcome == 'failure')
+        shell: pwsh
+        timeout-minutes: 1
+        env:
+          LAB_E02_BOOTSTRAP: ${{ steps.warm.outputs.bootstrap || steps.cold.outputs.bootstrap }}
+          CI_LOCALDB_BOOTSTRAP_RECEIPT: ${{ steps.warm.outputs.receipt || steps.cold.outputs.receipt }}
+          LAB_E02_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/Collect-LocalDbDiagnostics.ps1
+      - name: Preserve original cold/warm receipts and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755c2-bootstrap-${{ matrix.policy }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            TestResults/LocalDbBootstrap/
+            TestResults/REL755C2/
+            TestResults/LAB-E02/
+          if-no-files-found: error
+          retention-days: 30
