@@ -34,9 +34,12 @@ Require (!(Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "dev-f05-$run-comm
 Require (@(Get-ChildItem -LiteralPath $dir,$browserDir -Recurse -File -Filter '*.private').Count -eq 0) 'private file in artifact roots'
 Require (!(Test-Path -LiteralPath (Join-Path $dir 'sql-result.json'))) 'negative must not create success oracle'
 [xml] $junit = Get-Content -LiteralPath (Join-Path $browserDir 'junit.xml') -Raw
-Require ($junit.testsuites.tests -eq '1' -and $junit.testsuites.failures -eq '1' -and $junit.testsuites.skipped -eq '0' -and $junit.testsuites.errors -eq '0') 'JUnit must retain one original failure'
-$failureNode = $junit.SelectSingleNode('//testcase/failure')
-Require ($null -ne $failureNode -and $failureNode.InnerText.Contains("F189_INTENTIONAL_$arm")) 'unexpected browser failure (not intended control)'
+# Playwright classifies an explicit Error (rather than an expect assertion)
+# as a JUnit error. Require exactly that single intentional error, not a
+# generic nonzero result, and keep original JUnit and scenario FAIL.
+Require ($junit.testsuites.tests -eq '1' -and $junit.testsuites.failures -eq '0' -and $junit.testsuites.skipped -eq '0' -and $junit.testsuites.errors -eq '1') 'JUnit must retain one original intentional error'
+$errorNodes = @($junit.SelectNodes('//testcase/error'))
+Require ($errorNodes.Count -eq 1 -and $junit.SelectNodes('//testcase/failure').Count -eq 0 -and $errorNodes[0].GetAttribute('type') -ceq 'Error' -and $errorNodes[0].GetAttribute('message') -ceq "F189_INTENTIONAL_$arm" -and $errorNodes[0].InnerText.Contains("F189_INTENTIONAL_$arm")) 'unexpected browser failure (not intended control)'
 $browserFile = One $browserDir 'f05-load-browser.ndjson'
 $rows = @(Get-Content -LiteralPath $browserFile.FullName | ForEach-Object { $_ | ConvertFrom-Json })
 foreach ($row in $rows) {
