@@ -89,12 +89,20 @@ internal sealed partial class App02c6Dev
 
     internal static async Task<SqlConnection> ReadOnly(DemoRun run, string tenant)
     {
-        await run.Verify(tenant);
+        using var trace = Rel755c5ReadTrace.Begin(run.Id, tenant);
+        trace?.Mark("ownership-start");
+        try { await run.Verify(tenant); }
+        catch (Exception ex) { trace?.Fault(ex); throw; }
+        trace?.Mark("ownership-complete");
         var db = new SqlConnection(run.Connection(tenant));
         try
         {
+            trace?.Mark("connection-open-start");
             await db.OpenAsync();
+            trace?.Mark("connection-open-complete");
+            trace?.Mark("impersonation-start");
             await db.ExecuteAsync("EXECUTE AS USER = 'App02C6SqlOracle';");
+            trace?.Mark("permission-check-start");
             int safe = await db.ExecuteScalarAsync<int>("""
                 SELECT IIF(USER_NAME()='App02C6SqlOracle' AND
                     HAS_PERMS_BY_NAME('dbo','SCHEMA','SELECT')=1 AND
@@ -103,10 +111,12 @@ internal sealed partial class App02c6Dev
                     HAS_PERMS_BY_NAME('dbo','SCHEMA','DELETE')=0,1,0)
                 """);
             if (safe != 1) throw new InvalidOperationException("C.6 SQL oracle role is not read-only.");
+            trace?.Mark("connection-ready");
             return db;
         }
-        catch
+        catch (Exception ex)
         {
+            trace?.Fault(ex);
             await db.DisposeAsync();
             throw;
         }

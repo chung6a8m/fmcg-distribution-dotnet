@@ -1,0 +1,20 @@
+# REL-75.5C.5 — Matched-overhead D2 runtime investigation
+
+Owner authorized a separate diagnostic PR on 2026-11-29. Main baseline 16b549a780ad3288b56a0738898466766e77a660. Preserve [#201 evidence](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/201#issuecomment-7256771264) and [#202 independent review](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/202#issuecomment-7257379781), source 98dbeeaa7ebedfefa0ed62c95f143a3546e50a30, original run 46270990557 attempt 1, without mutation or rerun. NONOFFICIAL_DIAGNOSTIC_ONLY / NO_MERGE_INTENT. No runtime remediation, official eligibility, default engine/runner change or #75/G75-02 closure.
+
+## Hypotheses and arms
+
+#202 reproduced early SeedD2 C2 Confirm timeout on Windows 2022 and D2-12/A SQL connection post-login timeout plus D2-13/A rollback-stock replay HTTP timeout (ID 9b697587565c4df4a26d8edb418f4031) on Windows 2025. Instrumented arms passed; this is confounded by observer startup timing/connection activity. SQL cancellation does not identify why the SQL statement was slow. There is no failing Confirm ID in baseline and no usable SQL sample at D2-13 replay.
+
+Six fresh hosted cells, Windows 2022/Legacy15 and Windows 2025/Win2025LocalDb17 each crossed with:
+- lightweight: original C1/C2/D2 correlation and SQL phase witnesses, no extra observers or padding at controlled scopes.
+- delay-only: same witnesses, no managed children at controlled scopes, pad total preparation to 12s.
+- observer: same witnesses, two bounded managed children at controlled scopes, pad total preparation (including startup) to 12s. Record actual preparation and startup time; flag outside 11,980–12,500ms, never truncate startup or change request deadline to force matching.
+
+Controlled scopes: fourteen original pre-upgrade/pre-browser SeedD2 calls (one Confirm each), D2-12/A+B race and oracle setup, D2-13/A+B rollback/replay. Other canonical D2 witnesses including initial C1 probes and peer cases are unchanged and common to all arms. The matching intervention is before the entire fixture/case, not between individual concurrent requests. Child startup and later sampling/reaping remain different from pure delay; measure actual timing and report mismatches, do not claim isolation of every mechanism. One iteration per arm/platform is a first diagnostic sample, not a statistical reliability comparison.
+
+Every cell executes the original D2 launcher once, all original requests and fault injection/replays exactly as before. Keep 3s HTTP deadline, original browser assertions, SQL oracle and fixture, business logic, dependencies, transaction isolation, lock ordering, database identity, nonce, cleanup fences and required CI YAML unchanged. Diagnostic phase writes are best-effort only; no extra query on success. Added bounded read-only snapshots only after a failing Confirm or rollback replay, for its original command identity, before cleanup, point-in-time not final outcome. D2-12 original read-only connection stages (ownership, open, impersonation, permission, ready/fault) have separate local operation IDs, not HTTP-to-SPID mappings. D2_POST has request-local connection/transaction/customer-SKU/posting/commit/fault markers; known injected faults remain expected, not promoted to pass for replay.
+
+## Gate
+
+Cell receipts bind source/base/checkout/run/attempt/runner/engine/arm, actual preparation and observer dispositions, original SQL/JUnit/TRX artifacts, all client start/end IDs and direct read traces; retain artifacts with always() even when failing. Independent raw ZIP CRC/SHA-256, job log correlation, phase/observer windows and SQL comparisons required for all six cells. Missing/unavailable observations, incomplete coverage and timing overruns cannot establish causal evidence. Required Full CI independent. Only original 36 cases / 12 browser tests passing can be scenario PASS. Preserve failing attempts. If comparison is inconclusive, design further independent repetitions only after review; no speculative remediation.

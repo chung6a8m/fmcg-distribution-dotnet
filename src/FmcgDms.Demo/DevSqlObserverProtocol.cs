@@ -8,9 +8,19 @@ internal static class DevSqlObserverProtocol
     internal static bool IsScope(string profile, string scope) =>
         (profile is "app03-5" or "app03-6") && scope == "resume"
         || profile == "app02d2" && scope is ("D2-07-A" or "D2-07-B" or "D2-13-A" or "D2-13-B" or "D2-14-A" or "D2-14-B"
-            or "D2-15-A" or "D2-15-B" or "A-to-B" or "B-to-A" or "initial")
+            or "D2-15-A" or "D2-15-B" or "D2-12-A" or "D2-12-B" or "A-to-B" or "B-to-A" or "initial")
+        || profile == "app02d2" && IsEarlyD2Scope(scope)
         || (profile is "dev-f01" or "dev-f06") && scope == "initial"
         || profile == "app02c4" && scope == "browser";
+
+    internal static bool IsEarlyD2Scope(string scope) =>
+        scope is "pre-upgrade-A" or "pre-upgrade-B"
+            or "pre-browser-D2-02-A" or "pre-browser-D2-02-B"
+            or "pre-browser-D2-03-A" or "pre-browser-D2-03-B"
+            or "pre-browser-D2-04-A" or "pre-browser-D2-04-B"
+            or "pre-browser-D2-05-A" or "pre-browser-D2-05-B"
+            or "pre-browser-D2-06-A" or "pre-browser-D2-06-B"
+            or "pre-browser-D2-17-A" or "pre-browser-D2-17-B";
 
     internal static bool IsD2RollbackPhase(string value) =>
         value is "rollback-stock-seed"

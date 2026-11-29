@@ -80,7 +80,7 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
         Directory.CreateDirectory(Checkpoints);
         foreach (var tenant in DemoRun.Tenants)
         {
-            var scene = await d1.SeedD2(tenant, "D2-UPGRADE", bindD2: false);
+            var scene = await SeedEarly(tenant, "pre-upgrade", () => d1.SeedD2(tenant, "D2-UPGRADE", bindD2: false));
             long beforeVersion = await Version(tenant);
             string before = await d1.D2History(tenant);
             ScratchMigrator.MigrateBeforeD3(run.Connection(tenant), tenant, run.Id, LogLevel.Warning);
@@ -119,7 +119,7 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
     private async Task AddBrowser(string tenant, string id, decimal cash, bool withOutlet = false,
         bool bank = false, bool reserve = false)
     {
-        var scene = await d1.SeedD2(tenant, id, withOutlet);
+        var scene = await SeedEarly(tenant, "pre-browser-" + id, () => d1.SeedD2(tenant, id, withOutlet));
         Guid? reservation = null;
         if (reserve)
         {
@@ -133,6 +133,18 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
             CustomerCreditReservationId = reservation
         };
         browserScenes.Add((tenant, id), new(scene, request, await D2Sql.Read(run, scene)));
+    }
+
+    // One original SeedD2 invocation, distinct bounded observer scope for each fixture.
+    private async Task<D2Scene> SeedEarly(string tenant, string phase, Func<Task<D2Scene>> seed)
+    {
+        if (Rel755c5Experiment.Arm is null || witnessPids is null) return await seed();
+        string scope = phase + "-" + Slot(tenant);
+        await using var witness = await Rel755c5Experiment.Start(root, source, run, scope, witnessPids, ct);
+        witness?.SelectPhase("seed");
+        d1.D2PeerDiagnostic = witness;
+        try { return await seed(); }
+        finally { d1.D2PeerDiagnostic = null; }
     }
 
     internal void ConfigureBrowser(ProcessStartInfo browser)
@@ -210,7 +222,14 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
             return reply;
         }
         catch (Exception ex) { diagnosticFailure = ex; throw; }
-        finally { diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct); }
+        finally
+        {
+            diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct);
+            if (Rel755c5Experiment.Arm is not null && ticket is { Route: "D2_POST" } &&
+                ticket.CasePhase is ("rollback-stock-replay" or "rollback-allocation-replay") && data is D2Request original &&
+                (diagnosticFailure is not null || diagnosticStatus != 200))
+                await Rel755c5Experiment.CaptureReplayFailure(root, source, run, ticket, original);
+        }
     }
 
     private static Guid Applied(Reply reply, string label)
@@ -241,12 +260,17 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
             string? diagnosticScope = id switch
             {
                 "D2-07" or "D2-13" or "D2-14" or "D2-15" => id + "-" + scope,
+                "D2-12" when Rel755c5Experiment.Arm is not null => id + "-" + scope,
                 "D2-16" => scope,
                 _ => null
             };
             {
                 await using var diagnostic = diagnosticScope is null ? null :
-                    await D2PeerWitness.TryStart(root, source, run, "app02d2", diagnosticScope, witnessPids, ct);
+                    Rel755c5Experiment.Arm is not null && Rel755c5Experiment.IsControlledScope(diagnosticScope)
+                        ? await Rel755c5Experiment.Start(root, source, run, diagnosticScope, witnessPids, ct)
+                        : await D2PeerWitness.TryStart(root, source, run, "app02d2", diagnosticScope, witnessPids, ct);
+                using var readTrace = id == "D2-12" && Rel755c5Experiment.Arm is not null
+                    ? Rel755c5ReadTrace.Enter(root, source, run.Id, "D2-12-" + scope) : null;
                 peerWitness = diagnostic;
                 d1.D2PeerDiagnostic = diagnostic;
                 try { await test(); }
