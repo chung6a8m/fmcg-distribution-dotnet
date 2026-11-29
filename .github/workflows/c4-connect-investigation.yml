@@ -173,5 +173,5 @@ jobs:
             web/test-results-app02c2/
             web/test-results-app02c3/
             web/test-results-app02c4/
-            web/test-results-c4-connect-diagnostic/
+            web/test-results/c4-connect-diagnostic/
           if-no-files-found: warn
