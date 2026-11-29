@@ -21,7 +21,7 @@ internal sealed class DevSqlObserver : IAsyncDisposable
     private readonly string directory, runId, source, profile, scope, tenant, receipt;
     private readonly object gate = new();
     private readonly List<string> observed = [];
-    private readonly TaskCompletionSource<string> ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly List<(string Stage, DateTimeOffset ReceivedUtc)> stageReceipts = [];
     private bool stderrObserved, disposed;
     private int? exitCode;
     private string cleanup = "notStarted";
@@ -43,14 +43,9 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             throw new InvalidOperationException("Diagnostic child exit unconfirmed; retain owned scratch for safe cleanup.");
     }
 
-    private static bool IsScope(string profile, string scope) =>
-        (profile is "app03-5" or "app03-6") && scope == "resume"
-        || profile == "app02d2" && scope is ("D2-14-A" or "D2-14-B" or "D2-15-A" or "D2-15-B" or "A-to-B" or "B-to-A" or "initial")
-        || profile == "dev-f06" && scope == "initial";
-
     internal static string? EvidenceDirectory(string root, string runId, string profile, string scope, bool create = false)
     {
-        if (!Hosted || !IsScope(profile, scope)) return null;
+        if (!Hosted || !DevSqlObserverProtocol.IsScope(profile, scope)) return null;
         try
         {
             _ = new DemoRun(runId);
@@ -95,6 +90,12 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         DevSqlObserver? observer = null;
         string status = "unavailable", failure = "none";
         int? pid = null;
+        TimeSpan startupBudget = TimeSpan.FromSeconds(scope == "resume" ? 8 : 4);
+        long? startupStamp = null;
+        DateTimeOffset? jobAttachedUtc = null, handshakeStartedUtc = null, handshakeSentUtc = null,
+            startupPollStartedUtc = null, startupPollCompletedUtc = null, startupDecisionUtc = null;
+        double? handshakeElapsedMs = null, startupElapsedMs = null;
+        DevSqlObserverProtocol.StartupProof? startupProof = null;
         try
         {
             string dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT") ?? throw new InvalidOperationException();
@@ -116,6 +117,7 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             process = Process.Start(info) ?? throw new InvalidOperationException();
             pid = process.Id;
             job.Attach(process);
+            jobAttachedUtc = DateTimeOffset.UtcNow;
             observer = new(process, job, directory, source, runId, profile, scope, tenant, names.Receipt);
             process.OutputDataReceived += (_, e) => observer.OnOutput(e.Data);
             process.ErrorDataReceived += (_, e) =>
@@ -125,20 +127,48 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            startup.CancelAfter(TimeSpan.FromSeconds(scope == "resume" ? 8 : 4));
-            await process.StandardInput.WriteLineAsync("start").WaitAsync(startup.Token);
-            await process.StandardInput.FlushAsync().WaitAsync(startup.Token);
-            var exit = process.WaitForExitAsync(startup.Token);
-            if (await Task.WhenAny(observer.ready.Task, exit).WaitAsync(startup.Token) == observer.ready.Task &&
-                !process.HasExited && DevSqlObserverProtocol.VerifyStartup(Path.Combine(directory, names.Sample), runId, profile, scope, tenant, process.Id,
-                    out string sampleStatus) && sampleStatus == observer.ready.Task.Result)
+            long budgetStart = Stopwatch.GetTimestamp();
+            startupStamp = budgetStart;
+            DateTimeOffset handshakeStart = DateTimeOffset.UtcNow;
+            handshakeStartedUtc = handshakeStart;
+            startup.CancelAfter(startupBudget);
+            // The pipe is private, newly created, empty, and carries only one short start frame.
+            // Send synchronously after the job attach; do not queue async write/flush continuations.
+            var handshake = DevSqlObserverProtocol.SendStart(process.StandardInput, () => process.HasExited,
+                () => Stopwatch.GetElapsedTime(budgetStart), startupBudget, startup.Token);
+            handshakeSentUtc = handshake.SentUtc;
+            handshakeElapsedMs = Stopwatch.GetElapsedTime(budgetStart).TotalMilliseconds;
+            var decision = handshake.Failure == "none"
+                ? await DevSqlObserverProtocol.WaitForStartupDedicated(
+                    () => DevSqlObserverProtocol.ReadStartup(Path.Combine(directory, names.Sample), source,
+                        runId, profile, scope, tenant, process.Id, handshakeStart, DateTimeOffset.UtcNow),
+                    () => process.HasExited, () => Stopwatch.GetElapsedTime(budgetStart), startupBudget,
+                    startup.Token, time => startupPollStartedUtc = time, time => startupPollCompletedUtc = time)
+                : new DevSqlObserverProtocol.StartupDecision(null, handshake.Failure);
+            // Recheck at the actual parent admission boundary. Never promote after timeout/cleanup.
+            startup.Token.ThrowIfCancellationRequested();
+            bool exited = process.HasExited;
+            startupDecisionUtc = DateTimeOffset.UtcNow;
+            startupElapsedMs = Stopwatch.GetElapsedTime(budgetStart).TotalMilliseconds;
+            if (startupElapsedMs.Value >= startupBudget.TotalMilliseconds || decision.Failure == "deadline")
             {
-                status = sampleStatus;
+                status = "startupTimeout";
+                failure = "deadline";
+            }
+            else if (exited || decision.Failure == "childExited") failure = "childExited";
+            else if (decision.Proof is { } proof)
+            {
+                startupProof = proof;
+                status = proof.Status;
                 return observer;
             }
-            failure = "missingStartupProof";
+            else failure = "missingStartupProof";
         }
-        catch (OperationCanceledException) { status = ct.IsCancellationRequested ? "callerCancelled" : "startupTimeout"; }
+        catch (OperationCanceledException)
+        {
+            status = ct.IsCancellationRequested ? "callerCancelled" : "startupTimeout";
+            failure = ct.IsCancellationRequested ? "callerCancelled" : "deadline";
+        }
         catch (Exception ex)
         {
             failure = ex switch
@@ -151,6 +181,9 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         }
         finally
         {
+            // Freeze the decision before cleanup; late stdout cannot rewrite admission.
+            startupDecisionUtc ??= DateTimeOffset.UtcNow;
+            if (startupStamp is long started) startupElapsedMs ??= Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if (status is not ("ready" or "startedWithoutSample"))
             {
                 if (observer is not null) await observer.DisposeAsync();
@@ -170,16 +203,32 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             try
             {
                 string[] stages = [];
+                object[] receivedStages = [];
                 bool stderr = false;
                 if (observer is not null)
-                    lock (observer.gate) { stages = observer.observed.ToArray(); stderr = observer.stderrObserved; }
+                    lock (observer.gate)
+                    {
+                        stages = observer.observed.ToArray();
+                        receivedStages = observer.stageReceipts.Select(x => new { stage = x.Stage, receivedUtc = x.ReceivedUtc }).ToArray();
+                        stderr = observer.stderrObserved;
+                    }
                 using var file = File.Open(Path.Combine(directory, names.Receipt), FileMode.CreateNew);
                 JsonSerializer.Serialize(file, new
                 {
                     schema = scope == "resume" ? "APP03_SETTLEMENT_SQL_OBSERVER_V1" : "DEV_SQL_OBSERVER_V1",
                     source, runId, profile, scope, tenant, pid, status, startedUtc,
                     endedUtc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds,
-                    startupStages = stages, stderrObserved = stderr, startupFailure = failure,
+                    startupStages = stages, startupStageReceipts = receivedStages, stderrObserved = stderr, startupFailure = failure,
+                    startupBudgetMs = startupBudget.TotalMilliseconds, jobAttachedUtc, handshakeStartedUtc, handshakeSentUtc,
+                    handshakeElapsedMs, handshakeTransport = "syncPrivatePipe", startupPollMode = "dedicatedThread",
+                    startupPollStartedUtc, startupPollCompletedUtc, startupDecisionUtc, startupElapsedMs,
+                    readinessSource = startupProof is null ? null : "flushedSample",
+                    startupProof = startupProof is null ? null : new
+                    {
+                        status = startupProof.Status, handshakeUtc = startupProof.HandshakeUtc,
+                        childStartUtc = startupProof.ChildStartUtc, availableUtc = startupProof.AvailableUtc,
+                        firstSampleStartedUtc = startupProof.FirstSampleStartedUtc, firstSampleUtc = startupProof.FirstSampleUtc
+                    },
                     cleanup = observer?.cleanup ?? "notStarted", cleanupExitCode = observer?.exitCode,
                     implementation = "managedChild"
                 });
@@ -194,8 +243,14 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         if (line is null || !line.StartsWith(Marker, StringComparison.Ordinal)) return;
         string stage = line[Marker.Length..];
         if (!Stages.Contains(stage, StringComparer.Ordinal)) return;
-        lock (gate) { if (!observed.Contains(stage, StringComparer.Ordinal)) observed.Add(stage); }
-        if (stage is "ready" or "startedWithoutSample") ready.TrySetResult(stage);
+        lock (gate)
+        {
+            if (!observed.Contains(stage, StringComparer.Ordinal))
+            {
+                observed.Add(stage);
+                stageReceipts.Add((stage, DateTimeOffset.UtcNow));
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -239,10 +294,14 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         if (directory is null || tenant is not ("tenant-a" or "tenant-b")) return 2;
         Emit("guarded");
         if (Console.ReadLine() != "start") return 2;
+        var handshakeUtc = DateTimeOffset.UtcNow;
         Emit("handshake");
         // Read the parent pipe off the SQL sampling path. EOF means graceful stop;
         // the job object handles parent death/forced cleanup.
-        var stop = Task.Run(Console.ReadLine);
+        // A blocking stdin EOF reader must not occupy a ThreadPool worker while
+        // SqlClient initializes and opens the observer's own connection.
+        var stop = Task.Factory.StartNew(() => Console.ReadLine(), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(scope == "resume" ? 240 : 90));
         var ct = deadline.Token;
         var run = new DemoRun(runId);
@@ -250,17 +309,56 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         StreamWriter? writer = null;
         string phase = "file", reason = "unavailable", finalSampleStatus = "notAttempted";
         long stamp = Stopwatch.GetTimestamp();
+        const int connectTimeoutSeconds = 2;
+        DateTimeOffset? connectionStartedUtc = null, connectionEndedUtc = null;
+        double? connectionElapsedMs = null;
+        int connectionAttempts = 0;
+        string connectionOutcome = "notAttempted";
+        int? connectionSqlNumber = null, connectionSqlState = null, connectionSqlSeverity = null;
+        object ConnectionEvidence() => new
+        {
+            mode = "syncChild", timeoutMs = connectTimeoutSeconds * 1000, attempts = connectionAttempts,
+            outcome = connectionOutcome, startedUtc = connectionStartedUtc, endedUtc = connectionEndedUtc,
+            elapsedMs = connectionElapsedMs, sqlNumber = connectionSqlNumber,
+            sqlState = connectionSqlState, sqlSeverity = connectionSqlSeverity
+        };
         try
         {
             writer = new StreamWriter(File.Open(Path.Combine(directory, names.Sample), FileMode.CreateNew, FileAccess.Write, FileShare.Read));
             Row(new { @event = "start", schema = "DEV_SQL_OBSERVER_V1", source, runId, profile, scope, tenant,
-                pid = Environment.ProcessId, observerPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow, observerMs = 0 });
+                pid = Environment.ProcessId, observerPid = Environment.ProcessId, handshakeUtc, utc = DateTimeOffset.UtcNow, observerMs = 0 });
             Emit("file-open");
             phase = "connection";
             var settings = new SqlConnectionStringBuilder(run.Connection(tenant))
-            { ConnectTimeout = 2, ConnectRetryCount = 0, Pooling = false, ApplicationName = "DEV read observer" };
+            { ConnectTimeout = connectTimeoutSeconds, ConnectRetryCount = 0, Pooling = false, ApplicationName = "DEV read observer" };
             await using var db = new SqlConnection(settings.ConnectionString);
-            await db.OpenAsync(ct);
+            connectionStartedUtc = DateTimeOffset.UtcNow;
+            long connectStamp = Stopwatch.GetTimestamp();
+            try
+            {
+                // One non-pooled open, on the child startup thread. No async open
+                // dispatch and no fallback endpoint, reconnect, or retry. The
+                // provider timeout and parent/job reap still bound the attempt.
+                connectionOutcome = DevSqlObserverProtocol.OpenOnce(
+                    () => { connectionAttempts++; db.Open(); },
+                    () => db.State == System.Data.ConnectionState.Open,
+                    () => Stopwatch.GetElapsedTime(connectStamp),
+                    TimeSpan.FromSeconds(connectTimeoutSeconds), ct);
+            }
+            catch (SqlException ex)
+            {
+                connectionOutcome = "sqlError";
+                connectionSqlNumber = ex.Number; connectionSqlState = ex.State; connectionSqlSeverity = ex.Class;
+                throw;
+            }
+            catch (OperationCanceledException) { connectionOutcome = "cancelled"; throw; }
+            catch { connectionOutcome = "other"; throw; }
+            finally
+            {
+                connectionEndedUtc = DateTimeOffset.UtcNow;
+                connectionElapsedMs = Stopwatch.GetElapsedTime(connectStamp).TotalMilliseconds;
+            }
+            if (connectionOutcome != "opened") throw new InvalidOperationException("Diagnostic connection not admitted.");
             Emit("connection-open");
             phase = "ownership";
             const string ownership = """
@@ -288,7 +386,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 throw new InvalidOperationException();
             Emit("visibility-verified");
             phase = "sample";
-            Row(new { @event = "available", sampleIntervalMs = 250, commandTimeoutMs = 1000, utc = DateTimeOffset.UtcNow });
+            Row(new { @event = "available", sampleIntervalMs = 250, commandTimeoutMs = 1000,
+                connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
             Emit("sample-loop");
             bool first = true;
             reason = "deadline";
@@ -326,7 +425,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            try { Row(new { @event = "unavailable", phase, sqlNumber = ex is SqlException sql ? (int?)sql.Number : null, utc = DateTimeOffset.UtcNow }); } catch { }
+            try { Row(new { @event = "unavailable", phase, sqlNumber = ex is SqlException sql ? (int?)sql.Number : null,
+                connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow }); } catch { }
             return 1;
         }
         finally { writer?.Dispose(); }
