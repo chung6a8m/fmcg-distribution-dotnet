@@ -124,6 +124,8 @@ def validate_startup(n, engines, start, end, prelog):
         e=engines[row["pid"]]
         require(e["handle"] is not None and row["creationUtc"]==e["handle"]["creationUtc"] and
                 stamp(row["creationUtc"])<=stamp(row["sampledUtc"])<=end,"startup-token-identity")
+        if row["status"]!="UNAVAILABLE" and e["stopUtc"] is not None:
+            require(stamp(row["sampledUtc"])<=stamp(e["stopUtc"]),"startup-token-after-exit")
         if row["status"]=="OK":
             require(type(row["sameUserAsLauncher"]) is bool and row["elevationType"] in (1,2,3) and row["tokenType"] in (1,2)
                     and all(row[k] in (0,1) for k in ("elevated","restricted","appContainer")),"startup-token-value")

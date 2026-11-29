@@ -36,6 +36,10 @@ class TestB7(unittest.TestCase):
         self.assertTrue(s["startup"]["fileLedgerMatches"]);self.assertFalse(s["startup"]["accessAttributionComplete"])
         self.assertEqual(2,s["prelog"]["reconciliation"]["nonInstanceCreates"])
         self.assertEqual("INSTANCE_SYSTEM_ACCESS_DENIED_OBSERVED",s["startup"]["phases"][0]["phase"])
+    def test_capture_failure_propagates_to_startup(self):
+        for k in ("eventsLost","sourceEventsLost","holdOverflow"):
+            r=fixture();r["nativeIo"][k]=1
+            self.assertFalse(m.native(r,ID)["startup"]["complete"])
     def test_mismatched_ledger(self):
         r=fixture();r["nativeIo"]["outsideScopeCreates"]=3;r["nativeIo"]["outsideFamilies"][0]["count"]=3
         self.assertFalse(m.native(r,ID)["prelog"]["complete"])

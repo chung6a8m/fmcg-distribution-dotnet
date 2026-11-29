@@ -276,8 +276,8 @@ def native(r, identity):
         all(x["status"] in ("OK","MISSING") and all(y["detailStatus"]=="PARSED" for y in x["rows"]) for x in logs))
     prelog = validate_prelog(n, pids, start, end)
     from rel755b7_startup_attribution import validate_startup
-    startup = validate_startup(n, pids, start, end, prelog)
     prelog["complete"] = prelog["complete"] and n["status"]=="OK" and engine_ok and all(n[k] is True for k in ("armed","canaryPaired","stopSeen","stopped","drained")) and all(n[k]==0 for k in ("eventsLost","sourceEventsLost","canaryCollisions","engineOverflow","holdOverflow"))
+    startup = validate_startup(n, pids, start, end, prelog)
     return dict(complete=complete,status=n["status"],prelog=prelog,startup=startup,canaryPaired=n["canaryPaired"],eventsLost=n["eventsLost"],
                 sourceEventsLost=n["sourceEventsLost"],openCount=len(n["opens"]),paired=sum(x["ntStatus"] is not None for x in n["opens"]),
                 failedOpens=failed,engineExits=exits,logs=logs,outsideScopeCreates=n["outsideScopeCreates"],

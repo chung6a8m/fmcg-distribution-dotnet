@@ -31,6 +31,7 @@ internal static partial class Program
     {
         var now=DateTime.UtcNow;
         TokenObservation result=new(h.Pid,Utc(h.Creation),Utc(now),"UNAVAILABLE",null,null,null,null,null,null);
+        if(WaitForSingleObject(h.Handle,0)!=258)return result;
         if(!OpenProcessToken(h.Handle,8,out var token)){token?.Dispose();return result;}
         using(token)
         {
