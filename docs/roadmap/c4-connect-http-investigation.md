@@ -1,0 +1,13 @@
+# APP-02C.4 browser connection investigation (diagnostic only)
+
+Base `a36fcbdd73fc86cd6dac2b412e6654ada4f59c89`, [main Full attempt 1](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/46211858287), web_sales job 141187226455, browser ZIP 15290128252. ZIP CRC 31/31 and SHA256 8acd4350ad92fc3c25ea5d860d580a6a1e2f7c89f16fa6c6dbe3ca9fe709eedc verified. Original C.4 failed at delivery.spec.ts:48 (5s assertion) before quantity fill/post, DOM still shows disabled Connect and no session. C1–C3 passed. Browser uses AbortSignal.timeout(15000), not C# 3s timeout; no browser trace/network timing in failed ZIP. DeliveryWorkspace sets session only after parallel C2 session and C4 trips resolve/parse. Root cause and specific request unconfirmed; no business posting failure proven.
+
+## Controlled comparison
+
+Four fresh Windows-2022 jobs: baseline and instrumented, two iterations each, unchanged C1–C3 predecessors and complete original C4 once, same 5s assertion, 15s browser deadline, no retries, no business resend. Preserve original JUnit/SQL receipts and all failure evidence. Diagnostic PR Full adds opt-in only to original C4 step. All original gates and commands stay mandatory.
+
+Instrumented mode is exact standalone C4 Verify, hosted Windows CI only. Browser adds a canonical random correlation header only to fixed same-origin GET C2 session, C4 trips/lines/ar/cases; the existing fetch signal, options and original promise/response are preserved. Fixed redacted browser fetch/request lifecycle and API/Vite markers; no raw URL, token, body, exception text or Playwright network trace. Owned two-tenant SQL observer reuses guarded managed-child protocol and cleanup fence across browser phase. Sampling is temporal, not proof of unique HTTP-to-SPID causality. Baseline does not enable witness. Observer, header, log collection and diagnostic launcher can perturb timing; comparison cannot prove cause merely by passing.
+
+Successful arms require source/run/attempt identity, exact JUnit+SQL receipt/digests, and instrumented arms require correlation ID inventories, status, route, API/Vite lifecycle and SQL temporal brackets. Failed arms retain raw evidence (including incomplete or missing markers); a failure is never converted to a PASS. A partial witness is not a conclusive root-cause disposition.
+
+No application behavior, database schema, locked fixture, business baseline, timeout, retry, or required gate change. No runtime remediation before actual causal evidence. Main Full on the eventual reviewed merge SHA is separately required before #180 continuation. #75 OPEN; ROOT_CAUSE_UNCONFIRMED.

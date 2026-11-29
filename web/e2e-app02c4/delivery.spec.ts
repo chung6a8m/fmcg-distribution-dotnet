@@ -1,9 +1,11 @@
 import { expect, test, type Page } from '@playwright/test'
+import { installC4ConnectWitness } from './connect-witness'
 
 async function connect(page: Page, route: 'customers' | 'orders' | 'load' | 'delivery', slot = 'A') {
   const prefix = route === 'delivery' ? 'APP02C4_SALES_TOKEN_' : route === 'load' ? 'APP02C3_WAREHOUSE_TOKEN_' : 'APP02C1_BROWSER_TOKEN_'
   const token = process.env[prefix + slot]
   if (!token) throw new Error('Missing synthetic browser credential')
+  if (route === 'delivery') await installC4ConnectWitness(page, slot, test.info())
   await page.goto('/sales/' + route)
   await page.getByLabel('Mã truy cập DEV').evaluate((input: HTMLInputElement, value) => { input.value = value }, token)
   await page.getByRole('button', { name: 'Kết nối', exact: true }).click()

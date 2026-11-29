@@ -67,7 +67,7 @@ if (app.Configuration.GetValue<bool>("App03:Workspace") && app.Environment.IsEnv
     && app.Configuration.GetValue<bool>("App03:CatalogWitness"))
     app.Use(next => context => App03CatalogTrace.Observe(context, () => next(context), Console.WriteLine));
 
-// Opt-in only on the dedicated D.2 / DEV-F01 / DEV-F06 synthetic hosted CI host.
+// Opt-in only on the dedicated C.4 / D.2 / DEV-F01 / DEV-F06 synthetic hosted CI host.
 if (!app03A1 && app.Environment.IsEnvironment("IntegrationTest")
     && app.Configuration.GetValue<bool>("SyntheticAuth:Enabled")
     && app.Configuration.GetValue<bool>("App02C1:Enabled")
