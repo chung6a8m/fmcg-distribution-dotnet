@@ -298,7 +298,10 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         Emit("handshake");
         // Read the parent pipe off the SQL sampling path. EOF means graceful stop;
         // the job object handles parent death/forced cleanup.
-        var stop = Task.Run(Console.ReadLine);
+        // A blocking stdin EOF reader must not occupy a ThreadPool worker while
+        // SqlClient initializes and opens the observer's own connection.
+        var stop = Task.Factory.StartNew(() => Console.ReadLine(), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(scope == "resume" ? 240 : 90));
         var ct = deadline.Token;
         var run = new DemoRun(runId);
@@ -306,6 +309,19 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         StreamWriter? writer = null;
         string phase = "file", reason = "unavailable", finalSampleStatus = "notAttempted";
         long stamp = Stopwatch.GetTimestamp();
+        const int connectTimeoutSeconds = 2;
+        DateTimeOffset? connectionStartedUtc = null, connectionEndedUtc = null;
+        double? connectionElapsedMs = null;
+        int connectionAttempts = 0;
+        string connectionOutcome = "notAttempted";
+        int? connectionSqlNumber = null, connectionSqlState = null, connectionSqlSeverity = null;
+        object ConnectionEvidence() => new
+        {
+            mode = "syncChild", timeoutMs = connectTimeoutSeconds * 1000, attempts = connectionAttempts,
+            outcome = connectionOutcome, startedUtc = connectionStartedUtc, endedUtc = connectionEndedUtc,
+            elapsedMs = connectionElapsedMs, sqlNumber = connectionSqlNumber,
+            sqlState = connectionSqlState, sqlSeverity = connectionSqlSeverity
+        };
         try
         {
             writer = new StreamWriter(File.Open(Path.Combine(directory, names.Sample), FileMode.CreateNew, FileAccess.Write, FileShare.Read));
@@ -314,9 +330,35 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             Emit("file-open");
             phase = "connection";
             var settings = new SqlConnectionStringBuilder(run.Connection(tenant))
-            { ConnectTimeout = 2, ConnectRetryCount = 0, Pooling = false, ApplicationName = "DEV read observer" };
+            { ConnectTimeout = connectTimeoutSeconds, ConnectRetryCount = 0, Pooling = false, ApplicationName = "DEV read observer" };
             await using var db = new SqlConnection(settings.ConnectionString);
-            await db.OpenAsync(ct);
+            connectionStartedUtc = DateTimeOffset.UtcNow;
+            long connectStamp = Stopwatch.GetTimestamp();
+            try
+            {
+                // One non-pooled open, on the child startup thread. No async open
+                // dispatch and no fallback endpoint, reconnect, or retry. The
+                // provider timeout and parent/job reap still bound the attempt.
+                connectionOutcome = DevSqlObserverProtocol.OpenOnce(
+                    () => { connectionAttempts++; db.Open(); },
+                    () => db.State == System.Data.ConnectionState.Open,
+                    () => Stopwatch.GetElapsedTime(connectStamp),
+                    TimeSpan.FromSeconds(connectTimeoutSeconds), ct);
+            }
+            catch (SqlException ex)
+            {
+                connectionOutcome = "sqlError";
+                connectionSqlNumber = ex.Number; connectionSqlState = ex.State; connectionSqlSeverity = ex.Class;
+                throw;
+            }
+            catch (OperationCanceledException) { connectionOutcome = "cancelled"; throw; }
+            catch { connectionOutcome = "other"; throw; }
+            finally
+            {
+                connectionEndedUtc = DateTimeOffset.UtcNow;
+                connectionElapsedMs = Stopwatch.GetElapsedTime(connectStamp).TotalMilliseconds;
+            }
+            if (connectionOutcome != "opened") throw new InvalidOperationException("Diagnostic connection not admitted.");
             Emit("connection-open");
             phase = "ownership";
             const string ownership = """
@@ -344,7 +386,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 throw new InvalidOperationException();
             Emit("visibility-verified");
             phase = "sample";
-            Row(new { @event = "available", sampleIntervalMs = 250, commandTimeoutMs = 1000, utc = DateTimeOffset.UtcNow });
+            Row(new { @event = "available", sampleIntervalMs = 250, commandTimeoutMs = 1000,
+                connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
             Emit("sample-loop");
             bool first = true;
             reason = "deadline";
@@ -382,7 +425,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            try { Row(new { @event = "unavailable", phase, sqlNumber = ex is SqlException sql ? (int?)sql.Number : null, utc = DateTimeOffset.UtcNow }); } catch { }
+            try { Row(new { @event = "unavailable", phase, sqlNumber = ex is SqlException sql ? (int?)sql.Number : null,
+                connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow }); } catch { }
             return 1;
         }
         finally { writer?.Dispose(); }

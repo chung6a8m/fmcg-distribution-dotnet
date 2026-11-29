@@ -96,7 +96,12 @@ class DevHttpEvidenceTests(unittest.TestCase):
                         "startupDecisionUtc": "2026-11-29T00:00:01.500+00:00"})
             self.write(str(prefix) + "-cleanup.json",
                        {"schema": "DEV_SQL_OBSERVER_CLEANUP_V1", **identity, "cleanup": "exited", "exitCode": 0})
-            rows = [{"event": "start", **identity, "pid": 123}, {"event": "available"},
+            rows = [{"event": "start", **identity, "pid": 123, "utc": "2026-11-29T00:00:00.004+00:00"},
+                    {"event": "available", "utc": "2026-11-29T00:00:00.900+00:00",
+                     "connection": {"mode": "syncChild", "attempts": 1, "timeoutMs": 2000, "outcome": "opened",
+                         "elapsedMs": 500, "sqlNumber": None, "sqlState": None, "sqlSeverity": None,
+                         "startedUtc": "2026-11-29T00:00:00.010+00:00",
+                         "endedUtc": "2026-11-29T00:00:00.510+00:00"}},
                     {"event": "sample", "truncated": False, "utc": "sample"},
                     {"event": "sample", "finalSample": True},
                     {"event": "stop", "reason": "parentEnded", "finalSampleStatus": "usable"}]
@@ -111,6 +116,20 @@ class DevHttpEvidenceTests(unittest.TestCase):
                 self.write(p, {**row, **change})
                 with self.assertRaisesRegex(ValueError, "observerHandshake"):
                     verify(self.root, self.expected)
+        self.write(p, row)
+        sql_path = self.folder / "d2-peer-initial-tenant-a-sql.ndjson"
+        rows = [json.loads(line) for line in (self.root / sql_path).read_text().splitlines()]
+        original = rows[1]["connection"].copy()
+        for change in ({"attempts": 2}, {"timeoutMs": 3000}, {"elapsedMs": 2000},
+                       {"outcome": "sqlError", "sqlNumber": -2},
+                       {"endedUtc": "2026-11-29T00:00:02+00:00"}):
+            with self.subTest(connection=change):
+                rows[1]["connection"] = {**original, **change}
+                self.write(sql_path, "\n".join(json.dumps(item) for item in rows).encode())
+                with self.assertRaisesRegex(ValueError, "observerConnection"):
+                    verify(self.root, self.expected)
+        rows[1]["connection"] = original
+        self.write(sql_path, "\n".join(json.dumps(item) for item in rows).encode())
         row["status"] = "startupTimeout"
         self.write(p, row)
         with self.assertRaisesRegex(ValueError, "observerAdmission"):

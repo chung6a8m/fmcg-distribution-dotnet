@@ -163,6 +163,20 @@ internal static class DevSqlObserverProtocol
         }
     }
 
+    // Observer-only connection admission. The caller sets ConnectTimeout=2,
+    // ConnectRetryCount=0 and Pooling=false and owns the same connection through
+    // nonce/tenant checks and sampling. Open exceptions are not retried or hidden.
+    internal static string OpenOnce(Action open, Func<bool> isOpen, Func<TimeSpan> elapsed,
+        TimeSpan budget, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (elapsed() >= budget) return "deadline";
+        open();
+        ct.ThrowIfCancellationRequested();
+        if (elapsed() >= budget) return "deadline";
+        return isOpen() ? "opened" : "notOpen";
+    }
+
     // Every wait has an explicit bound. Returning unconfirmed is never a claim of
     // termination; the parent must fence scratch cleanup in that disposition.
     internal static async Task<string> Reap(Action requestStop, Action closeJob, Action kill,

@@ -206,6 +206,50 @@ public sealed class DevSqlObserverProtocolTests : IDisposable
     }
 
     [Theory]
+    [InlineData("ready", "opened", 1)]
+    [InlineData("late-before", "deadline", 0)]
+    [InlineData("late-after", "deadline", 1)]
+    [InlineData("closed", "notOpen", 1)]
+    public void Connection_is_opened_once_and_late_open_is_not_admitted(string mode, string expected, int attempts)
+    {
+        int calls = 0, ms = mode == "late-before" ? 2000 : 0;
+        string actual = DevSqlObserverProtocol.OpenOnce(() =>
+        {
+            calls++;
+            ms = mode == "late-after" ? 2000 : 1999;
+        }, () => mode != "closed", () => TimeSpan.FromMilliseconds(ms),
+            TimeSpan.FromSeconds(2), CancellationToken.None);
+        Assert.Equal(expected, actual);
+        Assert.Equal(attempts, calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Cancelled_connection_cannot_admit_or_retry(bool before)
+    {
+        using var cancel = new CancellationTokenSource();
+        if (before) cancel.Cancel();
+        int calls = 0;
+        Assert.ThrowsAny<OperationCanceledException>(() => DevSqlObserverProtocol.OpenOnce(
+            () => { calls++; cancel.Cancel(); }, () => true, () => TimeSpan.Zero,
+            TimeSpan.FromSeconds(2), cancel.Token));
+        Assert.Equal(before ? 0 : 1, calls);
+    }
+
+    [Fact]
+    public void Failed_connection_is_not_retried()
+    {
+        int calls = 0;
+        var failure = new TimeoutException();
+        var actual = Assert.Throws<TimeoutException>(() => DevSqlObserverProtocol.OpenOnce(
+            () => { calls++; throw failure; }, () => true, () => TimeSpan.Zero,
+            TimeSpan.FromSeconds(2), CancellationToken.None));
+        Assert.Same(failure, actual);
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
     [InlineData(1, "exited", 1)]
     [InlineData(2, "jobClosed", 2)]
     [InlineData(3, "killed", 3)]

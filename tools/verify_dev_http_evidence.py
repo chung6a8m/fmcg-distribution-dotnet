@@ -210,6 +210,14 @@ def verify(root, expected):
                         rows[-1]["event"] == "stop" and rows[-1]["reason"] == "parentEnded" and
                         rows[-1]["finalSampleStatus"] == "usable" and rows[-2]["finalSample"] is True,
                         "observerSamples")
+                connection = rows[1]["connection"]
+                require(connection["mode"] == "syncChild" and connection["attempts"] == 1 and
+                        connection["timeoutMs"] == 2000 and connection["outcome"] == "opened" and
+                        0 <= connection["elapsedMs"] < 2000 and connection["sqlNumber"] is None and
+                        connection["sqlState"] is None and connection["sqlSeverity"] is None and
+                        utc(rows[0]["utc"]) <= utc(connection["startedUtc"]) <=
+                        utc(connection["endedUtc"]) <= utc(rows[1]["utc"]),
+                        "observerConnection")
                 observer_count += 1
             if scope in ("D2-13-A", "D2-13-B"):
                 rollback_scopes[scope] = verify_d2_rollback(root, folder, expected["checkout"], run_id, scope)
