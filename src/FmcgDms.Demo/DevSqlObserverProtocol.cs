@@ -7,12 +7,28 @@ internal static class DevSqlObserverProtocol
     // Fixed profile/scope and phase labels only: never accept arbitrary paths or business identifiers.
     internal static bool IsScope(string profile, string scope) =>
         (profile is "app03-5" or "app03-6") && scope == "resume"
-        || profile == "app02d2" && scope is ("D2-07-A" or "D2-07-B" or "D2-14-A" or "D2-14-B"
+        || profile == "app02d2" && scope is ("D2-07-A" or "D2-07-B" or "D2-13-A" or "D2-13-B" or "D2-14-A" or "D2-14-B"
             or "D2-15-A" or "D2-15-B" or "A-to-B" or "B-to-A" or "initial")
         || (profile is "dev-f01" or "dev-f06") && scope == "initial";
 
+    internal static bool IsD2RollbackPhase(string value) =>
+        value is "rollback-stock-seed"
+            or "rollback-stock-trigger-setup"
+            or "rollback-stock-fault-post"
+            or "rollback-stock-rollback-check"
+            or "rollback-stock-trigger-drop"
+            or "rollback-stock-replay"
+            or "rollback-stock-posting-check"
+            or "rollback-allocation-seed"
+            or "rollback-allocation-trigger-setup"
+            or "rollback-allocation-fault-post"
+            or "rollback-allocation-rollback-check"
+            or "rollback-allocation-trigger-drop"
+            or "rollback-allocation-replay"
+            or "rollback-allocation-posting-check";
+
     internal static bool IsD2Phase(string value) =>
-        value is "initial" or "origin-seed" or "peer-seed" or "peer-checks" or "seed"
+        IsD2RollbackPhase(value) || value is "initial" or "origin-seed" or "peer-seed" or "peer-checks" or "seed"
             or "ack" or "restart-lookup" or "replay-checks" or "channel-off" or "channel-on"
             or "evidence-foreign-seed" or "evidence-prepare"
             or "evidence-cash-missing" or "evidence-cash-amount" or "evidence-cash-pending"

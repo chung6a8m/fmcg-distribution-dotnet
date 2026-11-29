@@ -131,7 +131,8 @@ internal sealed class D2PeerWitness : IAsyncDisposable
 
     internal void Mark(string milestone)
     {
-        if (milestone is not ("restart-start" or "restart-end")) return;
+        if (milestone is not ("restart-start" or "restart-end") &&
+            !(DevSqlObserverProtocol.IsD2RollbackPhase(phase) && milestone is ("phase-start" or "phase-end"))) return;
         Write($"d2-peer-{direction}-{phase}-{milestone}.json", new { schema = "D2_PEER_PHASE_V1",
             source, runId, direction, casePhase = phase, milestone, utc = DateTimeOffset.UtcNow });
     }

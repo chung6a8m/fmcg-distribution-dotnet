@@ -8,14 +8,26 @@ internal sealed partial class App02d2Dev
 {
     private async Task RollbackCase(string tenant)
     {
+        var diagnostic = peerWitness;
         foreach (string table in new[] { "DeliveryStockIssue", "ReceiptAllocation" })
         {
+            bool early = table == "DeliveryStockIssue";
+            string phasePrefix = early ? "rollback-stock-" : "rollback-allocation-";
+            void StartPhase(string suffix)
+            {
+                diagnostic?.SelectPhase(phasePrefix + suffix);
+                diagnostic?.Mark("phase-start");
+            }
+            void EndPhase() => diagnostic?.Mark("phase-end");
+
+            StartPhase("seed");
             var s = await d1.SeedD2(tenant, "D2-13-" + table);
             var input = Request(s, await d1.SeedD2Cash(s, 60), 60);
             string before = await D2Sql.Fingerprint(run, tenant);
             var opening = await D2Sql.Read(run, s);
+            EndPhase();
+            StartPhase("trigger-setup");
             await using var db = await Owner(tenant);
-            bool early = table == "DeliveryStockIssue";
             string filter = early ? "SaleDeliveryId" : "ReceivableOpenItemId";
             string link = early ? "d.Id" : "a.Id";
             string prerequisites = early
@@ -43,19 +55,30 @@ internal sealed partial class App02d2Dev
                 """);
             try
             {
+                EndPhase();
+                StartPhase("fault-post");
                 var failure = await Send(tenant, HttpMethod.Post, Sales, input);
                 Verify(failure.Http, 500, $"Injected fault when writing {table}");
+                EndPhase();
+                StartPhase("rollback-check");
                 Verify(await D2Sql.Fingerprint(run, tenant), before, $"{table} failure rolls back all protected SQL");
                 Verify(await D2Sql.CommandRows(run, s, input.ProducerId, input.CommandId), 0,
                     $"{table} failure rolls back the command row");
+                EndPhase();
             }
             finally
             {
+                StartPhase("trigger-drop");
                 await run.Verify(tenant);
                 await db.ExecuteAsync("DROP TRIGGER dbo.D2FixtureTransactionFault");
+                EndPhase();
             }
+            StartPhase("replay");
             Guid posted = Applied(await Send(tenant, HttpMethod.Post, Sales, input), "Same command succeeds after fault removed");
+            EndPhase();
+            StartPhase("posting-check");
             await VerifyPosting(s, input, posted, opening, expected["D2-13"]);
+            EndPhase();
         }
     }
 

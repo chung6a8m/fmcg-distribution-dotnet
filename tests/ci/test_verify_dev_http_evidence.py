@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
@@ -5,7 +6,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify_dev_http_evidence import digest, verify
+from verify_dev_http_evidence import D2_ROLLBACK_PHASES, D2_SEED_ROUTES, digest, verify, verify_d2_rollback
 
 
 class DevHttpEvidenceTests(unittest.TestCase):
@@ -100,6 +101,77 @@ class DevHttpEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observerAdmission"):
             verify(self.root, self.expected)
 
+
+    def rollback_fixture(self, scope):
+        tenant = "tenant-" + scope[-1].lower()
+        common = {"source": self.expected["checkout"], "runId": self.run_id, "direction": scope}
+        base = datetime(2026, 11, 29, tzinfo=timezone.utc)
+        next_id = 0
+        for i, phase in enumerate(D2_ROLLBACK_PHASES):
+            prefix = self.folder / f"d2-peer-{scope}-{phase}"
+            start = base + timedelta(seconds=i * 10)
+            end = start + timedelta(seconds=9)
+            for milestone, stamp in (("phase-start", start), ("phase-end", end)):
+                self.write(str(prefix) + "-" + milestone + ".json",
+                           {"schema": "D2_PEER_PHASE_V1", **common, "casePhase": phase,
+                            "milestone": milestone, "utc": stamp.isoformat()})
+            suffix = phase.removeprefix("rollback-stock-").removeprefix("rollback-allocation-")
+            routes = D2_SEED_ROUTES if suffix == "seed" else ("D2_POST",) if suffix in ("fault-post", "replay") else ()
+            for ordinal, route in enumerate(routes, 1):
+                next_id += 1
+                request_id = f"{next_id:032x}"
+                p = self.folder / f"d2-peer-{scope}-{request_id}"
+                row = {"schema": "D2_PEER_CLIENT_V1", **common, "id": request_id, "tenant": tenant,
+                       "route": route, "casePhase": phase, "ordinal": ordinal, "apiPid": 1, "vitePid": 2,
+                       "parentId": None, "timeoutMs": 3000, "startedUtc": start.isoformat()}
+                self.write(str(p) + "-start.json", {**row, "phase": "start"})
+                self.write(str(p) + "-end.json", {**row, "phase": "end", "endedUtc": end.isoformat(),
+                           "elapsedMs": 100, "callerCancelled": False, "outcome": "RESPONSE_PARSED",
+                           "status": 500 if suffix == "fault-post" else 200})
+
+    def check_rollback(self, scope):
+        return verify_d2_rollback(self.root, self.folder, self.expected["checkout"], self.run_id, scope)
+
+    def test_d2_13_both_tenants_exact_phase_and_request_inventory(self):
+        for scope in ("D2-13-A", "D2-13-B"):
+            self.rollback_fixture(scope)
+            self.assertEqual(self.check_rollback(scope), {"phaseWindows": 14, "requestPairs": 22})
+
+    def test_d2_13_missing_phase_or_request_rejected(self):
+        scope = "D2-13-A"
+        self.rollback_fixture(scope)
+        path = self.root / self.folder / f"d2-peer-{scope}-rollback-stock-rollback-check-phase-end.json"
+        path.unlink()
+        with self.assertRaises(OSError):
+            self.check_rollback(scope)
+        self.rollback_fixture(scope)
+        path = self.root / self.folder / f"d2-peer-{scope}-{'1':0>32}-end.json"
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "rollbackRequestInventory"):
+            self.check_rollback(scope)
+
+    def test_d2_13_fault_status_and_timeout_are_not_success(self):
+        scope = "D2-13-B"
+        self.rollback_fixture(scope)
+        path = self.root / self.folder / f"d2-peer-{scope}-{10:032x}-end.json"
+        row = json.loads(path.read_text())
+        for change in ({"status": 200}, {"outcome": "HTTP_TIMEOUT"}, {"tenant": "tenant-a"},
+                       {"ordinal": 2}, {"timeoutMs": 4000}):
+            with self.subTest(change=change):
+                self.write(path.relative_to(self.root), {**row, **change})
+                with self.assertRaises(ValueError):
+                    self.check_rollback(scope)
+
+    def test_d2_13_wrong_phase_time_or_scope_rejected(self):
+        scope = "D2-13-A"
+        self.rollback_fixture(scope)
+        path = self.root / self.folder / f"d2-peer-{scope}-rollback-stock-replay-phase-start.json"
+        row = json.loads(path.read_text())
+        for change in ({"direction": "D2-13-B"}, {"utc": "2026-11-28T00:00:00+00:00"}):
+            with self.subTest(change=change):
+                self.write(path.relative_to(self.root), {**row, **change})
+                with self.assertRaises(ValueError):
+                    self.check_rollback(scope)
 
 if __name__ == "__main__":
     unittest.main()

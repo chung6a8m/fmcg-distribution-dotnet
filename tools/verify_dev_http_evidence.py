@@ -1,4 +1,5 @@
 """Fail-closed diagnostic matrix evidence check; never replaces business assertions or Full CI."""
+from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -9,8 +10,13 @@ import xml.etree.ElementTree as ET
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 RUN = re.compile(r"[0-9a-f]{32}\Z")
-D2_SCOPES = ("initial", "D2-07-A", "D2-07-B", "D2-14-A", "D2-14-B",
+D2_SCOPES = ("initial", "D2-07-A", "D2-07-B", "D2-13-A", "D2-13-B", "D2-14-A", "D2-14-B",
              "D2-15-A", "D2-15-B", "A-to-B", "B-to-A")
+D2_ROLLBACK_PHASES = tuple("rollback-" + table + "-" + phase
+    for table in ("stock", "allocation")
+    for phase in ("seed", "trigger-setup", "fault-post", "rollback-check", "trigger-drop", "replay", "posting-check"))
+D2_SEED_ROUTES = ("C1_SHIP_TO", "C2_DRAFT", "C2_CONFIRM", "C2_RESERVE", "D1_QUOTA",
+                  "D1_CREDIT", "D1_LOAD", "D1_LOAD", "C3_LOAD")
 PROFILES = {"F01": ("dev-f01", "sql-result.json", "app02c5", "visits.spec.ts", 1),
             "F06": ("dev-f06", "sql-result.json", "app02c5", "cost-adjustments.spec.ts", 1),
             "D2": ("app02d2", "sql-review.json", "app02d2", None, 12)}
@@ -43,6 +49,74 @@ def read_json(root, path):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def utc(value):
+    stamp = datetime.fromisoformat(value)
+    require(stamp.utcoffset() == timedelta(0), "rollbackTimestamp")
+    return stamp
+
+
+def verify_d2_rollback(root, folder, checkout, run_id, scope):
+    """Validate the completed D2-13 diagnostic sequence, not the posting oracle.
+    Both intentional HTTP 500 responses are required; API/proxy fault correlation
+    and actual SQL waits still need independent raw review.
+    """
+    require(scope in ("D2-13-A", "D2-13-B"), "rollbackScope")
+    tenant = "tenant-" + scope[-1].lower()
+    identity = {"source": checkout, "runId": run_id, "direction": scope}
+    windows = {}
+    previous = None
+    for phase in D2_ROLLBACK_PHASES:
+        stamps = []
+        for milestone in ("phase-start", "phase-end"):
+            marker = read_json(root, folder / f"d2-peer-{scope}-{phase}-{milestone}.json")
+            require(marker.get("schema") == "D2_PEER_PHASE_V1" and
+                    all(marker.get(k) == v for k, v in identity.items()) and
+                    marker.get("casePhase") == phase and marker.get("milestone") == milestone,
+                    "rollbackPhaseIdentity")
+            stamps.append(utc(marker["utc"]))
+        start, end = stamps
+        require(start <= end and (previous is None or previous <= start), "rollbackPhaseOrder")
+        windows[phase] = (start, end)
+        previous = end
+
+    prefix = f"d2-peer-{scope}-"
+    pattern = re.compile(re.escape(prefix) + r"([0-9a-f]{32})-(start|end)\.json\Z")
+    pairs = {}
+    for path in (root / folder).glob(prefix + "*.json"):
+        match = pattern.fullmatch(path.name)
+        if match:
+            request_id, side = match.groups()
+            row = read_json(root, folder / path.name)
+            require(row.get("schema") == "D2_PEER_CLIENT_V1" and row.get("phase") == side and
+                    row.get("id") == request_id and all(row.get(k) == v for k, v in identity.items()),
+                    "rollbackRequestIdentity")
+            pairs.setdefault(request_id, {})[side] = row
+    require(len(pairs) == 22 and all(set(pair) == {"start", "end"} for pair in pairs.values()),
+            "rollbackRequestInventory")
+    actual = {phase: [] for phase in D2_ROLLBACK_PHASES}
+    for pair in pairs.values():
+        start, end = pair["start"], pair["end"]
+        fields = ("tenant", "route", "casePhase", "ordinal", "apiPid", "vitePid",
+                  "parentId", "startedUtc", "timeoutMs")
+        require(all(start.get(k) == end.get(k) for k in fields) and
+                start["tenant"] == tenant and start["casePhase"] in windows and
+                start["parentId"] is None and start["timeoutMs"] == 3000 and
+                all(type(start.get(k)) is int and start[k] > 0 for k in ("apiPid", "vitePid", "ordinal")),
+                "rollbackRequestBinding")
+        left, right = windows[start["casePhase"]]
+        require(left <= utc(start["startedUtc"]) <= utc(end["endedUtc"]) <= right and
+                end["outcome"] == "RESPONSE_PARSED" and end["callerCancelled"] is False and
+                0 <= end["elapsedMs"], "rollbackRequestOutcome")
+        actual[start["casePhase"]].append((start["ordinal"], start["route"], end["status"]))
+    for phase, requests in actual.items():
+        suffix = phase.removeprefix("rollback-stock-").removeprefix("rollback-allocation-")
+        routes = D2_SEED_ROUTES if suffix == "seed" else ("D2_POST",) if suffix in ("fault-post", "replay") else ()
+        status = 500 if suffix == "fault-post" else 200
+        require(sorted(requests) == [(i, route, status) for i, route in enumerate(routes, 1)],
+                "rollbackRequestSequence")
+    return {"phaseWindows": len(windows), "requestPairs": len(pairs)}
 
 
 def verify(root, expected):
@@ -94,6 +168,7 @@ def verify(root, expected):
         require(sql.get("browserReportSha256", "").lower() == report_hash, "junitDigest")
     scopes = D2_SCOPES if scenario == "D2" else ("initial",)
     observer_count = 0
+    rollback_scopes = {}
     files = list((root / folder).glob("d2-peer-*-observer.json"))
     if expected["arm"] == "baseline":
         require(not files and not list((root / folder).glob("d2-peer-*-startup.json")), "baselineWitness")
@@ -129,11 +204,13 @@ def verify(root, expected):
                         rows[-1]["finalSampleStatus"] == "usable" and rows[-2]["finalSample"] is True,
                         "observerSamples")
                 observer_count += 1
+            if scope in ("D2-13-A", "D2-13-B"):
+                rollback_scopes[scope] = verify_d2_rollback(root, folder, expected["checkout"], run_id, scope)
     return {"schema": "DEV_HTTP_EVIDENCE_VERIFICATION_V1", **expected, "fixtureRunId": run_id,
             "status": "BROWSER_AND_STARTUP_VERIFIED", "browserTests": tests,
             "browserReport": junit_path.as_posix(), "browserReportSha256": report_hash,
             "sqlReceipt": (folder / sql_name).as_posix(), "sqlReceiptSha256": digest(sql_bytes),
-            "readyObservers": observer_count,
+            "readyObservers": observer_count, "d2RollbackScopes": rollback_scopes,
             "requestCorrelationAndSqlBrackets": "REQUIRES_INDEPENDENT_RAW_REVIEW"}
 
 
