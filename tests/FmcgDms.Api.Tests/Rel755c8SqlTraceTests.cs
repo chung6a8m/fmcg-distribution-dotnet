@@ -55,6 +55,24 @@ public sealed class Rel755c8SqlTraceTests
         Assert.True(doc.RootElement.GetProperty("truncated").GetBoolean());
         Assert.Equal(80, doc.RootElement.GetProperty("rows").GetArrayLength());
     }
+    [Fact]
+    public void AbortedRequestRetainsLastPhaseWithoutSqlObserver()
+    {
+        var lines = new List<string>();
+        var id = Guid.NewGuid().ToString("N");
+        using var caller = new CancellationTokenSource();
+        using (var trace = Rel755c8SqlTrace.Begin(id, "C2_CONFIRM", true, lines.Add)!)
+        {
+            using var reg = trace.RegisterAbort(caller.Token);
+            Rel755c8SqlTrace.Mark("command-apply-start");
+            caller.Cancel();
+            using var doc = JsonDocument.Parse(Assert.Single(lines)["REL755C8_SQL_ABORT ".Length..]);
+            Assert.Equal(id, doc.RootElement.GetProperty("id").GetString());
+            Assert.Equal("command-apply-start", doc.RootElement.GetProperty("last").GetProperty("stage").GetString());
+        }
+        Assert.Equal(2, lines.Count);
+    }
+
     private sealed class CountingResult : IResult
     {
         public int Count { get; private set; }

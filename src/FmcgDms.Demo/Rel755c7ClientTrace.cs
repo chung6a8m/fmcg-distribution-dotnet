@@ -52,6 +52,12 @@ internal sealed class Rel755c7ClientTrace(long start)
         catch { Interlocked.Increment(ref transportDropped); }
     }
 
+    private int pendingReadProbe;
+    internal void ProbePendingRead()
+    {
+        if (Interlocked.Exchange(ref pendingReadProbe, 1) == 0) Probe("read-pending");
+    }
+
     private void Probe(string label)
     {
         if (!TransportEnabled) return;

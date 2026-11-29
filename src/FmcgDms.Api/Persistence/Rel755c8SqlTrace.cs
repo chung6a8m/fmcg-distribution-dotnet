@@ -46,7 +46,7 @@ internal sealed class Rel755c8SqlTrace : IDisposable
             elapsedMs = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds,
             threadPoolThreads = ThreadPool.ThreadCount, pendingWork = ThreadPool.PendingWorkItemCount,
             completedWork = ThreadPool.CompletedWorkItemCount,
-            sqlNumber = sql?.Number, sqlState = sql?.State, sqlSeverity = sql?.Class,
+            sqlNumber = sql?.Number, sqlState = sql?.State, sqlSeverity = sql?.Class, sqlErrorConnectionId = sql?.ClientConnectionId,
             fault = error is null ? null : error is SqlException ? "sql" :
                 error is OperationCanceledException ? "cancelled" : "other" };
     }
@@ -85,6 +85,34 @@ internal sealed class Rel755c8SqlTrace : IDisposable
             if (trace.faultRecorded) return;
             trace.faultRecorded = true; trace.Add(trace.stage, error);
         }
+    }
+
+    internal CancellationTokenRegistration RegisterAbort(CancellationToken token)
+    {
+        try
+        {
+            return token.UnsafeRegister(static state => ((Rel755c8SqlTrace)state!).EmitAbort(), this);
+        }
+        catch { return default; }
+    }
+
+    private void EmitAbort()
+    {
+        // Record the last known phase even if the request never reaches normal middleware disposal.
+        // No new SQL call and no wait for the cancelled command.
+        try
+        {
+            object[] rows; bool wasTruncated; object last;
+            lock (gate)
+            {
+                rows = events.ToArray(); wasTruncated = truncated;
+                last = Record("abort", stage);
+            }
+            write("REL755C8_SQL_ABORT " + JsonSerializer.Serialize(new {
+                schema = "REL755C8_SQL_ABORT_V1", id, route, apiPid = Environment.ProcessId,
+                truncated = wasTruncated, rows, last }));
+        }
+        catch { }
     }
 
     internal void ObserveResponse(HttpContext context)

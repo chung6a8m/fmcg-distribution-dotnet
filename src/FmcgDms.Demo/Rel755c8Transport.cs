@@ -45,6 +45,28 @@ internal static class Rel755c8Transport
         }
         private void ReadMark(Rel755c7ClientTrace? trace, long op, string phase, int? bytes = null, bool? sync = null)
             => trace?.TransportMark(phase, streamId: streamId, operation: op, bytes: bytes, synchronous: sync);
+        // Completion callback is a managed Task terminal observation, not a kernel receive timestamp.
+        // It can race the read continuation. Never wait for it or consume a ValueTask twice.
+        private void ObserveTerminal(Task<int> task, Rel755c7ClientTrace? trace, long op)
+        {
+            if (trace is null) return;
+            try
+            {
+                if (task.IsCompleted)
+                {
+                    ReadMark(trace, op, "stream-read-task-terminal", sync: true);
+                    return;
+                }
+                trace.ProbePendingRead();
+                _ = task.ContinueWith(static (_, state) =>
+                {
+                    var s = ((ObservedStream Stream, Rel755c7ClientTrace Trace, long Op))state!;
+                    s.Stream.ReadMark(s.Trace, s.Op, "stream-read-task-terminal", sync: false);
+                }, (this, trace, op), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            catch { /* Missing terminal observation remains an evidence gap. */ }
+        }
+
         private void WriteMark()
         {
             var trace = Rel755c7ClientTrace.Active;
@@ -82,7 +104,19 @@ internal static class Rel755c8Transport
             {
                 var pending = inner.ReadAsync(buffer, ct);
                 ReadMark(trace, op, "stream-read-issued", sync: pending.IsCompleted);
-                int n = await pending.ConfigureAwait(false);
+                int n;
+                if (trace is null || pending.IsCompleted)
+                {
+                    ReadMark(trace, op, "stream-read-task-terminal", sync: pending.IsCompleted);
+                    n = await pending.ConfigureAwait(false);
+                }
+                else
+                {
+                    // Single conversion/consumption; original read and cancellation token are unchanged.
+                    Task<int> task = pending.AsTask();
+                    ObserveTerminal(task, trace, op);
+                    n = await task.ConfigureAwait(false);
+                }
                 ReadMark(trace, op, "stream-read-complete", n);
                 return n;
             }
@@ -95,6 +129,7 @@ internal static class Rel755c8Transport
             {
                 var pending = inner.ReadAsync(buffer, offset, count, ct);
                 ReadMark(trace, op, "stream-read-issued", sync: pending.IsCompleted);
+                ObserveTerminal(pending, trace, op);
                 int n = await pending.ConfigureAwait(false);
                 ReadMark(trace, op, "stream-read-complete", n);
                 return n;
