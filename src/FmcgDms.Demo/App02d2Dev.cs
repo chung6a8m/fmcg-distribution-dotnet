@@ -242,6 +242,7 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
             {
                 "D2-07" or "D2-13" or "D2-14" or "D2-15" => id + "-" + scope,
                 "D2-16" => scope,
+                "D2-09" when Environment.GetEnvironmentVariable("FMCG_REL755C3_WITNESS") == "1" => id + "-" + scope,
                 _ => null
             };
             {

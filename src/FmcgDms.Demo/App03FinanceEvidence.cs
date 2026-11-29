@@ -18,6 +18,8 @@ internal static class App03FinanceEvidence
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(6));
         var ct = deadline.Token;
         Task? host = null;
+        var witness = App03SettlementSqlObserver.TryCreateContext(root, run.Id, folder, source, "app03-7");
+        DevSqlObserver? observerA = null, observerB = null;
         try
         {
             var active = await Open("Start", finance: false);
@@ -32,8 +34,13 @@ internal static class App03FinanceEvidence
             Require(november.Primary, new Review(2, 1, 2, 0, 0, 1, 10000, 4000, 96000, 6000, 0, 0, 0, 0), "November");
             Require(november.Peer, new Review(0, 0, 0, 0, 0, 0, 0, 0, 100000, 0, 0, 0, 0, 0), "peer November");
 
+            if (witness is not null)
+            {
+                observerA = await App03SettlementSqlObserver.Start(root, run.Id, folder, source, ct, "app03-7", "tenant-a");
+                observerB = await App03SettlementSqlObserver.Start(root, run.Id, folder, source, ct, "app03-7", "tenant-b");
+            }
             await Advance(App03DayBootstrap.FirstDay.AddDays(1));
-            active = await Open("Resume", finance: true);
+            active = await Open("Resume", finance: true, checkpoint: "nextday-1");
             await Browser(active, delivery, "accounting");
             await Stop();
 
@@ -42,7 +49,7 @@ internal static class App03FinanceEvidence
             Require(posted.Peer, november.Peer, "peer accounting");
 
             await Advance(App03DayBootstrap.FirstDay.AddDays(2));
-            active = await Open("Resume", finance: true);
+            active = await Open("Resume", finance: true, checkpoint: "nextday-2");
             await Browser(active, delivery, "approval");
             await Stop();
             var beforeRollover = await Capture();
@@ -58,7 +65,7 @@ internal static class App03FinanceEvidence
 
             for (var day = App03DayBootstrap.FirstDay.AddDays(3); day <= App03DevSession.FinanceRollover; day = day.AddDays(1))
                 await Advance(day);
-            active = await Open("Resume", finance: true);
+            active = await Open("Resume", finance: true, checkpoint: "rollover");
             await Browser(active, delivery, "recovery");
             var recovered = await CorrectionState();
             if (recovered is not { Cases: 3, ClosedCases: 3, ApprovalPosts: 1, PartnerAckLost: 1, ClosedReportId: not null }
@@ -89,18 +96,28 @@ internal static class App03FinanceEvidence
         finally
         {
             try { await Stop(); }
-            finally { if (App03DevSession.HasManifest(run.Id)) await App03DevSession.Run("Remove", root, source, run.Id); }
+            finally
+            {
+                try
+                {
+                    try { if (observerA is not null) await observerA.DisposeAsync(); }
+                    finally { if (observerB is not null) await observerB.DisposeAsync(); }
+                    if (witness is not null) App03ResumeWitnessCoverage.Write(witness, "app03-7");
+                }
+                finally { if (App03DevSession.HasManifest(run.Id)) await App03DevSession.Run("Remove", root, source, run.Id); }
+            }
         }
         Console.WriteLine($"APP-03.7 Finance PASS: {folder}");
 
-        async Task<App03DevHost> Open(string operation, bool finance)
+        async Task<App03DevHost> Open(string operation, bool finance, string checkpoint = "")
         {
             var ready = new TaskCompletionSource<App03DevHost>(TaskCreationOptions.RunContinuationsAsynchronously);
             host = App03DevSession.Run(operation, root, source, run.Id, active =>
             {
                 ready.SetResult(active);
                 return Task.CompletedTask;
-            }, settlement: true, finance: finance);
+            }, settlement: true, finance: finance,
+                resumeWitness: checkpoint.Length == 0 ? null : witness, resumeCheckpoint: checkpoint);
             if (await Task.WhenAny(ready.Task, host).WaitAsync(ct) == host) await host;
             return await ready.Task.WaitAsync(ct);
         }

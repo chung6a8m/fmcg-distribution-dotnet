@@ -26,6 +26,7 @@ internal static class App03ResumeWitnessCoverage
         {
             "app03-5" => ["nextday-1"],
             "app03-6" => ["nextday-1", "nextday-2", "nextday-3", "same-day-final"],
+            "app03-7" => ["nextday-1", "nextday-2", "rollover"],
             _ => throw new ArgumentException("Unknown resume witness profile.")
         };
         var issues = new List<string>();

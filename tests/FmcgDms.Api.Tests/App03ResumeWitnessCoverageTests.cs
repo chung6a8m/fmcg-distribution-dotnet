@@ -8,6 +8,16 @@ public sealed class App03ResumeWitnessCoverageTests : IDisposable
 {
     private readonly string output = Directory.CreateTempSubdirectory("app03-resume-coverage-").FullName;
 
+    [Fact]
+    public void Finance_requires_all_three_post_rollover_resume_checkpoints_for_both_tenants()
+    {
+        var receipt = App03ResumeWitnessCoverage.Inspect(new(output, "source", "run"), "app03-7");
+        Assert.Equal("DIAGNOSTIC_EVIDENCE_INCOMPLETE", receipt.Status);
+        Assert.Equal(6, receipt.Probes.Length);
+        foreach (string checkpoint in new[] { "nextday-1", "nextday-2", "rollover" })
+            Assert.Equal(2, receipt.Probes.Count(p => p.Checkpoint == checkpoint && p.Coverage == "INCOMPLETE"));
+    }
+
     [Theory]
     [InlineData("complete", "CLIENT_SQL_READY_FOR_REVIEW")]
     [InlineData("missingPeer", "DIAGNOSTIC_EVIDENCE_INCOMPLETE")]

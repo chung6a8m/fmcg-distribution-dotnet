@@ -107,8 +107,11 @@ internal sealed partial class App02d2Dev
 
     private async Task StockCase(string tenant)
     {
+        peerWitness?.SelectPhase("stock-origin-seed");
         var s = await d1.SeedD2(tenant, "D2-09");
+        peerWitness?.SelectPhase("stock-foreign-seed");
         var other = await d1.SeedD2(tenant, "D2-09-FOREIGN");
+        peerWitness?.SelectPhase("stock-checks");
         var input = Request(s, await d1.SeedD2Cash(s, 60), 60);
         foreach (var (invalid, label) in new[]
         {
