@@ -1,0 +1,115 @@
+name: REL-75.5B compatible sector volume experiment (non-gating)
+on:
+  pull_request:
+    branches: ['test/rel75-5-native-disposition']
+    paths:
+      - '.github/workflows/rel755b-sector-experiment.yml'
+      - 'scripts/Invoke-Rel755BSectorSample.ps1'
+      - 'scripts/rel755b_sector_matrix.py'
+      - 'tests/ci/test_rel755b_sector_matrix.py'
+permissions:
+  contents: read
+env:
+  REL75_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+  REL755B_PARENT_SHA: f66415729e3b6d0f5cc0e4298bc0c8be821b0498
+  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Freeze original collector and prove experiment-only source scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$PR_BASE_SHA" = "$REL755B_PARENT_SHA"
+          test "$GITHUB_HEAD_REF" = test/rel755b-sector-volume-experiment
+          test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+          test "$(git rev-parse HEAD^)" = "$REL755B_PARENT_SHA"
+          expected="$(printf '%s\n' .github/workflows/rel755b-sector-experiment.yml docs/roadmap/rel755b-sector-experiment.md scripts/Invoke-Rel755BSectorSample.ps1 scripts/rel755b_sector_matrix.py tests/ci/test_rel755b_sector_matrix.py)"
+          test "$(git diff --name-only "$REL755B_PARENT_SHA" HEAD | sort)" = "$expected"
+      - name: Verify original and new matrix contracts
+        run: |
+          python -m unittest discover -s tests/ci -p 'test_rel75*localdb_matrix.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755b_sector_matrix.py' -v
+      - name: Native guard regression and syntax checks
+        shell: pwsh
+        run: |
+          ./tests/ci/Test-Rel75LocalDbMatrix.ps1
+          ./tests/ci/Test-Rel755ReadOnlyEvidence.ps1
+          $tokens=$null; $errors=$null
+          [void][Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/Invoke-Rel755BSectorSample.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'REL755B parse failed.' }
+      - name: Fixed interleaved 12 plus 12 cells
+        id: matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          matrix="$(python scripts/rel755b_sector_matrix.py plan)"
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+  sample:
+    needs: plan
+    name: Sector (${{ matrix.arm }} / ${{ matrix.iteration }})
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: One cold observation with assigned intervention
+        shell: pwsh
+        env:
+          REL755B_EXPERIMENT: DISPOSABLE_HOSTED_VM_ONLY
+          REL755B_ARM: ${{ matrix.arm }}
+          REL755B_ITERATION: ${{ matrix.iteration }}
+        run: ./scripts/Invoke-Rel755BSectorSample.ps1 -ExperimentArm $env:REL755B_ARM -ExperimentIteration ([int]$env:REL755B_ITERATION)
+      - name: Retain original negative or positive observation
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755b-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arm }}-${{ matrix.iteration }}
+          path: TestResults/REL755B/
+          if-no-files-found: error
+          retention-days: 30
+  summarize:
+    needs: [plan,sample]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rel755b-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: TestResults/REL755B-Summary/inputs
+      - name: Aggregate exact-attempt evidence and matched strata
+        if: always()
+        run: python scripts/rel755b_sector_matrix.py summarize --root TestResults/REL755B-Summary/inputs --output TestResults/REL755B-Summary/summary.json
+      - name: Retain experiment summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755b-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/REL755B-Summary/summary.json
+          if-no-files-found: error
+          retention-days: 30
