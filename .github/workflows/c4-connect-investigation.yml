@@ -1,0 +1,177 @@
+name: APP-02C.4 connection investigation (diagnostic only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/c4-connect-investigation.yml'
+      - 'web/e2e-app02c4/**'
+      - 'web/e2e-c4-connect-diagnostic/**'
+      - 'web/playwright.c4-connect-diagnostic.config.ts'
+      - 'tools/verify_c4_connect_evidence.py'
+      - 'tests/ci/test_verify_c4_connect_evidence.py'
+      - 'src/FmcgDms.Demo/D2PeerWitness.cs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  c4-connect:
+    name: C4 ${{ matrix.arm }} / iteration ${{ matrix.iteration }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [baseline, instrumented]
+        iteration: [1, 2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Use runner temporary NuGet package directory
+        shell: pwsh
+        run: |
+          $packages = Join-Path $env:RUNNER_TEMP 'app00a-nuget-packages'
+          "NUGET_PACKAGES=$packages" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.404'
+      - name: Verify pinned SDK
+        shell: pwsh
+        run: |
+          $actual = (dotnet --version).Trim()
+          if ($actual -ne '10.0.404') { throw "Expected SDK 10.0.404, got $actual" }
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Verify Node.js 26 LTS
+        shell: pwsh
+        run: |
+          $actual = (node --version).Trim()
+          if ($actual -notmatch '^v26\.\d+\.\d+$') { throw "Expected Node.js >=26.13.1 <27, got $actual" }
+          if ([version]$actual.Substring(1) -lt [version]'26.13.1') { throw "Node.js 26.13.1+ security baseline is required; got $actual" }
+      - name: Start SQL Server LocalDB
+        id: localdb
+        shell: pwsh
+        env:
+          CI_LOCALDB_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/Initialize-LocalDb.ps1
+      - name: Collect redacted LocalDB startup failure diagnostics
+        if: always() && steps.localdb.outcome == 'failure'
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          LAB_E02_BOOTSTRAP: ${{ steps.localdb.outputs.bootstrap }}
+          CI_LOCALDB_BOOTSTRAP_RECEIPT: ${{ steps.localdb.outputs.receipt }}
+          LAB_E02_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/Collect-LocalDbDiagnostics.ps1
+      - name: .NET restore
+        run: dotnet restore FmcgDms.slnx
+      - name: Build .NET solution
+        run: dotnet build FmcgDms.slnx -c Release --no-restore
+      - name: Enable same-job Demo build reuse
+        shell: pwsh
+        run: |
+          $sourceCommit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the built checkout SHA.' }
+          $sourceCommit = "$sourceCommit".Trim()
+          if ($sourceCommit -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full git commit SHA for the built checkout.' }
+          $sourceStatus = git status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the built checkout is clean.' }
+          if ($sourceStatus) { throw 'Cannot reuse the Demo build from a dirty checkout.' }
+          "FMCG_CI_PREBUILT_SHA=$sourceCommit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install chromium
+      - name: Regression for C4 evidence validation
+        run: python -B -m unittest discover -s tests/ci -p test_verify_c4_connect_evidence.py
+      - name: Controlled C4 assertion and teardown witness regression
+        working-directory: web
+        run: npx playwright test --config playwright.c4-connect-diagnostic.config.ts
+      - name: Verify fixed diagnostic routes and observer scope
+        shell: pwsh
+        run: |
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 27 -- --filter-class FmcgDms.Api.Tests.D2PeerHttpTraceTests --report-trx --results-directory TestResults/c4-route-regression
+          if ($LASTEXITCODE -ne 0) { throw 'Route regression failed.' }
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 124 -- --filter-class FmcgDms.Api.Tests.DevSqlObserverProtocolTests --report-trx --results-directory TestResults/c4-observer-regression
+          if ($LASTEXITCODE -ne 0) { throw 'Observer regression failed.' }
+          node --test web/tests/dev-http-proxy.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Vite route regression failed.' }
+      - name: Record frozen checkout
+        shell: pwsh
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          ARM: ${{ matrix.arm }}
+          ITERATION: ${{ matrix.iteration }}
+        run: |
+          $checkout = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $checkout -cne $env:GITHUB_SHA) { throw 'Unexpected checkout.' }
+          New-Item -ItemType Directory -Path TestResults -Force | Out-Null
+          [ordered]@{schema='C4_CONNECT_COMPARISON_V1';sourceHead=$env:SOURCE_HEAD;checkout=$checkout;
+            run=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;arm=$env:ARM;iteration=[int]$env:ITERATION;
+            utc=[DateTime]::UtcNow.ToString('O')} | ConvertTo-Json | Set-Content TestResults/c4-connect-comparison.json -Encoding utf8
+      - name: Preserve original C1 to C3 predecessor sequence
+        shell: pwsh
+        run: |
+          ./scripts/Run-App02C1.ps1 -Verify
+          ./scripts/Run-App02C2.ps1 -Verify
+          ./scripts/Run-App02C3.ps1 -Verify
+      - name: Execute original C.4 once
+        id: c4
+        shell: pwsh
+        env:
+          FMCG_D2_PEER_WITNESS: ${{ matrix.arm == 'instrumented' && '1' || '0' }}
+        run: |
+          ./scripts/Run-App02C4.ps1 -Verify | ForEach-Object {
+            if ($_ -is [string] -and ($_ -cmatch '^(D2_PEER_HTTP|DEV_HTTP_PROXY) \{')) {
+              $_ | Add-Content -LiteralPath TestResults/c4-server-markers.txt -Encoding utf8
+            }
+            Write-Output $_
+          }
+      - name: Record original outcome
+        if: always()
+        shell: pwsh
+        env:
+          SCENARIO_OUTCOME: ${{ steps.c4.outcome }}
+        run: |
+          if (Test-Path -LiteralPath TestResults/c4-connect-comparison.json -PathType Leaf) {
+            $receipt = Get-Content -LiteralPath TestResults/c4-connect-comparison.json -Raw | ConvertFrom-Json
+            $receipt | Add-Member -NotePropertyName scenarioOutcome -NotePropertyValue $env:SCENARIO_OUTCOME
+            $receipt | Add-Member -NotePropertyName endedUtc -NotePropertyValue ([DateTime]::UtcNow.ToString('O'))
+            $receipt | ConvertTo-Json | Set-Content TestResults/c4-connect-comparison.json -Encoding utf8
+          }
+      - name: Verify successful original scenario and correlated evidence
+        if: steps.c4.outcome == 'success'
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          ARM: ${{ matrix.arm }}
+          ITERATION: ${{ matrix.iteration }}
+        run: python -B tools/verify_c4_connect_evidence.py
+      - name: Preserve redacted raw evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: c4-connect-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arm }}-${{ matrix.iteration }}
+          path: |
+            TestResults/c4-connect-comparison.json
+            TestResults/c4-connect-verification.json
+            TestResults/c4-server-markers.txt
+            TestResults/app02c1/
+            TestResults/app02c2/
+            TestResults/app02c3/
+            TestResults/app02c4/
+            TestResults/c4-route-regression/
+            TestResults/c4-observer-regression/
+            TestResults/localdb*/
+            web/test-results-app02c1/
+            web/test-results-app02c2/
+            web/test-results-app02c3/
+            web/test-results-app02c4/
+            web/test-results/c4-connect-diagnostic/
+          if-no-files-found: warn

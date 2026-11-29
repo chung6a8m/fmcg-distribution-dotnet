@@ -18,7 +18,8 @@ internal static class App02c1Dev
     internal const int ApiPort = 5116; // Existing Vite API/health proxy target.
 
     internal static async Task Run(string mode, string root, string source, string increment,
-        App03DevSession? persistent = null, Func<App03DevHost, Task>? observe = null)
+        App03DevSession? persistent = null, Func<App03DevHost, Task>? observe = null, bool catalogWitness = false,
+        App03SettlementHttpWitness.Context? resumeWitness = null, string resumeCheckpoint = "")
     {
         if (mode is not ("Verify" or "Interactive")) throw new ArgumentException("Invalid C.1 DEV mode.");
         string web = Path.Combine(root, "web");
@@ -40,6 +41,8 @@ internal static class App02c1Dev
         ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; lifetime.Cancel(); };
         Console.CancelKeyPress += cancel;
         var run = persistent?.RunId ?? new DemoRun(Guid.NewGuid().ToString("N"));
+        bool traceResume = persistent?.Resume == true && observe is not null && resumeWitness is not null
+            && App03SettlementSqlObserver.Enabled;
         bool integrated = increment == "App03A1";
         bool field = persistent?.UsesField == true;
         bool settlement = persistent?.UsesSettlement == true;
@@ -60,6 +63,8 @@ internal static class App02c1Dev
         bool d4 = increment == "App02D4";
         bool d3 = d4 || increment == "App02D3";
         bool d2 = increment == "App02D2";
+        bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C4") && D2PeerWitness.Enabled;
+        bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
         bool d1 = d3 || d2 || increment == "App02D1";
         if (d1 && mode != "Verify") throw new ArgumentException("D.1 requires Verify mode.");
         bool c5 = returnLane || pricing || fefo || d1 || c6 || increment == "App02C5";
@@ -257,6 +262,8 @@ internal static class App02c1Dev
             {
                 apiStart.Environment["App02C6__ClockFile"] = persistent.ClockPath;
                 apiStart.Environment["App03__Workspace"] = "true";
+                if (traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled))
+                    apiStart.Environment["App03__CatalogWitness"] = "true";
                 if (persistent.UsesBusinessDay)
                     apiStart.Environment["App03__DayBootstrap"] = App03DayBootstrap.Version;
             }
@@ -281,6 +288,9 @@ internal static class App02c1Dev
                 apiStart.Environment["App02C6__ClockFile"] = d1Run.ClockPath;
             }
             if (d3) apiStart.Environment["App02D2__Enabled"] = "true";
+            apiStart.Environment.Remove("App02D2__PeerWitness");
+            if (sharedHttpWitness)
+                apiStart.Environment["App02D2__PeerWitness"] = "true";
             if (field)
             {
                 apiStart.Environment["App02D1__Enabled"] = "true";
@@ -311,25 +321,58 @@ internal static class App02c1Dev
             await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
             int webPort = persistent?.WebPort ?? FreePort();
             string webUrl = $"http://127.0.0.1:{webPort}";
-            var viteStart = StartInfo("node", web, vite, "--host", "127.0.0.1", "--port",
-                webPort.ToString(System.Globalization.CultureInfo.InvariantCulture), "--strictPort");
+            bool traceProxy = traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled);
+            string portArg = webPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            // The canonical Vite configuration is unchanged. Only the hosted synthetic
+            // diagnostic host uses the fenced programmatic DEV launcher.
+            var viteStart = traceProxy
+                ? StartInfo("node", web, Path.Combine(web, "ci", "run-app03-resume-vite.mjs"), portArg)
+                : sharedHttpWitness
+                    ? StartInfo("node", web, Path.Combine(web, "ci", "run-dev-http-vite.mjs"), portArg)
+                    : StartInfo("node", web, vite, "--host", "127.0.0.1", "--port", portArg, "--strictPort");
             if (d4) viteStart.Environment["NODE_OPTIONS"] = "--dns-result-order=ipv4first";
+            viteStart.Environment.Remove("FMCG_APP03_RESUME_PROXY");
+            if (traceProxy) viteStart.Environment["FMCG_APP03_RESUME_PROXY"] = "1";
+            viteStart.Environment.Remove("FMCG_DEV_HTTP_PROXY");
+            if (sharedHttpWitness) viteStart.Environment["FMCG_DEV_HTTP_PROXY"] = "1";
             viteProcess = Start(viteStart, childJob);
             await WaitFor(viteProcess, client, webUrl + "/sales/customers", lifetime.Token);
 
-            foreach (var (tenant, token) in new[] { ("tenant-a", tokenA), ("tenant-b", tokenB) })
+            // Preserve the merged APP-03 resume/catalog path and its original session assertions.
+            // The initial-session witness is exclusive to standalone D2/F01/F06; C.4 observes the browser phase.
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, webUrl + "/api/synthetic/app02c1/session");
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                using var response = await client.SendAsync(request, lifetime.Token);
-                // API startup already checked the database bindings. A valid, newly signed token may
-                // be forbidden here if the business role was revoked while the host was stopped.
-                if (persistent is not null && response.StatusCode == HttpStatusCode.Forbidden) continue;
-                response.EnsureSuccessStatusCode();
-                using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync(lifetime.Token));
-                if (payload.RootElement.GetProperty("tenantId").GetString() != tenant ||
-                    payload.RootElement.GetProperty("sessionId").GetString() != run.Id)
-                    throw new InvalidOperationException("C.1 proxy did not reach the expected tenant runtime.");
+                await using var initialWitness = sharedHttpWitness && !c4ConnectWitness
+                    ? await D2PeerWitness.TryStart(root, source, run,
+                        d2 ? "app02d2" : adjustments ? "dev-f06" : "dev-f01", "initial",
+                        () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
+                initialWitness?.SelectPhase("initial");
+                foreach (var (tenant, token) in new[] { ("tenant-a", tokenA), ("tenant-b", tokenB) })
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Get, webUrl + "/api/synthetic/app02c1/session");
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    var ticket = initialWitness?.Begin(tenant, request, client.Timeout);
+                    int? status = null;
+                    Exception? probeFailure = null;
+                    try
+                    {
+                        await App03SettlementHttpWitness.ObserveSession(
+                            traceResume ? resumeWitness : null, resumeCheckpoint, tenant, run.Id, persistent is not null,
+                            api.Id, viteProcess.Id, client.Timeout, lifetime.Token, id =>
+                            {
+                                if (id is not null) request.Headers.Add(App03SettlementHttpWitness.Header, id);
+                                return ticket is null ? client.SendAsync(request, lifetime.Token) : SendWitnessed();
+                            });
+                    }
+                    catch (Exception ex) { probeFailure = ex; throw; }
+                    finally { initialWitness?.End(ticket, status, probeFailure, lifetime.Token); }
+
+                    async Task<HttpResponseMessage> SendWitnessed()
+                    {
+                        var response = await client.SendAsync(request, lifetime.Token);
+                        status = (int)response.StatusCode;
+                        return response;
+                    }
+                }
             }
 
             if (persistent is not null) monitor = MonitorPersistentHosts(api, viteProcess);
@@ -494,6 +537,8 @@ internal static class App02c1Dev
             browserStart.Environment["APP02C1_RUN_ID"] = run.Id;
             browserStart.Environment["APP02C1_BROWSER_TOKEN_A"] = tokenA;
             browserStart.Environment["APP02C1_BROWSER_TOKEN_B"] = tokenB;
+            browserStart.Environment.Remove("FMCG_C4_CONNECT_SOURCE");
+            if (c4ConnectWitness) browserStart.Environment["FMCG_C4_CONNECT_SOURCE"] = sourceHead;
             if (advance)
             {
                 browserStart.Environment["DEV_F02_FINANCE"] = financeToken!;
@@ -616,7 +661,8 @@ internal static class App02c1Dev
                     api = Start(apiStart);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 }
-                await d2Run.Initialize(client, webUrl, lifetime.Token, Restart);
+                await d2Run.Initialize(client, webUrl, lifetime.Token, Restart,
+                    sharedHttpWitness ? () => (api!.Id, viteProcess!.Id) : null);
                 d2Run.ConfigureBrowser(browserStart);
                 browser = Start(browserStart);
                 await d2Run.Serve(browser);
@@ -627,6 +673,9 @@ internal static class App02c1Dev
             var advanceBefore = advance ? await DevF02Evidence.Capture(run) : null;
             var fefoBefore = fefo ? await DevF03Evidence.CaptureStock(run, lifetime.Token) : null;
             d1Run?.ConfigureBrowser(browserStart);
+            await using var c4BrowserWitness = c4ConnectWitness
+                ? await D2PeerWitness.TryStart(root, source, run, "app02c4", "browser",
+                    () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
             browser = Start(browserStart);
             if (d1Run is not null)
             {
