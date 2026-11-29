@@ -18,7 +18,8 @@ internal static class App03FinanceEvidence
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(6));
         var ct = deadline.Token;
         Task? host = null;
-        var witness = App03SettlementSqlObserver.TryCreateContext(root, run.Id, folder, source, "app03-7");
+        var witness = Environment.GetEnvironmentVariable("FMCG_REL755C3_WITNESS") == "1"
+            ? App03SettlementSqlObserver.TryCreateContext(root, run.Id, folder, source, "app03-7") : null;
         DevSqlObserver? observerA = null, observerB = null;
         try
         {

@@ -317,6 +317,10 @@ public sealed class DevSqlObserverProtocolTests : IDisposable
 
     [Theory]
     [InlineData("initial", true)]
+    [InlineData("stock-origin-seed", true)]
+    [InlineData("stock-foreign-seed", true)]
+    [InlineData("stock-checks", true)]
+    [InlineData("stock-unknown", false)]
     [InlineData("origin-seed", true)]
     [InlineData("peer-seed", true)]
     [InlineData("peer-checks", true)]

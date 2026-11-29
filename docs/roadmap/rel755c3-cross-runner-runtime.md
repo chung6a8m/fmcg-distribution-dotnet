@@ -5,7 +5,7 @@ Baseline main `16b549a780ad3288b56a0738898466766e77a660`. PR #200 source `081168
 
 ## Scope and matrix
 
-Eight fresh hosted runner cells: Windows 2022/Legacy15 and Windows 2025/Win2025LocalDb17 × original VerifyFinance and D2 × baseline/instrumented. One original full scenario invocation per cell, no filtering away business assertions or replacing browser/SQL tests. Initial eight cells are exploratory, not statistical assurance; extend with separately identified iterations if needed, never substitute an attempt. Original ten required workflows still run separately unchanged. This PR is **NONOFFICIAL / NO_MERGE_INTENT**; no runner-default switch.
+Eight fresh hosted runner cells: Windows 2022/Legacy15 and Windows 2025/Win2025LocalDb17 × original VerifyFinance and D2 × baseline/instrumented. One original full scenario invocation per cell, no filtering away business assertions or replacing browser/SQL tests. Initial eight cells are exploratory, not statistical assurance; extend with separately identified iterations if needed, never substitute an attempt. D2 baseline retains canonical D2 diagnostics; both D2 arms set the existing opt-in, and only the instrumented arm enables the additional D2-09 scopes. Finance baseline leaves its new witness off. Original ten required workflows still run separately unchanged. This PR is **NONOFFICIAL / NO_MERGE_INTENT**; no runner-default switch.
 
 The candidate bootstrap script and policy mocks are copied byte-for-text from reviewed #200 source; Legacy15 default and all original startup deadlines unchanged. No install, reset, mounts, ACLs, registry, reboot, or fallback. Exact runner build, actual registered engine/launcher, cold receipt and attempt identity. Record before setup, upload on every outcome.
 

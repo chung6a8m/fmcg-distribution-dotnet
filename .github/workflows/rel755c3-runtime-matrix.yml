@@ -116,9 +116,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Legacy bootstrap regression failed' }
           pwsh -NoProfile -File tests/ci/Test-Rel755C2EnginePolicy.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Candidate bootstrap regression failed' }
-          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build -- --filter-class FmcgDms.Api.Tests.DevSqlObserverProtocolTests --report-trx --results-directory TestResults/rel755c3-protocol
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 120 -- --filter-class FmcgDms.Api.Tests.DevSqlObserverProtocolTests --report-trx --results-directory TestResults/rel755c3-protocol
           if ($LASTEXITCODE -ne 0) { throw 'Observer protocol regression failed' }
-          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build -- --filter-class FmcgDms.Api.Tests.App03ResumeWitnessCoverageTests --report-trx --results-directory TestResults/rel755c3-coverage
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 9 -- --filter-class FmcgDms.Api.Tests.App03ResumeWitnessCoverageTests --report-trx --results-directory TestResults/rel755c3-coverage
           if ($LASTEXITCODE -ne 0) { throw 'Resume coverage regression failed' }
           node --test web/tests/app03-resume-proxy.test.mjs web/tests/app03-resume-vite.integration.test.mjs web/tests/dev-http-proxy.test.mjs web/tests/dev-http-vite.integration.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Proxy regression failed' }
@@ -130,7 +130,7 @@ jobs:
         env:
           FMCG_REL755C3_WITNESS: ${{ matrix.arm == 'instrumented' && '1' || '0' }}
           FMCG_APP03_SETTLEMENT_WITNESS: ${{ matrix.scenario == 'VerifyFinance' && matrix.arm == 'instrumented' && '1' || '0' }}
-          FMCG_D2_PEER_WITNESS: ${{ matrix.scenario == 'D2' && matrix.arm == 'instrumented' && '1' || '0' }}
+          FMCG_D2_PEER_WITNESS: ${{ matrix.scenario == 'D2' && '1' || '0' }}
         run: |
           if ($env:SCENARIO -ceq 'VerifyFinance') { ./scripts/Run-App03Dev.ps1 -Action VerifyFinance }
           elseif ($env:SCENARIO -ceq 'D2') { ./scripts/Run-App02D2.ps1 }

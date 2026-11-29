@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 from verify_dev_http_evidence import read_owned, require, utc
 from verify_app00a_jobs import load_json
@@ -28,6 +29,32 @@ def verify_identity(row, expected):
     require(utc(row["startedUtc"]) <= utc(row["endedUtc"]), "time")
     require(row["bootstrapOutcome"] in ("success", "failure", "skipped", "cancelled") and
             row["scenarioOutcome"] in ("success", "failure", "skipped", "cancelled"), "outcome")
+
+
+def sql_bracket(rows, started, ended):
+    """A temporal bracket is not a unique HTTP-to-SPID mapping."""
+    samples = [(utc(r["utc"]), r["event"] == "sample" and r.get("truncated") is False)
+               for r in rows if r["event"] in ("sample", "sampleUnavailable")]
+    require(all(x[0] <= y[0] for x, y in zip(samples, samples[1:])), "sampleOrder")
+    left = [i for i, (stamp, usable) in enumerate(samples) if usable and stamp <= started]
+    right = [i for i, (stamp, usable) in enumerate(samples) if usable and stamp >= ended]
+    if not left or not right or left[-1] > right[0]:
+        return False
+    window = samples[left[-1]:right[0]+1]
+    gaps = [(started-window[0][0]).total_seconds(), (window[-1][0]-ended).total_seconds()]
+    gaps += [(y[0]-x[0]).total_seconds() for x, y in zip(window, window[1:])]
+    return all(usable for _, usable in window) and max(gaps) <= 1
+
+
+def verify_junit(raw):
+    value = raw.decode("utf-8-sig")
+    require("<!DOCTYPE" not in value.upper() and "<!ENTITY" not in value.upper(), "unsafeXml")
+    root = ET.fromstring(value)
+    cases = root.findall("./testsuite/testcase")
+    require(root.tag == "testsuites" and cases and root.get("tests") == str(len(cases)) and
+            all(root.get(k) == "0" for k in ("failures", "errors", "skipped")) and
+            all(not any(c.find(k) is not None for k in ("failure", "error", "skipped")) for c in cases), "junit")
+    return len(cases)
 
 
 def verify(root, row, expected):
@@ -75,6 +102,15 @@ def verify(root, row, expected):
                 require(result["cases"] == result["passedCases"] == 36, "d2Cases")
     elif row["scenarioOutcome"] == "success":
         raise ValueError("missingSqlReview")
+    if row["scenarioOutcome"] == "success":
+        if profile == "app03-7":
+            result["browserTests"] = sum(verify_junit(read_owned(root, folder / (stage + ".xml")))
+                for stage in ("refund", "accounting", "approval", "recovery", "cost", "owner-overview"))
+        else:
+            junit = read_owned(root, Path("web/test-results-app02d2") / run_id / "junit.xml")
+            require(verify_junit(junit) == 12 and body["browserReportSha256"].lower() ==
+                    hashlib.sha256(junit).hexdigest(), "d2Browser")
+            result["browserTests"] = 12
     if profile == "app03-7":
         markers = list(folders[0].glob("resume-session-http-*.json"))
         if row["arm"] == "baseline":
@@ -114,7 +150,13 @@ def verify(root, row, expected):
                             item["casePhase"] in ("stock-origin-seed", "stock-foreign-seed"), "confirmIdentity")
                 require(first["casePhase"] == last["casePhase"] and first["startedUtc"] == last["startedUtc"] and
                         first["apiPid"] == last["apiPid"] and first["vitePid"] == last["vitePid"], "confirmPair")
-                confirms.append({"id": ident, "scope": scope, "phase": first["casePhase"], "outcome": last["outcome"]})
+                require(first["schema"] == last["schema"] == "D2_PEER_CLIENT_V1" and
+                        first["phase"] == "start" and last["phase"] == "end" and
+                        utc(first["startedUtc"]) <= utc(last["endedUtc"]) and
+                        all(type(first[k]) is int and first[k] > 0 for k in ("apiPid", "vitePid", "ordinal")) and
+                        first["ordinal"] == last["ordinal"], "confirmLifecycle")
+                confirms.append({"id": ident, "scope": scope, "phase": first["casePhase"], "outcome": last["outcome"],
+                                 "startedUtc": first["startedUtc"], "endedUtc": last["endedUtc"]})
             if row["scenarioOutcome"] == "success":
                 require({c["phase"] for c in confirms if c["scope"] == scope} ==
                         {"stock-origin-seed", "stock-foreign-seed"} and
@@ -130,7 +172,19 @@ def verify(root, row, expected):
                                 x["tenant"] == tenant and x["scope"] == scope for x in (obs, clean)) and
                             obs["status"] == "ready" and clean["cleanup"] == "exited" and clean["exitCode"] == 0,
                             "observerLifecycle")
-                    read_owned(root, folder / f"d2-peer-{scope}-{tenant}-sql.ndjson")
+                    raw = read_owned(root, folder / f"d2-peer-{scope}-{tenant}-sql.ndjson")
+                    rows = [load_json(line) for line in raw.decode("utf-8-sig").splitlines()]
+                    require(len(rows) >= 4 and rows[0]["event"] == "start" and
+                            rows[0]["source"] == row["checkout"] and rows[0]["runId"] == run_id and
+                            rows[0]["profile"] == profile and rows[0]["scope"] == scope and
+                            rows[0]["tenant"] == tenant and rows[0]["pid"] == obs["pid"] and
+                            rows[1]["event"] == "available" and rows[-1]["event"] == "stop" and
+                            rows[-1]["reason"] == "parentEnded", "observerSamples")
+                    if tenant == "tenant-" + slot.lower():
+                        for confirm in (c for c in confirms if c["scope"] == scope):
+                            require(confirm["outcome"] == "RESPONSE_PARSED", "confirmOutcome")
+                            confirm["sqlBracketed"] = sql_bracket(rows, utc(confirm["startedUtc"]), utc(confirm["endedUtc"]))
+                            require(confirm["sqlBracketed"], "confirmSqlCoverage")
         result["confirmPairs"] = confirms
     return dict(result, status="SCENARIO_PASS_EVIDENCE_REVIEW_PENDING" if row["scenarioOutcome"] == "success"
                 else "SCENARIO_FAILED_OR_NOT_RUN")
@@ -145,7 +199,7 @@ def main():
     try:
         row = load_json(read_owned(root, Path("TestResults/rel755c3-cell.json")).decode("utf-8-sig"))
         result = verify(root, row, expected)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ET.ParseError) as ex:
         result = {"schema": "REL755C3_CELL_VERIFICATION_V1", **expected, "status": "EVIDENCE_REJECTED",
                   "errorType": type(ex).__name__, "officialEligible": False}
     with out.open("x", encoding="utf-8") as f:
