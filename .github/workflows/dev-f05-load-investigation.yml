@@ -96,7 +96,7 @@ jobs:
         working-directory: web
         run: npx playwright install chromium
       - name: Verify diagnostic route boundary
-        run: node --test web/tests/dev-http-proxy.test.mjs
+        run: node --experimental-strip-types --test web/tests/dev-http-proxy.test.mjs web/tests/dev-f05-load-witness.test.mjs
         id: setup_complete
       - name: Execute original DEV-F05 once
         id: scenario

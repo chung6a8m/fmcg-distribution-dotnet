@@ -27,7 +27,17 @@ internal sealed class DevF05LoadWitness : IAsyncDisposable
         if (!Enabled) return null;
         string? output = DevSqlObserver.EvidenceDirectory(root, run.Id, "dev-f05", "browser", create: true);
         if (output is null) return null;
-        string handoff = Path.Combine(Path.GetTempPath(), $"dev-f05-{run.Id}-command.private");
+        string? runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP");
+        if (string.IsNullOrEmpty(runnerTemp) || !Path.IsPathFullyQualified(runnerTemp)) return null;
+        string temp = Path.GetFullPath(runnerTemp);
+        string relative = Path.GetRelativePath(Path.GetFullPath(root), temp);
+        // GitHub-hosted temp must not be the workspace or a descendant; the
+        // private handoff is never part of TestResults or any artifact path.
+        if (!Path.IsPathRooted(relative) && relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
+        for (var dir = new DirectoryInfo(temp); dir is not null; dir = dir.Parent)
+            if (!dir.Exists || dir.Attributes.HasFlag(FileAttributes.ReparsePoint)) return null;
+        string handoff = Path.Combine(temp, $"dev-f05-{run.Id}-command.private");
         if (File.Exists(handoff) || Directory.Exists(handoff)) return null;
         var observer = await DevSqlObserver.Start(root, source, run.Id, "dev-f05", "browser", "tenant-a", ct);
         var witness = new DevF05LoadWitness(run, source, output, handoff, observer);

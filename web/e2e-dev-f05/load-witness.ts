@@ -8,7 +8,7 @@ type Row = Record<string, unknown>
 type DirectRoute = 'C2_CONFIRM' | 'C2_ORDERS'
 type Milestone = 'load-click-start' | 'load-assertion-start' | 'load-assertion-pass' | 'load-assertion-fail'
 
-function routeLabel(method: string, path: string): string | undefined {
+export function routeLabel(method: string, path: string): string | undefined {
   if (method === 'POST') {
     if (path === '/api/synthetic/app02c3/load') return 'C3_LOAD'
     if (path === '/api/synthetic/app02c2/confirm') return 'C2_CONFIRM'
@@ -73,28 +73,7 @@ export async function installF05LoadWitness(page: Page, info: TestInfo) {
   page.on('requestfinished', req => network(req, 'network-finished'))
   page.on('requestfailed', req => network(req, 'network-failed'))
   page.on('close', () => write({ phase: 'page-closed' }))
-  await page.addInitScript(() => {
-    if (location.pathname !== '/sales' && !location.pathname.startsWith('/sales/')) return
-    const original = window.fetch
-    window.fetch = function(input, init) {
-      if (typeof input !== 'string') return original.call(window, input, init)
-      let headers: Headers | undefined
-      try {
-        const url = new URL(input, location.href)
-        const method = init?.method ?? 'GET'
-        const posts = ['/api/synthetic/app02c3/load', '/api/synthetic/app02c2/confirm', '/api/synthetic/app02c2/drafts', '/api/synthetic/app02c2/reserve']
-        const gets = ['/api/synthetic/app02c2/session', '/api/synthetic/app02c2/catalog', '/api/synthetic/app02c2/orders', '/api/synthetic/app02c3/trips']
-        const rights = /^\/api\/synthetic\/app02c3\/trips\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/rights$/.test(url.pathname)
-        if (url.origin === location.origin &&
-            ((method === 'POST' && posts.includes(url.pathname)) || (method === 'GET' && (gets.includes(url.pathname) || rights)))) {
-          headers = new Headers(init?.headers)
-          headers.set('x-fmcg-d2-peer-witness', crypto.randomUUID().replaceAll('-', ''))
-        }
-      } catch { headers = undefined }
-      // Exactly one invocation, original promise, signal, body and response.
-      return headers ? original.call(window, input, { ...init, headers }) : original.call(window, input, init)
-    }
-  })
+  await page.addInitScript(installF05FetchHeaders)
   return {
     mark: (phase: Milestone) => write({ phase }),
     async direct(route: DirectRoute, auth: Record<string, string>, send: (headers: Record<string, string>) => Promise<APIResponse>) {
@@ -110,5 +89,29 @@ export async function installF05LoadWitness(page: Page, info: TestInfo) {
         throw error
       }
     }
+  }
+}
+
+// Self-contained for Playwright serialization; this same function is regression-tested.
+export function installF05FetchHeaders() {
+  if (location.pathname !== '/sales' && !location.pathname.startsWith('/sales/')) return
+  const original = window.fetch
+  window.fetch = function(input, init) {
+    if (typeof input !== 'string') return original.call(window, input, init)
+    let headers: Headers | undefined
+    try {
+      const url = new URL(input, location.href)
+      const method = init?.method ?? 'GET'
+      const posts = ['/api/synthetic/app02c3/load', '/api/synthetic/app02c2/confirm', '/api/synthetic/app02c2/drafts', '/api/synthetic/app02c2/reserve']
+      const gets = ['/api/synthetic/app02c2/session', '/api/synthetic/app02c2/catalog', '/api/synthetic/app02c2/orders', '/api/synthetic/app02c3/trips']
+      const rights = /^\/api\/synthetic\/app02c3\/trips\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/rights$/.test(url.pathname)
+      if (url.origin === location.origin &&
+          ((method === 'POST' && posts.includes(url.pathname)) || (method === 'GET' && (gets.includes(url.pathname) || rights)))) {
+        headers = new Headers(init?.headers)
+        headers.set('x-fmcg-d2-peer-witness', crypto.randomUUID().replaceAll('-', ''))
+      }
+    } catch { headers = undefined }
+    // Exactly one invocation, original promise, signal, body and response.
+    return headers ? original.call(window, input, { ...init, headers }) : original.call(window, input, init)
   }
 }
