@@ -379,8 +379,8 @@ internal static class Program
                     string marker=Append(anchor,"\\rel755b5-"+nonce+"-"+label+".probe");
                     using(var f=new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete,4096,FileOptions.DeleteOnClose))
                     {
-                        var expected=Norm(Append(dp.Guid,"\\rel755b5-"+nonce+"-"+label+".probe"));
-                        Require(Norm(Final(f.SafeFileHandle,1)).Equals(expected,StringComparison.OrdinalIgnoreCase));
+                        var expectedGuid=Norm(Append(dp.Guid,"\\rel755b5-"+nonce+"-"+label+".probe"));
+                        Require(Norm(Final(f.SafeFileHandle,1)).Equals(expectedGuid,StringComparison.OrdinalIgnoreCase));
                         Require(Norm(Final(f.SafeFileHandle,2)).Equals(Norm(Append(dp.Device,"\\rel755b5-"+nonce+"-"+label+".probe")),StringComparison.OrdinalIgnoreCase));
                     }
                 }
@@ -389,9 +389,6 @@ internal static class Program
                 {
                     lock(captureLock) armed=markerRoutes.All(x=>canaryPair.Rows.Any(r=>r.Family==x.Item1 && r.NtStatus==0));
                     if(armed)break;
-                    Thread.Sleep(50);
-                }
-                if(armed)break;
                     Thread.Sleep(50);
                 }
                 if(armed)

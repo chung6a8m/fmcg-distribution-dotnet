@@ -11,3 +11,5 @@ Four disposable Windows 2022 cells, unchanged cold/mount/cleanup guards and one-
 - Preserve B.4 failures and all preceding branches. Inspect raw receipts and compare mounted-volume scoped opens/NTSTATUS to control and numeric SQL log projection; if absent or incomplete keep ROOT_CAUSE_UNCONFIRMED. No G75-02/Issue #75 closeout.
 
 Reference: [GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew), [Naming a volume](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-volume).
+
+Initial source `e7d1385a3e809c1707b5767644a60badbf1b0ff7` [run 46242317612](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/46242317612) attempt 1: scope, Python, PowerShell PASS; C# compile blocked by duplicate loop tail (CS1524). No Windows cell executed. Retain failure. Correct duplicated loop tail and local name conflict, pin exact two-commit ancestry; run a new source, not replacement of previous attempt.

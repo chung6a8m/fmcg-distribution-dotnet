@@ -15,7 +15,9 @@ if (!(Test-LocalDbHostedWindows) -or $env:GITHUB_REPOSITORY -cne 'chung6a8m/fmcg
     $env:REL755B5_PARENT_SHA -cne '6c44cc32e61963687597921506d3c43a8a8e9313' -or
     $env:PR_BASE_SHA -cne $env:REL755B5_PARENT_SHA) { throw 'REL755B5_BOUNDARY' }
 Assert-Rel75Runner 'win22-auto'
-$parent=git rev-parse HEAD^
+$previous=git rev-parse HEAD^
+if ($LASTEXITCODE -ne 0 -or "$previous".Trim() -cne 'e7d1385a3e809c1707b5767644a60badbf1b0ff7') { throw 'REL755B5_PREVIOUS_SOURCE' }
+$parent=git rev-parse HEAD^^
 if ($LASTEXITCODE -ne 0 -or "$parent".Trim() -cne $env:REL755B5_PARENT_SHA) { throw 'REL755B5_PARENT' }
 
 $report=[ordered]@{

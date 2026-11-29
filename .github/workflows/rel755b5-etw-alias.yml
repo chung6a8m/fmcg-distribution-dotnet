@@ -36,7 +36,8 @@ jobs:
           test "$PR_BASE_SHA" = "$REL755B5_PARENT_SHA"
           test "$GITHUB_HEAD_REF" = test/rel755b5-etw-path-alias
           test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
-          test "$(git rev-parse HEAD^)" = "$REL755B5_PARENT_SHA"
+          test "$(git rev-parse HEAD^^)" = "$REL755B5_PARENT_SHA"
+          test "$(git rev-parse HEAD^)" = "e7d1385a3e809c1707b5767644a60badbf1b0ff7"
           expected="$(printf '%s\n' .github/workflows/rel755b5-etw-alias.yml docs/roadmap/rel755b5-etw-path-alias.md scripts/Invoke-Rel755B5InstanceRoute.ps1 scripts/Rel755B5-NativeIo.ps1 scripts/rel755b5_instance_route.py tests/ci/Test-Rel755B5NativeIo.ps1 tests/ci/test_rel755b5_instance_route.py tools/Rel755B5NativeIo/Program.cs tools/Rel755B5NativeIo/Rel755B5NativeIo.csproj)"
           test "$(git diff --name-only "$REL755B5_PARENT_SHA" HEAD | sort)" = "$expected"
       - name: Verify original and new matrix contracts
