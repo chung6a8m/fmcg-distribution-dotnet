@@ -92,6 +92,11 @@ test('F05-01–04: sourced returns stay held until QA, prove residual and reject
   if (!source || !peer || !sales || !receiver || !finance || !qa || !unassignedQa || !quarantine)
     throw new Error('Missing protected return fixture')
   const witness = await installF05LoadWitness(page, info)
+  const control = witness ? process.env.FMCG_DEV_F05_CONTROLLED : undefined
+  function controlledFailure(): never {
+    witness!.mark('controlled-failure')
+    throw new Error('F189_INTENTIONAL_' + control)
+  }
   const catalog = await get<Catalog>(request, salesApi + '/catalog', source)
   const customer = catalog.customers.find(option => option.label.startsWith('C2-FIXTURE'))
   const sku = catalog.skus.find(option => option.label.startsWith('R-05 ·'))
@@ -135,6 +140,24 @@ test('F05-01–04: sourced returns stay held until QA, prove residual and reject
   if (!guardOrder) throw new Error('Missing confirmed quarantine guard order')
 
   await open(page, 'Nạp hàng')
+  // Separate, explicitly selected hosted regressions. Ordinary matrix cells
+  // retain the original click and all original assertions below.
+  if (control === 'controlled-missing-handoff') controlledFailure()
+  if (control === 'controlled-rejected' || control === 'controlled-missing-row') {
+    // One real C3 POST, not a replay. Empty lines are durably rejected; >100
+    // lines fail pre-admission. No request interception or second command.
+    const status = await page.evaluate(async ({ token, trip, missing }) => {
+      const response = await fetch('/api/synthetic/app02c3/load', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ commandId: crypto.randomUUID(), tripId: trip,
+          lines: missing ? Array.from({ length: 101 }, () => null) : [] }),
+      })
+      await response.text()
+      return response.status
+    }, { token: source, trip: tripId, missing: control === 'controlled-missing-row' })
+    expect(status).toBe(control === 'controlled-rejected' ? 422 : 400)
+    controlledFailure()
+  }
   await page.getByLabel('Số lượng nạp dòng 1').fill('2')
   witness?.mark('load-click-start')
   await page.getByRole('region', { name: 'Lập đợt nạp' }).getByRole('button', { name: 'Nạp hàng', exact: true }).click()
@@ -146,6 +169,7 @@ test('F05-01–04: sourced returns stay held until QA, prove residual and reject
     witness?.mark('load-assertion-fail')
     throw error
   }
+  if (control === 'controlled-applied' || control === 'controlled-sql-timeout') controlledFailure()
   await open(page, 'Giao hàng')
   await page.getByLabel('Số lượng đã giao dòng 1').fill('2')
   await page.getByRole('button', { name: 'Xác nhận đã giao' }).click()

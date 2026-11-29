@@ -6,7 +6,7 @@ import type { APIResponse, Page, Request, TestInfo } from '@playwright/test'
 const header = 'x-fmcg-d2-peer-witness'
 type Row = Record<string, unknown>
 type DirectRoute = 'C2_CONFIRM' | 'C2_ORDERS'
-type Milestone = 'load-click-start' | 'load-assertion-start' | 'load-assertion-pass' | 'load-assertion-fail'
+type Milestone = 'load-click-start' | 'load-assertion-start' | 'load-assertion-pass' | 'load-assertion-fail' | 'controlled-failure'
 
 export function routeLabel(method: string, path: string): string | undefined {
   if (method === 'POST') {

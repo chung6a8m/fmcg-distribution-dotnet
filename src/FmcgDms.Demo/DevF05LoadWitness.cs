@@ -15,10 +15,14 @@ internal sealed class DevF05LoadWitness : IAsyncDisposable
     private readonly DemoRun run;
     private readonly string source, output, handoff;
     private readonly DevSqlObserver? observer;
+    private readonly string control;
+    private int captureStarted;
+    private bool disposed;
 
-    private DevF05LoadWitness(DemoRun run, string source, string output, string handoff, DevSqlObserver? observer)
+    private DevF05LoadWitness(DemoRun run, string source, string output, string handoff, DevSqlObserver? observer, string control)
     {
         this.run = run; this.source = source; this.output = output; this.handoff = handoff; this.observer = observer;
+        this.control = control;
     }
 
     internal static async Task<DevF05LoadWitness?> Start(string root, string source, DemoRun run,
@@ -39,29 +43,44 @@ internal sealed class DevF05LoadWitness : IAsyncDisposable
             if (!dir.Exists || dir.Attributes.HasFlag(FileAttributes.ReparsePoint)) return null;
         string handoff = Path.Combine(temp, $"dev-f05-{run.Id}-command.private");
         if (File.Exists(handoff) || Directory.Exists(handoff)) return null;
+        string control = Environment.GetEnvironmentVariable("FMCG_DEV_F05_CONTROLLED") ?? "";
+        if (control is not ("" or "controlled-applied" or "controlled-rejected" or "controlled-missing-row"
+            or "controlled-missing-handoff" or "controlled-sql-timeout"))
+            throw new InvalidOperationException("Invalid DEV-F05 controlled diagnostic arm.");
         var observer = await DevSqlObserver.Start(root, source, run.Id, "dev-f05", "browser", "tenant-a", ct);
-        var witness = new DevF05LoadWitness(run, source, output, handoff, observer);
+        var witness = new DevF05LoadWitness(run, source, output, handoff, observer, control);
         witness.Write("f05-load-host.json", new { schema = "DEV_F05_LOAD_HOST_V1", source, runId = run.Id,
-            apiPid, vitePid, tenant = "tenant-a", observerStarted = observer is not null, utc = DateTimeOffset.UtcNow });
+            apiPid, vitePid, tenant = "tenant-a", control, observerStarted = observer is not null, utc = DateTimeOffset.UtcNow });
         browser.Environment["FMCG_DEV_F05_SOURCE"] = source;
         browser.Environment["FMCG_DEV_F05_PRIVATE_HANDOFF"] = handoff;
+        if (control.Length != 0) browser.Environment["FMCG_DEV_F05_CONTROLLED"] = control;
         return witness;
     }
 
-    internal async Task CaptureFailure()
+    // One independent bounded best-effort capture, including early cancellation/checkpoint faults.
+    internal async Task CaptureFailure(string origin, int? browserExitCode)
     {
+        if (Interlocked.Exchange(ref captureStarted, 1) != 0) return;
         var startedUtc = DateTimeOffset.UtcNow;
+        bool ownershipVerified = false, blockHeld = false;
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var ct = budget.Token;
         try
         {
-            if (!File.Exists(handoff) || File.GetAttributes(handoff).HasFlag(FileAttributes.ReparsePoint)
+            if (!File.Exists(handoff)) { WriteFailure("NOT_CAPTURED"); return; }
+            if (File.GetAttributes(handoff).HasFlag(FileAttributes.ReparsePoint)
                 || new FileInfo(handoff).Length != 65)
-            { WriteFailure("NOT_CAPTURED"); return; }
-            string[] fields = (await File.ReadAllTextAsync(handoff)).Split('|');
+            { WriteFailure("INVALID_HANDOFF"); return; }
+            byte[] bytes = new byte[65];
+            await using (var file = File.Open(handoff, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                if (file.Length != bytes.Length) { WriteFailure("INVALID_HANDOFF"); return; }
+                await file.ReadExactlyAsync(bytes, ct);
+            }
+            string[] fields = Encoding.ASCII.GetString(bytes).Split('|');
             if (fields.Length != 2 || !Guid.TryParseExact(fields[0], "N", out var id) ||
                 !Guid.TryParseExact(fields[1], "N", out var trip) || id == Guid.Empty || trip == Guid.Empty)
             { WriteFailure("INVALID_HANDOFF"); return; }
-            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            var ct = budget.Token;
             var settings = new SqlConnectionStringBuilder(run.Connection("tenant-a"))
                 { ConnectTimeout = 2, ConnectRetryCount = 0, Pooling = false, ApplicationName = "DEV F05 failure read" };
             await using var db = new SqlConnection(settings.ConnectionString);
@@ -72,9 +91,29 @@ internal sealed class DevF05LoadWitness : IAsyncDisposable
                     AND (SELECT COUNT(*) FROM dbo.AppTenantBinding WHERE Slot=1 AND TenantId='tenant-a')=1
                     THEN 1 ELSE 0 END
                 """;
-            if (await db.ExecuteScalarAsync<int>(new CommandDefinition(ownership,
-                new { name = run.Name("tenant-a"), id = run.Id }, commandTimeout: 1, cancellationToken: ct)) != 1)
-            { WriteFailure("OWNERSHIP_REJECTED"); return; }
+            async Task<bool> Owned(SqlConnection connection) =>
+                await connection.ExecuteScalarAsync<int>(new CommandDefinition(ownership,
+                    new { name = run.Name("tenant-a"), id = run.Id }, commandTimeout: 1, cancellationToken: ct)) == 1;
+            if (!await Owned(db)) { WriteFailure("OWNERSHIP_REJECTED"); return; }
+            ownershipVerified = true;
+
+            // Only a separately labelled hosted negative regression: force a real SQL command
+            // timeout with a read-only exclusive table lock in the already-owned scratch.
+            // No runtime lock, DDL, data mutation, retry or alternate SQL endpoint.
+            await using var blocker = control == "controlled-sql-timeout" ? new SqlConnection(settings.ConnectionString) : null;
+            if (blocker is not null)
+            {
+                await blocker.OpenAsync(ct);
+                if (!await Owned(blocker)) { WriteFailure("OWNERSHIP_REJECTED"); return; }
+            }
+            await using var blockTx = blocker is null ? null : (SqlTransaction)await blocker.BeginTransactionAsync(ct);
+            if (blocker is not null)
+            {
+                await blocker.ExecuteScalarAsync<int>(new CommandDefinition(
+                    "SELECT COUNT(*) FROM dbo.BusinessCommand WITH (TABLOCKX,HOLDLOCK)",
+                    transaction: blockTx, commandTimeout: 1, cancellationToken: ct));
+                blockHeld = true;
+            }
             const string actor = "c1-dev-sales";
             string producer = "C2-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(actor)));
             // Read committed: these are observations, not an atomic snapshot or
@@ -107,7 +146,9 @@ internal sealed class DevF05LoadWitness : IAsyncDisposable
                    WHERE b.TenantId='tenant-a' AND k.Code='R-05' AND l.Code='C2-TRUCK') AS Truck
                 """, new { producer, command = id.ToString("N"), actor, trip }, commandTimeout: 1, cancellationToken: ct));
             Write("f05-load-failure-state.json", new { schema = "DEV_F05_LOAD_FAILURE_V1", source, runId = run.Id,
-                tenant = "tenant-a", disposition = "OBSERVED_READ_COMMITTED", startedUtc, endedUtc = DateTimeOffset.UtcNow, row });
+                tenant = "tenant-a", control, origin, browserExitCode, ownershipVerified, blockHeld,
+                disposition = "OBSERVED_READ_COMMITTED", startedUtc, endedUtc = DateTimeOffset.UtcNow,
+                durableOutcomeKnown = row.CommandRows == 1 && row.AppliedRows + row.RejectedRows == 1, row });
         }
         catch (SqlException ex) { WriteFailure("SQL_UNAVAILABLE", ex.Number, ex.State, ex.Class); }
         catch (OperationCanceledException) { WriteFailure("CANCELLED"); }
@@ -115,7 +156,8 @@ internal sealed class DevF05LoadWitness : IAsyncDisposable
 
         void WriteFailure(string disposition, int? sqlNumber = null, int? sqlState = null, int? sqlSeverity = null) =>
             Write("f05-load-failure-state.json", new { schema = "DEV_F05_LOAD_FAILURE_V1", source, runId = run.Id,
-                tenant = "tenant-a", disposition, startedUtc, endedUtc = DateTimeOffset.UtcNow, sqlNumber, sqlState, sqlSeverity });
+                tenant = "tenant-a", control, origin, browserExitCode, ownershipVerified, blockHeld, durableOutcomeKnown = false,
+                disposition, startedUtc, endedUtc = DateTimeOffset.UtcNow, sqlNumber, sqlState, sqlSeverity });
     }
 
     private sealed class FailureRow
@@ -141,8 +183,17 @@ internal sealed class DevF05LoadWitness : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (disposed) return;
+        disposed = true;
         try { if (observer is not null) await observer.DisposeAsync(); }
         finally { try { File.Delete(handoff); } catch { Notice(); } }
+    }
+
+    internal void RecordParentCleanup(bool cleanupSucceeded)
+    {
+        Write("f05-load-cleanup.json", new { schema = "DEV_F05_LOAD_CLEANUP_V1", source, runId = run.Id,
+            tenant = "tenant-a", control, cleanupSucceeded, handoffRemoved = !File.Exists(handoff) && !Directory.Exists(handoff),
+            captureAttempted = captureStarted != 0, utc = DateTimeOffset.UtcNow });
     }
 
     private static void Notice() { try { Console.Error.WriteLine("DEV-F05 diagnostic evidence unavailable."); } catch { } }

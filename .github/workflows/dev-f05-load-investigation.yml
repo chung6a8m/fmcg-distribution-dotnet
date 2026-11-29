@@ -20,6 +20,17 @@ jobs:
       matrix:
         arm: [baseline, instrumented]
         iteration: [1, 2]
+        include:
+          - arm: controlled-applied
+            iteration: 1
+          - arm: controlled-rejected
+            iteration: 1
+          - arm: controlled-missing-row
+            iteration: 1
+          - arm: controlled-missing-handoff
+            iteration: 1
+          - arm: controlled-sql-timeout
+            iteration: 1
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -33,7 +44,7 @@ jobs:
           $checkout = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $checkout -cne $env:GITHUB_SHA -or $checkout -cnotmatch '^[0-9a-f]{40}$' -or $env:SOURCE_HEAD -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source identity.' }
           New-Item -ItemType Directory -Path TestResults -Force | Out-Null
-          [ordered]@{ schema='DEV_F05_COMPARISON_V1'; sourceHead=$env:SOURCE_HEAD; checkout=$checkout; run=$env:GITHUB_RUN_ID; attempt=$env:GITHUB_RUN_ATTEMPT; scenario='DevF05'; arm=$env:ARM; iteration=[int]$env:ITERATION; witnessEnabled=($env:ARM -ceq 'instrumented'); setupDisposition='NOT_COMPLETED'; scenarioDisposition='NOT_EXECUTED'; utc=[DateTime]::UtcNow.ToString('O') } |
+          [ordered]@{ schema=$(if ($env:ARM.StartsWith('controlled-')) { 'DEV_F05_CONTROLLED_V1' } else { 'DEV_F05_COMPARISON_V1' }); sourceHead=$env:SOURCE_HEAD; checkout=$checkout; run=$env:GITHUB_RUN_ID; attempt=$env:GITHUB_RUN_ATTEMPT; scenario='DevF05'; arm=$env:ARM; iteration=[int]$env:ITERATION; witnessEnabled=($env:ARM -cne 'baseline'); setupDisposition='NOT_COMPLETED'; scenarioDisposition='NOT_EXECUTED'; utc=[DateTime]::UtcNow.ToString('O') } |
             ConvertTo-Json | Set-Content TestResults/dev-f05-comparison.json -Encoding utf8
       - name: Use runner temporary NuGet package directory
         shell: pwsh
@@ -99,24 +110,51 @@ jobs:
         run: node --experimental-strip-types --test web/tests/dev-http-proxy.test.mjs web/tests/dev-f05-load-witness.test.mjs
         id: setup_complete
       - name: Execute original DEV-F05 once
+        if: "!startsWith(matrix.arm, 'controlled-')"
         id: scenario
         shell: pwsh
         env:
           FMCG_DEV_F05_WITNESS: ${{ matrix.arm == 'instrumented' && '1' || '0' }}
           FMCG_D2_PEER_WITNESS: '0'
         run: ./scripts/Run-App02C1.ps1 -Increment DevF05 -Verify
+      - name: Execute one controlled negative DEV-F05
+        if: startsWith(matrix.arm, 'controlled-')
+        id: controlled_scenario
+        # The intended negative is not an ordinary matrix PASS. The next step
+        # fails closed on anything other than the exact preserved failure.
+        continue-on-error: true
+        shell: pwsh
+        env:
+          FMCG_DEV_F05_WITNESS: '1'
+          FMCG_DEV_F05_CONTROLLED: ${{ matrix.arm }}
+          FMCG_D2_PEER_WITNESS: '0'
+        run: ./scripts/Run-App02C1.ps1 -Increment DevF05 -Verify
+      - name: Verify controlled failure and original read-only receipt
+        id: controlled_validation
+        if: always() && startsWith(matrix.arm, 'controlled-') && steps.setup_complete.outcome == 'success'
+        shell: pwsh
+        env:
+          ARM: ${{ matrix.arm }}
+          CONTROLLED_OUTCOME: ${{ steps.controlled_scenario.outcome }}
+        run: ./tests/ci/Test-DevF05FailureWitness.ps1
       - name: Finalize original comparison disposition
         if: always()
         shell: pwsh
         env:
           SETUP_OUTCOME: ${{ steps.setup_complete.outcome }}
           SCENARIO_OUTCOME: ${{ steps.scenario.outcome }}
+          CONTROLLED_OUTCOME: ${{ steps.controlled_scenario.outcome }}
+          CONTROLLED_VALIDATION: ${{ steps.controlled_validation.outcome }}
           ORIGINAL_JOB_STATUS: ${{ job.status }}
         run: |
           $path = 'TestResults/dev-f05-comparison.json'
           if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Comparison receipt missing.' }
           $receipt = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
           $receipt.setupOutcome = $env:SETUP_OUTCOME
+          if ($receipt.schema -ceq 'DEV_F05_CONTROLLED_V1') {
+            $receipt.controlledValidation = $env:CONTROLLED_VALIDATION
+            $env:SCENARIO_OUTCOME = $env:CONTROLLED_OUTCOME
+          }
           $receipt.scenarioOutcome = $env:SCENARIO_OUTCOME
           $receipt.originalJobStatus = $env:ORIGINAL_JOB_STATUS
           $receipt.setupDisposition = if ($env:SETUP_OUTCOME -ceq 'success') { 'COMPLETED' } elseif ($env:ORIGINAL_JOB_STATUS -ceq 'cancelled') { 'CANCELLED' } else { 'FAILED' }
@@ -131,6 +169,7 @@ jobs:
           name: dev-f05-investigation-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arm }}-${{ matrix.iteration }}
           path: |
             TestResults/dev-f05-comparison.json
+            TestResults/dev-f05-controlled-regression.json
             TestResults/dev-f05/
             TestResults/localdb*/
             TestResults/LAB-E02/*.json
