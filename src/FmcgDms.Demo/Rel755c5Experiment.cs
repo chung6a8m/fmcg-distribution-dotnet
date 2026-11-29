@@ -6,28 +6,12 @@ using Microsoft.Data.SqlClient;
 namespace FmcgDms.Demo;
 
 // Nonofficial experiment; all arms retain identical lightweight correlation.
-internal static class Rel755c5Experiment
+internal static partial class Rel755c5Experiment
 {
     internal static string? Arm => DevSqlObserver.Hosted &&
         Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" &&
         D2PeerWitness.EarlyEnabled
             ? ParseArm(Environment.GetEnvironmentVariable("FMCG_REL755C5_ARM")) : null;
-    internal static string? ParseArm(string? arm) => arm is "lightweight" or "delay-only" or "observer" ? arm : null;
-    internal static bool IsControlledScope(string scope) => DevSqlObserverProtocol.IsEarlyD2Scope(scope) ||
-        scope is "D2-12-A" or "D2-12-B" or "D2-13-A" or "D2-13-B";
-    internal static int PreparationMs(string arm) => arm switch
-    {
-        "lightweight" => 0,
-        "delay-only" or "observer" => 12000,
-        _ => throw new ArgumentOutOfRangeException(nameof(arm))
-    };
-    internal static bool HasObservers(string arm) => arm switch
-    {
-        "observer" => true,
-        "lightweight" or "delay-only" => false,
-        _ => throw new ArgumentOutOfRangeException(nameof(arm))
-    };
-
     internal static async Task<D2PeerWitness?> Start(string root, string source, DemoRun run, string scope,
         Func<(int ApiPid, int VitePid)>? pids, CancellationToken ct)
     {

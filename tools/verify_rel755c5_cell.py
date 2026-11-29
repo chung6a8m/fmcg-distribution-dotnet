@@ -1,6 +1,7 @@
 """Nonofficial source-bound matched-overhead inventory. Raw log review is separate."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,13 +45,33 @@ def preparation(row, arm, scope, source, run_id):
             row["targetMs"] == target and row["observerRequested"] is observer and
             row["disposition"] in ("PREPARED", "WITNESS_UNAVAILABLE", "INCOMPLETE"), "preparation")
     elapsed = row["elapsedMs"]
-    require(type(elapsed) in (int, float) and elapsed >= 0 and
+    require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0 and
             utc(row["startedUtc"]) <= utc(row["endedUtc"]), "preparationTime")
     setup = row["setupMs"]
-    require(setup is None or type(setup) in (int, float) and 0 <= setup <= elapsed, "setupTime")
+    require(setup is None or type(setup) in (int, float) and math.isfinite(setup) and 0 <= setup <= elapsed, "setupTime")
+    require(row["disposition"] != "PREPARED" or setup is not None, "preparedSetupTime")
     matched = target == 0 or target - 20 <= elapsed <= target + 500
     require(row["withinWindow"] is matched, "window")
     return row["disposition"] == "PREPARED" and matched
+
+
+READ_STAGES = ("ownership-start", "ownership-complete", "connection-open-start",
+               "connection-open-complete", "impersonation-start", "permission-check-start", "connection-ready")
+
+
+def read_trace_complete(ops):
+    # A complete success proves every original setup phase, not merely a terminal record.
+    previous_utc, previous_ms = utc(ops[0]["startedUtc"]), 0
+    for q in ops:
+        stamp, elapsed = utc(q["utc"]), q["elapsedMs"]
+        require(type(elapsed) in (int, float) and math.isfinite(elapsed) and
+                elapsed >= previous_ms and stamp >= previous_utc, "readTime")
+        previous_utc, previous_ms = stamp, elapsed
+    phases = [q["stage"] for q in ops if q["kind"] == "phase"]
+    require(phases == list(READ_STAGES[:len(phases)]), "readStageOrder")
+    kinds = [q["kind"] for q in ops]
+    return (kinds == ["phase"] * len(READ_STAGES) + ["end"] and
+            phases == list(READ_STAGES) and ops[-1]["stage"] == READ_STAGES[-1])
 
 
 def junit_count(raw):
@@ -220,7 +241,7 @@ def verify(root, row, expected):
         require([q["ordinal"] for q in ops] == list(range(1, len(ops)+1)) and
                 all(q["scope"] == ops[0]["scope"] and q["tenant"] == ops[0]["tenant"] and
                     q["pid"] == ops[0]["pid"] and q["startedUtc"] == ops[0]["startedUtc"] for q in ops), "readIdentity")
-        if ops[0]["stage"] != "ownership-start" or ops[-1]["kind"] not in ("end", "end-failed"):
+        if not read_trace_complete(ops):
             incomplete.append(ident + ":readIncomplete")
     result.update(preparations=list(prep.values()), clientPairs=pairs, observerDispositions=observers,
                   readOperations=list(read_ops.values()), missing=missing, incomplete=incomplete)
