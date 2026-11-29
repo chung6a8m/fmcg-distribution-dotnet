@@ -5,8 +5,12 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/c4-connect-investigation.yml'
-      - 'web/e2e-app02c4/connect-witness.ts'
+      - 'web/e2e-app02c4/**'
+      - 'web/e2e-c4-connect-diagnostic/**'
+      - 'web/playwright.c4-connect-diagnostic.config.ts'
       - 'tools/verify_c4_connect_evidence.py'
+      - 'tests/ci/test_verify_c4_connect_evidence.py'
+      - 'src/FmcgDms.Demo/D2PeerWitness.cs'
   workflow_dispatch:
 
 permissions:
@@ -85,6 +89,11 @@ jobs:
       - name: Install Playwright Chromium
         working-directory: web
         run: npx playwright install chromium
+      - name: Regression for C4 evidence validation
+        run: python -B -m unittest discover -s tests/ci -p test_verify_c4_connect_evidence.py
+      - name: Controlled C4 assertion and teardown witness regression
+        working-directory: web
+        run: npx playwright test --config playwright.c4-connect-diagnostic.config.ts
       - name: Verify fixed diagnostic routes and observer scope
         shell: pwsh
         run: |
@@ -164,4 +173,5 @@ jobs:
             web/test-results-app02c2/
             web/test-results-app02c3/
             web/test-results-app02c4/
+            web/test-results-c4-connect-diagnostic/
           if-no-files-found: warn

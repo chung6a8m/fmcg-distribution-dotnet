@@ -1,10 +1,30 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import type { Page, Request, TestInfo } from '@playwright/test'
 
 // Diagnostic only: fixed same-origin GETs. Never record URL, token, body,
 // raw errors, or headers other than our generated ID. No raw Playwright trace.
-const installed = new WeakSet<Page>()
+type Row = Record<string, unknown>
+type Milestone = 'navigation-start' | 'connect-start' | 'connect-click-returned' | 'connect-click-failed' | 'assertion-start' | 'assertion-pass' | 'assertion-fail' | 'teardown-start' | 'page-closed'
+type Checkpoint = 'initial-ar' | 'reconnect-lookup' | 'recovery-ready' | 'peer-empty'
+const installed = new WeakMap<Page, (phase: Milestone, checkpoint?: Checkpoint) => void>()
+
+export function markC4Connect(page: Page, phase: Milestone, checkpoint?: Checkpoint) {
+  installed.get(page)?.(phase, checkpoint)
+}
+
+// Rethrow the original assertion error; diagnostic failure must not turn it into a pass.
+export async function observeC4Assertion(page: Page, checkpoint: Checkpoint, assertion: () => Promise<void>) {
+  markC4Connect(page, 'assertion-start', checkpoint)
+  try {
+    await assertion()
+    markC4Connect(page, 'assertion-pass', checkpoint)
+  } catch (error) {
+    markC4Connect(page, 'assertion-fail', checkpoint)
+    throw error
+  }
+}
 const routes = new Set(['C2_SESSION', 'C4_TRIPS', 'C4_LINES', 'C4_AR', 'C4_CASES'])
 const prefix = 'C4_CONNECT_FETCH '
 const header = 'x-fmcg-d2-peer-witness'
@@ -17,25 +37,55 @@ export async function installC4ConnectWitness(page: Page, slot: string, info: Te
   if (!/^[a-f0-9]{40}$/.test(source) || !/^[a-f0-9]{32}$/.test(runId ?? '') || !['A', 'B'].includes(slot))
     throw new Error('Invalid C.4 diagnostic identity')
   if (installed.has(page)) return
-  installed.add(page)
-  const output = info.outputPath('c4-connect-http.ndjson')
   const tenant = slot === 'A' ? 'tenant-a' : 'tenant-b'
-  const record = (row: object) => {
+  const write = (kind: 'http' | 'milestones', row: Row) => {
     try {
+      const output = info.outputPath('c4-connect-' + kind + '.ndjson')
       mkdirSync(dirname(output), { recursive: true })
-      const line = JSON.stringify({ schema: 'C4_CONNECT_BROWSER_V1', source, runId, tenant,
-        observedUtc: new Date().toISOString(), ...row })
+      const line = JSON.stringify({ schema: kind === 'http' ? 'C4_CONNECT_BROWSER_V1' : 'C4_CONNECT_MILESTONE_V1',
+        source, runId, tenant, observedUtc: new Date().toISOString(), ...row })
       appendFileSync(output, line + '\n', 'utf8')
-      console.log('C4_BROWSER_HTTP ' + line)
+      console.log((kind === 'http' ? 'C4_BROWSER_HTTP ' : 'C4_BROWSER_MILESTONE ') + line)
     } catch { console.error('C4 diagnostic evidence write unavailable') }
   }
+  await attachC4ConnectWitness(page, row => write('http', row), row => write('milestones', row))
+}
+
+// Also exercised by a separate mocked-browser regression, never by the original baseline arm.
+export async function attachC4ConnectWitness(page: Page, write: (row: Row) => void, milestone: (row: Row) => void) {
+  if (installed.has(page)) return
+  const pageId = randomUUID().replaceAll('-', '')
+  let connection = 0
+  let teardown = false
+  const state = new Map<string, { route: string, phases: Set<string> }>()
+  const record = (row: Row) => {
+    const id = row.id as string
+    let item = state.get(id)
+    if (!item) {
+      item = { route: row.route as string, phases: new Set() }
+      state.set(id, item)
+    }
+    item.phases.add(row.phase as string)
+    write({ pageId, connection, duringTeardown: teardown, ...row })
+  }
+  const mark = (phase: Milestone, checkpoint?: Checkpoint) => {
+    if (phase === 'connect-start') connection++
+    if (phase === 'teardown-start') teardown = true
+    const requests = [...state].map(([id, item]) => ({ id, route: item.route,
+      phases: [...item.phases].sort() }))
+    // A snapshot is only of observed events. A pending request with no later terminal
+    // marker remains unknown; never manufacture an abort from a missing event.
+    milestone({ pageId, connection, phase, checkpoint, utc: new Date().toISOString(), requests })
+  }
+  installed.set(page, mark)
+  page.on('close', () => mark('page-closed'))
   page.on('console', message => {
     const value = message.text()
     if (!value.startsWith(prefix)) return
     try {
       const row = JSON.parse(value.slice(prefix.length))
       if (typeof row.id !== 'string' || !/^[a-f0-9]{32}$/.test(row.id) || !routes.has(row.route)
-          || !['fetch-start', 'fetch-headers', 'fetch-rejected'].includes(row.phase)
+          || !['fetch-start', 'fetch-headers', 'fetch-rejected', 'parse-start', 'parse-complete', 'parse-rejected'].includes(row.phase)
           || typeof row.utc !== 'string' || !Number.isFinite(Date.parse(row.utc))
           || typeof row.elapsedMs !== 'number' || !Number.isFinite(row.elapsedMs) || row.elapsedMs < 0) return
       const status = Number.isInteger(row.status) && row.status >= 100 && row.status <= 599 ? row.status : undefined
@@ -83,8 +133,25 @@ export async function installC4ConnectWitness(page: Page, slot: string, info: Te
       }
       emit('fetch-start')
       const result = original.call(window, input, { ...init, headers })
-      void result.then(response => emit('fetch-headers', { status: response.status }),
-        error => emit('fetch-rejected', { errorKind: ['AbortError', 'TimeoutError', 'TypeError'].includes(error?.name) ? error.name : 'other' }))
+      const errorKind = (error: unknown) => {
+        const name = (error as { name?: string } | null)?.name
+        return name && ['AbortError', 'TimeoutError', 'TypeError'].includes(name) ? name : 'other'
+      }
+      void result.then(response => {
+        emit('fetch-headers', { status: response.status })
+        // Observe the application's actual JSON consumption. Do not clone, read,
+        // replace the Response, await a second body, or return a different promise.
+        try {
+          const json = response.json
+          response.json = function(this: Response) {
+            emit('parse-start')
+            const parsed = json.call(this)
+            void parsed.then(() => emit('parse-complete'),
+              error => emit('parse-rejected', { errorKind: errorKind(error) }))
+            return parsed
+          }
+        } catch { /* Missing evidence, not a changed request outcome. */ }
+      }, error => emit('fetch-rejected', { errorKind: errorKind(error) }))
       return result
     }
   })

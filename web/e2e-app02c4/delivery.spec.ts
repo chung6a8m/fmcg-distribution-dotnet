@@ -1,15 +1,26 @@
 import { expect, test, type Page } from '@playwright/test'
-import { installC4ConnectWitness } from './connect-witness'
+import { installC4ConnectWitness, markC4Connect, observeC4Assertion } from './connect-witness'
 
 async function connect(page: Page, route: 'customers' | 'orders' | 'load' | 'delivery', slot = 'A') {
   const prefix = route === 'delivery' ? 'APP02C4_SALES_TOKEN_' : route === 'load' ? 'APP02C3_WAREHOUSE_TOKEN_' : 'APP02C1_BROWSER_TOKEN_'
   const token = process.env[prefix + slot]
   if (!token) throw new Error('Missing synthetic browser credential')
   if (route === 'delivery') await installC4ConnectWitness(page, slot, test.info())
+  if (route === 'delivery') markC4Connect(page, 'navigation-start')
   await page.goto('/sales/' + route)
   await page.getByLabel('Mã truy cập DEV').evaluate((input: HTMLInputElement, value) => { input.value = value }, token)
-  await page.getByRole('button', { name: 'Kết nối', exact: true }).click()
+  if (route === 'delivery') markC4Connect(page, 'connect-start')
+  try {
+    await page.getByRole('button', { name: 'Kết nối', exact: true }).click()
+    if (route === 'delivery') markC4Connect(page, 'connect-click-returned')
+  } catch (error) {
+    if (route === 'delivery') markC4Connect(page, 'connect-click-failed')
+    throw error
+  }
 }
+
+// Before Playwright disposes the default page, record the test teardown boundary.
+test.afterEach(({ page }) => markC4Connect(page, 'teardown-start'))
 
 test('Load 40, deliver 25, keep 15 held and reconcile calendar due date', async ({ page, browser, context }, info) => {
   const errors: string[] = []
@@ -47,7 +58,7 @@ test('Load 40, deliver 25, keep 15 held and reconcile calendar due date', async 
   await connect(page, 'delivery')
   const quantity = page.getByLabel('Số lượng đã giao dòng 1')
   const post = page.getByRole('button', { name: 'Xác nhận đã giao' })
-  await expect(page.getByText('Chưa phát sinh công nợ.')).toBeVisible()
+  await observeC4Assertion(page, 'initial-ar', () => expect(page.getByText('Chưa phát sinh công nợ.')).toBeVisible())
   await expect(page.getByText(/ShipTo v1 · 04 Duong DEV/)).toBeVisible()
   await quantity.fill('25')
   await context.setOffline(true)
@@ -61,7 +72,7 @@ test('Load 40, deliver 25, keep 15 held and reconcile calendar due date', async 
   await post.click()
   await expect(page.getByText(/Chưa rõ kết quả ghi sổ/)).toBeVisible()
   await connect(page, 'delivery')
-  await page.getByRole('button', { name: 'Tra cứu kết quả giao' }).click()
+  await observeC4Assertion(page, 'reconnect-lookup', () => page.getByRole('button', { name: 'Tra cứu kết quả giao' }).click())
   await expect(page.getByText('Đã ghi giao hàng và công nợ.')).toBeVisible()
   await expect(page.getByText(/Đã nạp 40 EA · Đã giao 25 EA · Còn giữ 15 EA/)).toBeVisible()
   const ar = page.getByRole('region', { name: 'Công nợ theo lần giao' })
@@ -91,18 +102,28 @@ test('Load 40, deliver 25, keep 15 held and reconcile calendar due date', async 
   await expect(ar.getByRole('article')).toHaveCount(1)
 
   const recovery = await browser.newContext()
+  let freshPage: Page | undefined
   try {
-    const freshPage = await recovery.newPage()
+    freshPage = await recovery.newPage()
     await connect(freshPage, 'delivery')
-    await expect(freshPage.getByRole('button', { name: 'Ghi lại lần giao đã lưu' })).toBeEnabled()
+    const ready = freshPage.getByRole('button', { name: 'Ghi lại lần giao đã lưu' })
+    await observeC4Assertion(freshPage, 'recovery-ready', () => expect(ready).toBeEnabled())
     await expect(freshPage.getByRole('button', { name: 'Xác nhận đã giao' })).toHaveCount(0)
-  } finally { await recovery.close() }
+  } finally {
+    if (freshPage) markC4Connect(freshPage, 'teardown-start')
+    await recovery.close()
+  }
 
   const peer = await browser.newContext()
+  let pageB: Page | undefined
   try {
-    const pageB = await peer.newPage()
+    pageB = await peer.newPage()
     await connect(pageB, 'delivery', 'B')
-    await expect(pageB.getByText('Chưa có chuyến giao được phân công.')).toBeVisible()
-  } finally { await peer.close() }
+    const empty = pageB.getByText('Chưa có chuyến giao được phân công.')
+    await observeC4Assertion(pageB, 'peer-empty', () => expect(empty).toBeVisible())
+  } finally {
+    if (pageB) markC4Connect(pageB, 'teardown-start')
+    await peer.close()
+  }
   expect(errors).toEqual([])
 })
