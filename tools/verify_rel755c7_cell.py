@@ -96,8 +96,8 @@ def verify(root, expected):
     result["fixtureRunId"]=run_id
     mode=cell["mode"]
     require(mode in ("sync","deferred"),"receiptMode")
-    starts={p.name:p for p in folder.glob("d2-peer-*-*-start.json")}
-    ends={p.name:p for p in folder.glob("d2-peer-*-*-end.json")}
+    starts={p.name:p for p in folder.glob("d2-peer-*-*-start.json") if re.fullmatch(r"d2-peer-.+-[0-9a-f]{32}-start\.json",p.name)}
+    ends={p.name:p for p in folder.glob("d2-peer-*-*-end.json") if re.fullmatch(r"d2-peer-.+-[0-9a-f]{32}-end\.json",p.name)}
     seen=set()
     for name,p in sorted(starts.items()):
         a=read(p.relative_to(root))

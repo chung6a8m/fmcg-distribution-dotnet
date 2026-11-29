@@ -16,6 +16,7 @@ public sealed class Rel755c7ClientTraceTests
         {
             Calls++;
             Token = ct;
+            ct.ThrowIfCancellationRequested();
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             { Content = new StringContent("synthetic-response") });
         }

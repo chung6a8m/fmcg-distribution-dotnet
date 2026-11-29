@@ -361,15 +361,15 @@ internal static class App02c1Dev
                             {
                                 if (id is not null) request.Headers.Add(App03SettlementHttpWitness.Header, id);
                                 return ticket is null ? client.SendAsync(request, lifetime.Token) : SendWitnessed();
-                            }, ticket?.Trace is { } timing ? phase => timing.Mark(phase) : null);
+                            }, ticket?.Trace is { } sessionTiming ? phase => sessionTiming.Mark(phase) : null);
                     }
                     catch (Exception ex) { probeFailure = ex; throw; }
                     finally { initialWitness?.End(ticket, status, probeFailure, lifetime.Token); }
 
                     async Task<HttpResponseMessage> SendWitnessed()
                     {
-                        var response = ticket?.Trace is { } timing
-                            ? await timing.Send(client, request, lifetime.Token)
+                        var response = ticket?.Trace is { } sendTiming
+                            ? await sendTiming.Send(client, request, lifetime.Token)
                             : await client.SendAsync(request, lifetime.Token);
                         status = (int)response.StatusCode;
                         return response;
