@@ -1,0 +1,132 @@
+name: REL-75.5B.4 native file IO investigation (non-gating)
+on:
+  pull_request:
+    branches: ['test/rel755b3-early-engine-startup']
+    paths:
+      - '.github/workflows/rel755b4-native-io.yml'
+      - 'scripts/Invoke-Rel755B4InstanceRoute.ps1'
+      - 'scripts/Rel755B4-NativeIo.ps1'
+      - 'scripts/rel755b4_instance_route.py'
+      - 'tests/ci/test_rel755b4_instance_route.py'
+      - 'tests/ci/Test-Rel755B4NativeIo.ps1'
+      - 'tools/Rel755B4NativeIo/**'
+permissions:
+  contents: read
+env:
+  REL75_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+  REL755B4_PARENT_SHA: 6c15673eb2111f714d908299196fe142fbe715c1
+  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Freeze original collector and prove experiment-only source scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$PR_BASE_SHA" = "$REL755B4_PARENT_SHA"
+          test "$GITHUB_HEAD_REF" = test/rel755b4-native-file-io
+          test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+          test "$(git rev-parse HEAD^^)" = "$REL755B4_PARENT_SHA"
+          test "$(git rev-parse HEAD^)" = "d6d5f8d96d39105c12ad377c224098a547f83f5d"
+          expected="$(printf '%s\n' .github/workflows/rel755b4-native-io.yml docs/roadmap/rel755b4-native-file-io.md scripts/Invoke-Rel755B4InstanceRoute.ps1 scripts/Rel755B4-NativeIo.ps1 scripts/rel755b4_instance_route.py tests/ci/Test-Rel755B4NativeIo.ps1 tests/ci/test_rel755b4_instance_route.py tools/Rel755B4NativeIo/Program.cs tools/Rel755B4NativeIo/Rel755B4NativeIo.csproj)"
+          test "$(git diff --name-only "$REL755B4_PARENT_SHA" HEAD | sort)" = "$expected"
+      - name: Verify original and new matrix contracts
+        run: |
+          python -m unittest discover -s tests/ci -p 'test_rel75*localdb_matrix.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755b3_instance_route.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755b4_instance_route.py' -v
+      - name: Native guard regression and syntax checks
+        shell: pwsh
+        run: |
+          ./tests/ci/Test-Rel75LocalDbMatrix.ps1
+          ./tests/ci/Test-Rel755ReadOnlyEvidence.ps1
+          $tokens=$null; $errors=$null
+          [void][Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/Invoke-Rel755B4InstanceRoute.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'REL755B4 parse failed.' }
+          $tokens=$null; $errors=$null
+          [void][Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/Rel755B4-NativeIo.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'REL755B4 helper parse failed.' }
+          ./tests/ci/Test-Rel755B4NativeIo.ps1
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Compile isolated ETW collector and test correlation
+        run: |
+          dotnet build tools/Rel755B4NativeIo/Rel755B4NativeIo.csproj -c Release
+          dotnet tools/Rel755B4NativeIo/bin/Release/net10.0/Rel755B4NativeIo.dll --selftest
+  sample:
+    needs: plan
+    name: Route (${{ matrix.arm }} / ${{ matrix.iteration }})
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        arm: [control, instance-mount]
+        iteration: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Build isolated native collector before cold setup
+        run: dotnet build tools/Rel755B4NativeIo/Rel755B4NativeIo.csproj -c Release
+      - name: One cold observation with assigned instance route
+        shell: pwsh
+        env:
+          REL755B4_EXPERIMENT: DISPOSABLE_HOSTED_VM_ONLY
+          REL755B4_ARM: ${{ matrix.arm }}
+          REL755B4_ITERATION: ${{ matrix.iteration }}
+        run: ./scripts/Invoke-Rel755B4InstanceRoute.ps1 -ExperimentArm $env:REL755B4_ARM -ExperimentIteration ([int]$env:REL755B4_ITERATION)
+      - name: Retain original negative or positive observation
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755b4-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arm }}-${{ matrix.iteration }}
+          path: |
+            TestResults/REL755B4/route.json
+            TestResults/REL755B4/bootstrap.json
+          if-no-files-found: error
+          retention-days: 30
+  summarize:
+    needs: [plan,sample]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rel755b4-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: TestResults/REL755B4-Summary/inputs
+      - name: Aggregate exact-attempt feasibility evidence
+        if: always()
+        run: python scripts/rel755b4_instance_route.py --root TestResults/REL755B4-Summary/inputs --output TestResults/REL755B4-Summary/summary.json
+      - name: Retain experiment summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755b4-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/REL755B4-Summary/summary.json
+          if-no-files-found: error
+          retention-days: 30
