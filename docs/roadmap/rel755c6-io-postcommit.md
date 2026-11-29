@@ -12,3 +12,9 @@ Owner authorized this separate diagnostic experiment after [PR #203 raw review](
 
 ## Gate
 Hosted regressions, two original scenario dispositions, raw ZIP/CRC/SHA256, source/base/checkout/attempt identity, VFS deltas and host raw time windows, correlation IDs and API batch/response callbacks from actual job logs independently reviewed. SQL/JUnit original gate unchanged. Compare only reached phases; no recurrence does not prove resolution. Required Full CI separate; retain all failures. Decide targeted remediation only when evidence supports causality, not merely overlapping disk or CPU telemetry. No merge.
+
+
+## Independent review follow-up (first attempt retained)
+- F204-01: start the first VFS sample immediately after the existing admission marker, without waiting for it or padding the scenario; retain minimum 500 ms spacing and the existing final-sample/cleanup budget. A sample count is not proof of a request window: report bracketed, overlap-only or unavailable for both initial sessions and first D2-14 replay requests. A missing bracket remains a diagnostic gap, not a reason to retry the business request.
+- F204-02: empty or partial allowlisted database log counter inventory is a diagnostic gap, not a zero value; preserve VFS separately. Do not widen collection to other databases or synthesize counters on LocalDB.
+- F204-03: report raw Windows disk interval discontinuities separately; do not turn a wrap/reset or zero denominator into negative or zero latency. Do not bridge a missing SQL I/O sample or missing file. Original scenario, deadlines, isolation, engine defaults and required CI remain unchanged. Prior attempt artifacts and dispositions remain immutable; new source requires new hosted evidence. NO_MERGE_INTENT.

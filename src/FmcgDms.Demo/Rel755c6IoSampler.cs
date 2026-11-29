@@ -12,7 +12,7 @@ internal sealed class Rel755c6IoSampler : IDisposable
     private readonly StreamWriter writer;
     private readonly string source, runId, scope, tenant;
     private readonly long stamp = Stopwatch.GetTimestamp();
-    private long last = Stopwatch.GetTimestamp();
+    private long? last;
     private int ordinal;
     private bool capped;
     private Rel755c6IoSampler(StreamWriter writer, string source, string runId, string scope, string tenant)
@@ -33,7 +33,8 @@ internal sealed class Rel755c6IoSampler : IDisposable
     }
     internal async Task Sample(SqlConnection db, CancellationToken ct)
     {
-        if (capped || ct.IsCancellationRequested || Stopwatch.GetElapsedTime(last).TotalMilliseconds < 500) return;
+        if (capped || ct.IsCancellationRequested ||
+            (last is long previous && Stopwatch.GetElapsedTime(previous).TotalMilliseconds < 500)) return;
         last = Stopwatch.GetTimestamp();
         if (ordinal >= 180 || writer.BaseStream.Position >= 512 * 1024 - 8192) { capped = true; return; }
         var begin = DateTimeOffset.UtcNow;
@@ -61,7 +62,8 @@ internal sealed class Rel755c6IoSampler : IDisposable
             var logs = (await rows.ReadAsync<LogCounter>()).ToArray();
             if (fs.Length is 0 or > 8 || logs.Length > 8)
                 Write("unavailable", new { startedUtc = begin, reason = "inventory" });
-            else Write("sample", new { startedUtc = begin, files = fs, logCounters = logs });
+            else Write("sample", new { startedUtc = begin, files = fs, logCounters = logs,
+                logCounterStatus = logs.Length == 0 ? "unavailable" : "captured" });
         }
         catch (SqlException ex) { Write("unavailable", new { startedUtc = begin, reason = "sql", sqlNumber = ex.Number }); }
         catch (OperationCanceledException) { Write("unavailable", new { startedUtc = begin, reason = "cancelled" }); }

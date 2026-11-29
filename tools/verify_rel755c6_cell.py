@@ -22,6 +22,50 @@ def delta(before, after):
         return None
     return {k: after[k] - before[k] for k in COUNTERS}
 
+LOG_COUNTERS = {"Log Flushes/sec", "Log Bytes Flushed/sec", "Log Flush Waits/sec",
+                "Log Flush Wait Time", "Log Flush Write Time (ms)"}
+
+
+def log_counter_status(data):
+    rows = data["logCounters"]
+    require(type(rows) is list and len(rows) <= len(LOG_COUNTERS), "logCounterInventory")
+    names = set()
+    for row in rows:
+        require(row["name"] in LOG_COUNTERS and row["name"] not in names and
+                type(row["value"]) is int and row["value"] >= 0 and
+                type(row["type"]) is int and row["type"] >= 0, "logCounter")
+        names.add(row["name"])
+    status = "unavailable" if not names else "captured"
+    require(data.get("logCounterStatus", status) == status, "logCounterStatus")
+    return status if not names or names == LOG_COUNTERS else "partial"
+
+
+def disk_latency_ms(before, after, op):
+    # PERF_AVERAGE_TIMER is raw, not seconds. Never turn a reset/wrap or
+    # an unchanged denominator into a numeric latency.
+    require(op in ("Read", "Write") and before["drive"] == after["drive"], "hostDiskIdentity")
+    k = "avgDiskSecPer" + op
+    freq = after["frequencyPerfTime"]
+    if (type(freq) is not int or freq <= 0 or before["frequencyPerfTime"] != freq or
+            after["timestampPerfTime"] <= before["timestampPerfTime"] or
+            after[k] < before[k] or after[k+"Base"] < before[k+"Base"]):
+        return None, "discontinuity"
+    count = after[k+"Base"] - before[k+"Base"]
+    if count == 0:
+        return None, "noOperations"
+    return (after[k]-before[k])*1000/freq/count, "available"
+
+
+def classify_window(intervals, started, ended):
+    a, b = utc(started), utc(ended)
+    require(a <= b, "requestWindow")
+    if any(utc(x["startUtc"]) <= a and utc(x["endStartedUtc"]) >= b for x in intervals):
+        return "bracketed"
+    if any(utc(x["startUtc"]) <= b and utc(x["endUtc"]) >= a for x in intervals):
+        return "overlapOnly"
+    return "unavailable"
+
+
 def validate_stream(rows, schema, identity):
     require(rows and rows[0]["kind"] == "start", "streamStart")
     prior = None
@@ -74,8 +118,22 @@ def verify(root, expected):
         samples = [x for x in rows if x["kind"] == "sample"]
         valid = [x for x in samples if x["data"]["disk"] and x["data"]["cpu"] is not None and
                  x["data"]["processorQueueLength"] is not None and not x["data"]["unavailable"]]
-        result["host"] = dict(samples=len(samples), completeSamples=len(valid), complete=complete)
-        if not complete or not valid: gaps.append("hostIncomplete")
+        disk_status = {"available": 0, "noOperations": 0, "discontinuity": 0}
+        previous = {}
+        for sample in samples:
+            data = sample["data"]
+            require(utc(data["diskStartedUtc"]) <= utc(data["diskEndedUtc"]) <= utc(sample["utc"]) and
+                    utc(data["cpuStartedUtc"]) <= utc(data["cpuEndedUtc"]) <= utc(sample["utc"]), "hostWindow")
+            current = {d["drive"]: d for d in (data["disk"] or [])}
+            for drive, disk in current.items():
+                if drive in previous:
+                    for op in ("Read", "Write"):
+                        _, status = disk_latency_ms(previous[drive], disk, op)
+                        disk_status[status] += 1
+            previous = current
+        result["host"] = dict(samples=len(samples), completeSamples=len(valid), complete=complete,
+                              rawDiskIntervalStatus=disk_status)
+        if not complete or not valid or not disk_status["available"]: gaps.append("hostIncomplete")
     else: gaps.append("hostMissing")
     cleanup = Path("TestResults/rel755c6-host-cleanup.json")
     if (root/cleanup).exists():
@@ -102,21 +160,33 @@ def verify(root, expected):
                 tenant=tenant,observerPid=rows[0]["observerPid"]))
             sample=[x for x in rows if x["kind"]=="sample"]
             prev, intervals, resets = {}, [], 0
-            for row in sample:
+            log_status = {"captured": 0, "partial": 0, "unavailable": 0}
+            for row in rows:
+                if row["kind"] != "sample":
+                    if row["kind"] == "unavailable":
+                        prev = {}
+                    continue
                 require(utc(row["data"]["startedUtc"]) <= utc(row["utc"]), "sampleWindow")
+                log_status[log_counter_status(row["data"])] += 1
+                current = {}
                 for f in row["data"]["files"]:
                     require(f["fileKind"] in ("ROWS","LOG") and (f["drive"] is None or
                         re.fullmatch("[A-Z]:", f["drive"])) and all(type(f[k]) is int and f[k]>=0 for k in COUNTERS), "fileCounter")
                     key=f["fileId"]
+                    require(type(key) is int and key > 0 and key not in current, "duplicateFile")
                     if key in prev:
                         d=delta(prev[key][0], f)
                         if d is None: resets+=1
                         else: intervals.append(dict(fileId=key,fileKind=f["fileKind"],drive=f["drive"],
-                            startUtc=prev[key][1],endUtc=row["utc"],**d))
-                    prev[key]=(f,row["utc"])
+                            startUtc=prev[key][1],endStartedUtc=row["data"]["startedUtc"],endUtc=row["utc"],**d))
+                    current[key]=(f,row["utc"])
+                prev=current
             ios.append(dict(scope=scope,tenant=tenant,samples=len(sample),complete=complete,
-                resets=resets, intervals=intervals))
-            if not complete or len(sample)<2 or resets: gaps.append(f"{scope}/{tenant}:ioIncomplete")
+                resets=resets, intervals=intervals, logCounterStatus=log_status))
+            if not complete or len(sample)<2 or resets or not intervals or any(x["kind"] == "unavailable" for x in rows):
+                gaps.append(f"{scope}/{tenant}:ioIncomplete")
+            if log_status["unavailable"] or log_status["partial"]:
+                gaps.append(f"{scope}/{tenant}:logCountersIncomplete")
     for p in sorted(folder.glob("d2-peer-*-*-start.json")):
         if not re.fullmatch(r"d2-peer-.+-[0-9a-f]{32}-start\.json",p.name): continue
         a=read(p.relative_to(root))
@@ -129,7 +199,19 @@ def verify(root, expected):
                 a["source"]==source and a["runId"]==run_id and a["timeoutMs"]==b["timeoutMs"]==3000 and
                 utc(a["startedUtc"])<=utc(b["endedUtc"]), "clientPair")
         pairs.append(b)
-    result.update(io=ios,clientPairs=pairs,gaps=gaps)
+    windows = []
+    for p in pairs:
+        if not (p["direction"] == "initial" and p["route"] == "C1_SESSION" or
+                p["direction"] in SCOPES[1:] and p["route"] == "D2_POST" and
+                p["casePhase"] == "replay-checks" and p["ordinal"] == 1):
+            continue
+        intervals = [x for stream in ios if stream["scope"] == p["direction"] and stream["tenant"] == p["tenant"]
+                     for x in stream["intervals"] if x["fileKind"] == "LOG"]
+        status = classify_window(intervals, p["startedUtc"], p["endedUtc"])
+        windows.append(dict(id=p["id"], scope=p["direction"], tenant=p["tenant"], status=status))
+        if status != "bracketed":
+            gaps.append(p["id"]+":ioWindow"+status)
+    result.update(io=ios,clientPairs=pairs,gaps=gaps,requestWindowCoverage=windows)
     if (folder/"sql-review.json").exists():
         sql=read(rel/"sql-review.json")
         require(sql["source"]==source and sql["runId"]==run_id,"sqlSource")

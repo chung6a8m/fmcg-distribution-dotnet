@@ -429,7 +429,9 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                     if (finalSample) finalSampleStatus = "unavailable";
                 }
                 if (first) { Emit(sampleStatus); first = false; }
-                else if (io is not null) await io.Sample(db, ct);
+                // Do not delay admission or pad the scenario: capture the first VFS sample
+                // immediately after the existing readiness signal, then retain normal spacing.
+                if (io is not null) await io.Sample(db, ct);
                 if (finalSample) { reason = "parentEnded"; break; }
                 await Task.WhenAny(stop, Task.Delay(250, ct));
             }
