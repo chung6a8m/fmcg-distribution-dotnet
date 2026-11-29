@@ -30,7 +30,7 @@ def inspect_trace(q, p, mode):
     for row in rows:
         stage=row["phase"]
         x=row["elapsedMs"]
-        require(stage in STAGES|NET and type(x) in (int,float) and math.isfinite(x) and prior<=x<1800000, "traceOrder")
+        require(stage in STAGES|NET and type(x) in (int,float) and math.isfinite(x) and 0<=x<1800000 and prior<=x, "traceOrder")
         utc(row["utc"])
         for key in ("thread","pending","threads","completed","gen0","gen1","gen2"):
             require(type(row[key]) is int and row[key]>=0,"processCounter")
@@ -43,16 +43,30 @@ def inspect_trace(q, p, mode):
     if p["outcome"]=="RESPONSE_PARSED":
         mandatory += ["send-task-return","send-complete","read-enter","read-exit","json-enter","json-exit"]
         mandatory += ["assertion-enter","assertion-exit"] if p["route"]=="C1_SESSION" else ["observation-lock-enter","observation-lock-acquired","observation-lock-exit"]
+    transport_failure = p["outcome"] in ("HTTP_TIMEOUT","HTTP_TRANSPORT_FAILURE")
+    if transport_failure:
+        mandatory += ["send-task-return","send-fault"]
     missing=[k for k in mandatory if k not in phases]
     order=["ticket-created","start-receipt-enter","start-receipt-exit","begin-return","send-enter","send-task-return","send-complete","send-fault","read-enter","read-exit","json-enter","json-exit","assertion-enter","assertion-exit","observation-lock-enter","observation-lock-acquired","observation-lock-exit","end-enter","end-receipt-enter","end-receipt-exit","end-return"]
     actual=[phases[k] for k in order if k in phases]
     require(actual==sorted(actual) and not ("send-complete" in phases and "send-fault" in phases),"phaseOrder")
     intervals={}
-    for name,a,b in (("begin","ticket-created","begin-return"),("startReceipt","start-receipt-enter","start-receipt-exit"),("preSend","begin-return","send-enter"),("send","send-enter","send-complete"),("read","read-enter","read-exit"),("json","json-enter","json-exit"),("lockWait","observation-lock-enter","observation-lock-acquired"),("lockHeld","observation-lock-acquired","observation-lock-exit"),("endReceipt","end-receipt-enter","end-receipt-exit")):
+    for name,a,b in (("begin","ticket-created","begin-return"),("startReceipt","start-receipt-enter","start-receipt-exit"),("preSend","begin-return","send-enter"),("send","send-enter","send-complete"),("sendFault","send-enter","send-fault"),("read","read-enter","read-exit"),("json","json-enter","json-exit"),("lockWait","observation-lock-enter","observation-lock-acquired"),("lockHeld","observation-lock-acquired","observation-lock-exit"),("endReceipt","end-receipt-enter","end-receipt-exit")):
         intervals[name]=phases[b]-phases[a] if a in phases and b in phases else None
     # EventSource is a best-effort execution-context witness, never fabricate connection attribution.
-    required_net=("net-RequestStart","net-RequestStop","net-ResponseHeadersStop","net-ResponseContentStop")
-    transport_complete=all(len(net.get(k,[]))==1 for k in required_net) if p["outcome"]=="RESPONSE_PARSED" else False
+    required_net = ()
+    if p["outcome"] == "RESPONSE_PARSED":
+        required_net = ("net-RequestStart","net-ResponseHeadersStop","net-ResponseContentStop","net-RequestStop")
+    elif transport_failure:
+        required_net = ("net-RequestStart","net-RequestFailed","net-RequestStop")
+    transport_complete = bool(required_net) and all(len(net.get(k,[])) == 1 for k in required_net)
+    if transport_complete:
+        sequence = [net[k][0] for k in required_net]
+        terminal = "send-fault" if transport_failure else "send-complete"
+        transport_complete = (sequence == sorted(sequence) and "send-enter" in phases and terminal in phases
+                              and phases["send-enter"] <= sequence[0] <= sequence[-1] <= phases[terminal])
+        if not transport_failure and "net-RequestFailed" in net:
+            transport_complete = False
     return dict(id=p["id"],route=p["route"],tenant=p["tenant"],direction=p["direction"],outcome=p["outcome"],
                 intervals=intervals,missing=missing,dropped=t["dropped"],transportComplete=transport_complete,net=net)
 
@@ -117,7 +131,7 @@ def verify(root, expected):
         trace=inspect_trace(read(pth),b,mode)
         traces.append(trace)
         if trace["missing"] or trace["dropped"]: gaps.append("incompleteTrace:"+a["id"])
-        if b["outcome"]=="RESPONSE_PARSED" and not trace["transportComplete"]: gaps.append("transportUnboundOrIncomplete:"+a["id"])
+        if b["outcome"] in ("RESPONSE_PARSED","HTTP_TIMEOUT","HTTP_TRANSPORT_FAILURE") and not trace["transportComplete"]: gaps.append("transportUnboundOrIncomplete:"+a["id"])
     if ends: gaps.append("orphanEnd")
     trace_files=list(folder.glob("rel755c7-*-*.json"))
     trace_files=[p for p in trace_files if not p.name.endswith("-flush.json")]

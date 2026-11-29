@@ -120,7 +120,12 @@ internal sealed partial class App02d2Dev
             var ticket = diagnostic.Begin(tenant, ackRequest, client.Timeout);
             int? status = null;
             Exception? error = null;
-            try { using var ignored = await client.SendAsync(ackRequest, ct); status = (int)ignored.StatusCode; }
+            try
+            {
+                using var ignored = ticket?.Trace is { } timing
+                    ? await timing.Send(client, ackRequest, ct) : await client.SendAsync(ackRequest, ct);
+                status = (int)ignored.StatusCode;
+            }
             catch (HttpRequestException ex) { error = ex; lost = true; }
             catch (Exception ex) { error = ex; throw; }
             finally { diagnostic.End(ticket, status, error, ct); }
