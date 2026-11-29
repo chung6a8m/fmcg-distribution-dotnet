@@ -11,3 +11,5 @@ Four independent disposable Windows 2022 cells (control/mount × 2). One origina
 - Independent review of all four raw projected receipts and actual status accounting before deciding any next experiment. No merge.
 
 Pinned parser reference: https://github.com/microsoft/perfview/blob/v3.1.21/src/TraceEvent/Parsers/KernelTraceEventParser.cs (FileIOCreateTraceData, FileIOReadWriteTraceData, FileIONameTraceData).
+
+Initial hosted attempt on `f33029f35bc7dd5680f54ad586d4ac964988d744`: [run 46245268568](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/46245268568/attempts/1). Scope, 81 Python tests, PowerShell checks and C# build succeeded. Linux selftest failed DllNotFoundException (QueryDosDeviceW through new Prelog constructor); all four Windows cells NOT_RUN. Keep the original failed attempt; guard the Windows-only alias lookup on non-Windows selftest, without altering Windows capture behavior.

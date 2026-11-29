@@ -93,7 +93,7 @@ internal static partial class Program
     {
         if (path.Length == 0) yield break;
         yield return path;
-        if (path.Length > 2 && path[1]==':')
+        if (OperatingSystem.IsWindows() && path.Length > 2 && path[1]==':')
         {
             var buffer=new StringBuilder(32768);
             if (QueryDosDeviceW(path[..2], buffer, buffer.Capacity)>0)
