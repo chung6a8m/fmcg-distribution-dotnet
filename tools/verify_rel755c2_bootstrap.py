@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 
+from verify_app00a_jobs import load_json
+
 
 def require(condition, reason):
     if not condition:
@@ -19,7 +21,7 @@ def read_receipt(root, leaf):
     require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 256 * 1024,
             "RECEIPT_FILE")
     data = path.read_bytes()
-    return json.loads(data.decode("utf-8-sig")), hashlib.sha256(data).hexdigest()
+    return load_json(data.decode("utf-8-sig")), hashlib.sha256(data).hexdigest()
 
 
 def verify(cold, warm, policy, identity):
@@ -47,7 +49,22 @@ def verify(cold, warm, policy, identity):
         require(type(row["readinessAttempts"]) is int and 1 <= row["readinessAttempts"] <= 3 and
                 verbs.count("readiness") == row["readinessAttempts"] and verbs[-1] == "readiness",
                 "READINESS_COUNT")
-        for s in stages:
+        # A READY receipt cannot omit inventory/info or reorder native stages.
+        prefix = (["versions", "info"] if policy == "Win2025LocalDb17" else
+                  (["info", "versions"] if mode == "COLD" else ["info"]))
+        if mode == "COLD":
+            prefix += ["create", "info"]
+            if "start" in verbs:
+                prefix += ["start", "info"]
+        expected = prefix + ["readiness", "info", "info"] * (row["readinessAttempts"] - 1) + ["readiness"]
+        require(verbs == expected, "STAGE_SEQUENCE")
+        for index, s in enumerate(stages):
+            required_error = "None"
+            if mode == "COLD" and index == (1 if policy == "Win2025LocalDb17" else 0):
+                required_error = "AutomaticInstanceNotCreated"
+            elif s["stage"] == "readiness" and index != len(stages) - 1:
+                required_error = "LoginTimeout"
+            require(s["error"] == required_error, "STAGE_DISPOSITION")
             require(s["truncated"] is False and s["deadlineExpired"] is False, "NATIVE_INCOMPLETE")
             if s["error"] == "None":
                 require(s["status"] == "OK" and s["exitCode"] == 0, "NATIVE_FAILURE")
@@ -55,6 +72,13 @@ def verify(cold, warm, policy, identity):
                 require((s["stage"] == "info" and mode == "COLD" and s["error"] == "AutomaticInstanceNotCreated") or
                         (s["stage"] == "readiness" and s["error"] == "LoginTimeout"), "UNEXPECTED_ERROR")
         require(stages[-1]["error"] == "None", "FINAL_READINESS")
+        tools = row.get("tools")
+        require(isinstance(tools, dict) and set(tools) == {"SqlLocalDB.exe", "SQLCMD.EXE"} and
+                all(isinstance(tool, dict) and tool.get("status") == "OK" and tool.get("executable") == name
+                    for name, tool in tools.items()), "TOOL_IDENTITY")
+        launcher = tools["SqlLocalDB.exe"].get("version")
+        aliases = ("2025.170", "17.0") if policy == "Win2025LocalDb17" else ("2019.150", "15.0")
+        require(launcher in [alias + version[len(family):] for alias in aliases], "LAUNCHER_VERSION")
         if policy == "Win2025LocalDb17":
             require(row.get("runnerBuild") == 26100 and row.get("compatibilityPolicy") == policy and
                     row.get("selectedVersion") == version and row.get("installedVersions") == [version],

@@ -15,14 +15,20 @@ class BootstrapReceiptTests(unittest.TestCase):
         family = "17.0" if policy == "Win2025LocalDb17" else "15.0"
         version = family + ".4025.3"
         def make(mode):
-            verbs = ["versions", "info", "create", "info", "start", "info", "readiness"] if mode == "COLD" else ["versions", "info", "readiness"]
+            prefix = (["versions", "info"] if policy == "Win2025LocalDb17" else
+                      (["info", "versions"] if mode == "COLD" else ["info"]))
+            verbs = prefix + (["create", "info", "start", "info"] if mode == "COLD" else []) + ["readiness"]
             row = {**self.identity, "schemaVersion": "CI_LOCALDB_BOOTSTRAP_V1", "status": "READY",
                    "failure": None, "mode": mode, "instance": "MSSQLLocalDB", "engineVersion": version,
                    "expectedVersion": family, "selectedVersion": version, "installedVersions": [version],
                    "requireWarm": mode == "WARM", "deadlineSeconds": 60, "elapsedMilliseconds": 500,
                    "imageVersion": "20261123.321.1", "readinessAttempts": 1,
+                   "tools": {"SqlLocalDB.exe": {"executable": "SqlLocalDB.exe", "status": "OK", "version": version},
+                             "SQLCMD.EXE": {"executable": "SQLCMD.EXE", "status": "OK", "version": "2019.150.1300.359"}},
                    "attempts": [{"stage": stage, "truncated": False, "deadlineExpired": False,
                                  "error": "None", "status": "OK", "exitCode": 0} for stage in verbs]}
+            if mode == "COLD":
+                row["attempts"][1 if policy == "Win2025LocalDb17" else 0]["error"] = "AutomaticInstanceNotCreated"
             if policy == "Win2025LocalDb17":
                 row.update(runnerBuild=26100, compatibilityPolicy=policy)
             else:
@@ -58,6 +64,19 @@ class BootstrapReceiptTests(unittest.TestCase):
         warm["attempts"][-1]["error"] = "LoginTimeout"
         with self.assertRaises(ValueError):
             verify(cold, warm, "Win2025LocalDb17", self.identity)
+
+    def test_stage_order_missing_and_launcher_mismatch(self):
+        for policy in ("Legacy15", "Win2025LocalDb17"):
+            cold, warm = self.receipts(policy)
+            for index in range(len(cold["attempts"])):
+                bad = copy.deepcopy(cold)
+                del bad["attempts"][index]
+                with self.assertRaises(ValueError):
+                    verify(bad, warm, policy, self.identity)
+            bad = copy.deepcopy(warm)
+            bad["tools"]["SqlLocalDB.exe"]["version"] = "17.0.9999.1"
+            with self.assertRaises(ValueError):
+                verify(cold, bad, policy, self.identity)
 
 
 if __name__ == "__main__":

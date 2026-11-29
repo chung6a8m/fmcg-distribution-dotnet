@@ -1,7 +1,8 @@
 """Byte-for-text parity contract for non-gating REL-75.5C.2 workflow copies.
 
 Allow only workflow/check names, PR-only trigger, Windows runner and explicit
-bootstrap policy changes. No rewriting commands, steps, dependencies or gates.
+bootstrap policy and compatibility-only gate entrypoint changes. No rewriting
+worker commands, steps, dependencies or gate semantics.
 """
 from pathlib import Path
 import re
@@ -38,6 +39,8 @@ def render(text, filename):
                   jobs, flags=re.M)
     jobs = jobs.replace("runs-on: windows-2022", "runs-on: windows-2025")
     jobs = jobs.replace(BOOTSTRAP, BOOTSTRAP + POLICY)
+    jobs = jobs.replace("run: python3 -B tools/verify_doc_ci_companions.py",
+                        "run: python3 -B tools/verify_rel755c2_companions.py")
     return head + "\njobs:\n" + jobs
 
 

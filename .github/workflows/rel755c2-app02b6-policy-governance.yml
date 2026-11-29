@@ -193,7 +193,7 @@ jobs:
           APP00A_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           APP00A_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           APP00A_WORKFLOW_SHA: ${{ github.sha }}
-        run: python3 -B tools/verify_doc_ci_companions.py
+        run: python3 -B tools/verify_rel755c2_companions.py
 
   b6-localdb:
     name: rel755c2-app02b6-policy-governance-b6-localdb
@@ -214,4 +214,4 @@ jobs:
           APP00A_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           APP00A_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           APP00A_WORKFLOW_SHA: ${{ github.sha }}
-        run: python3 -B tools/verify_doc_ci_companions.py
+        run: python3 -B tools/verify_rel755c2_companions.py

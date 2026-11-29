@@ -21,7 +21,7 @@ Eight PR-only non-gating workflow copies with distinct workflow and job display 
 - B.3 Identity, B.4 Tenant, B.4 Web, B.5 Authorization, B.6 Policy, B.7 Recovery, B.8 Audit.
 - The two all-Ubuntu canonical workflows (B.2 and Security) run unchanged on the same PR, completing the ten-workflow-equivalent scope.
 
-Exact text projection test requires only changes to name, PR trigger, Windows2022 to Windows2025 and explicit policy argument. Retain every original job ID, dependency, classifier, command, condition, timeout, test assertion and artifact upload. Thirteen Windows job definitions in the copies (eleven Full workers, two Light-only workers expected skipped). Ten SQL bootstrap jobs; APP-00A core also has warm check. No replacement of required checks; original 10 workflows execute independently on the same PR with Legacy15 defaults. Candidate Full route, all expected jobs, original SQL oracle, two tenants, recovery, browser, auth, backup/restore, PWA and security evidence must be checked on exact source/workflow and attempt. A green candidate is not a substitute for an original failure; distinguish environmental/control versus candidate regressions.
+Exact text projection test requires only changes to name, PR trigger, Windows2022 to Windows2025 explicit policy argument, and candidate-only companion verifier entrypoint. The candidate verifier binds the actual rel755c2 workflow path, reuses the unchanged canonical exact dependency/receipt evaluator, and rejects Light. Retain every original job ID, dependency, classifier, command, condition, timeout, test assertion and artifact upload. Thirteen Windows job definitions in the copies (eleven Full workers, two Light-only workers expected skipped). Ten SQL bootstrap jobs; APP-00A core also has warm check. No replacement of required checks; original 10 workflows execute independently on the same PR with Legacy15 defaults. Candidate Full route, all expected jobs, original SQL oracle, two tenants, recovery, browser, auth, backup/restore, PWA and security evidence must be checked on exact source/workflow and attempt. A green candidate is not a substitute for an original failure; distinguish environmental/control versus candidate regressions.
 
 ## C.2d — Decision gate (pending independent review)
 
@@ -31,3 +31,10 @@ Exact text projection test requires only changes to name, PR trigger, Windows202
 4. Official REL-75.5 matrix NOT_RUN, REL-75.4 59/60 incomplete, G75-02 and Issue #75 OPEN. No runtime/application/locked business changes, no gate waiver, no default switch.
 
 Status at source creation: SOURCE_CANDIDATE / HOSTED_VERIFICATION_PENDING / NO_MERGE_INTENT.
+
+
+## Independent review disposition (initial HEAD 5cad81ba)
+
+- F200-01: seven companion aggregate gates rejected the experiment workflow path (identity mismatch); execution workers passed. Corrected via a dedicated compatibility-only wrapper and exact projection/regression tests, leaving canonical gate code untouched.
+- F200-02: standalone receipt verifier accepted missing/reordered pre-readiness stages and did not check launcher identity. Tightened exact stage order and tool version with negative tests; original receipts retained.
+- Initial attempt 1 remains frozen: standalone run 46259818679 passed; candidate APP-00A 46259818629 failed D3-14/A (3-second HTTP timeout), canonical B.7 46259818565 failed LocalDB InstanceStartFailed. Neither is waived or attributed to Windows 2025 without causal evidence. No runtime changes, no automatic retries or gate relaxation. New HEAD needs independent complete compatibility and canonical CI with raw evidence before any recommendation.
