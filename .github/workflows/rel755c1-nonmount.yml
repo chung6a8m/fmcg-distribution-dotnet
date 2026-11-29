@@ -1,0 +1,114 @@
+name: REL-75.5C.1 non-mount comparison (NOT official matrix)
+
+on:
+  pull_request:
+    branches: ['test/rel755-r75-01-premerge-probe']
+    paths:
+      - '.github/workflows/rel755c1-nonmount.yml'
+      - 'scripts/rel755c1_nonmount.py'
+      - 'tests/ci/test_rel755c1_nonmount.py'
+      - 'docs/roadmap/rel755c1-nonmount-comparison.md'
+
+permissions:
+  contents: read
+
+env:
+  REL75_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+  FROZEN_PARENT: 0117d24800d1d73916ba766a352dba83a6d42c55
+  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify frozen parent and additions-only scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$PR_BASE_SHA" = "$FROZEN_PARENT"
+          test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+          git merge-base --is-ancestor "$FROZEN_PARENT" HEAD
+          expected="$(printf 'A\t%s\n' .github/workflows/rel755c1-nonmount.yml docs/roadmap/rel755c1-nonmount-comparison.md scripts/rel755c1_nonmount.py tests/ci/test_rel755c1_nonmount.py | sort)"
+          test "$(git diff --name-status "$FROZEN_PARENT" HEAD | sort)" = "$expected"
+      - name: Validate original contracts and new comparison
+        run: |
+          python -m unittest discover -s tests/ci -p 'test_rel75*localdb_matrix.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755_premerge_probe.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755c1_nonmount.py' -v
+      - name: Validate existing native guards and redaction
+        shell: pwsh
+        run: |
+          ./tests/ci/Test-Rel75LocalDbMatrix.ps1
+          ./tests/ci/Test-Rel755ReadOnlyEvidence.ps1
+      - name: Fixed 12 plus 12 comparison
+        id: matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          matrix="$(python scripts/rel755c1_nonmount.py plan)"
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+  sample:
+    needs: plan
+    name: Non-mount (${{ matrix.arm }} / ${{ matrix.iteration }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Original V2 cold observation, no mount or repair
+        shell: pwsh
+        env:
+          REL75_ARM: ${{ matrix.arm }}
+          REL75_ITERATION: ${{ matrix.iteration }}
+        run: ./scripts/Invoke-Rel755LocalDbSample.ps1 -Arm $env:REL75_ARM -Iteration ([int]$env:REL75_ITERATION)
+      - name: Preserve exact-attempt native receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755c1-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arm }}-${{ matrix.iteration }}
+          path: TestResults/REL75-Matrix/
+          if-no-files-found: error
+          retention-days: 30
+  summarize:
+    if: ${{ always() && needs.plan.result == 'success' }}
+    needs: [plan, sample]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify summary source
+        run: test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rel755c1-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: TestResults/REL75-5C1/inputs
+      - name: Aggregate without replacing failures or claiming remediation
+        if: always()
+        run: python scripts/rel755c1_nonmount.py summarize --root TestResults/REL75-5C1/inputs --output TestResults/REL75-5C1/summary.json
+      - name: Retain nonofficial summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755c1-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/REL75-5C1/summary.json
+          if-no-files-found: error
+          retention-days: 30
