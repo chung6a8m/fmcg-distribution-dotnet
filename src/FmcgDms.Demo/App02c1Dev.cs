@@ -317,7 +317,7 @@ internal static class App02c1Dev
             }
             api = Start(apiStart, childJob);
 
-            using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) };
+            using var client = new HttpClient(Rel755c8Transport.CreateHandler(d2 && sharedHttpWitness && Rel755c7ClientTrace.TransportEnabled)) { Timeout = TimeSpan.FromSeconds(3) };
             await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
             int webPort = persistent?.WebPort ?? FreePort();
             string webUrl = $"http://127.0.0.1:{webPort}";

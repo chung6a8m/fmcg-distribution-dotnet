@@ -80,7 +80,7 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
         Directory.CreateDirectory(Checkpoints);
         foreach (var tenant in DemoRun.Tenants)
         {
-            var scene = await d1.SeedD2(tenant, "D2-UPGRADE", bindD2: false);
+            var scene = await WithEarlyWitness(tenant, "D2-UPGRADE", () => d1.SeedD2(tenant, "D2-UPGRADE", bindD2: false));
             long beforeVersion = await Version(tenant);
             string before = await d1.D2History(tenant);
             ScratchMigrator.MigrateBeforeD3(run.Connection(tenant), tenant, run.Id, LogLevel.Warning);
@@ -119,6 +119,8 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
     private async Task AddBrowser(string tenant, string id, decimal cash, bool withOutlet = false,
         bool bank = false, bool reserve = false)
     {
+        await WithEarlyWitness(tenant, id, async () =>
+        {
         var scene = await d1.SeedD2(tenant, id, withOutlet);
         Guid? reservation = null;
         if (reserve)
@@ -133,6 +135,21 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
             CustomerCreditReservationId = reservation
         };
         browserScenes.Add((tenant, id), new(scene, request, await D2Sql.Read(run, scene)));
+        return true;
+        });
+    }
+
+    private async Task<T> WithEarlyWitness<T>(string tenant, string code, Func<Task<T>> work)
+    {
+        await using var witness = D2PeerWitness.TryStartClientOnly(root, source, run, code, Slot(tenant), witnessPids);
+        if (witness is null) return await work();
+        var previous = peerWitness;
+        var previousD1 = d1.D2PeerDiagnostic;
+        peerWitness = witness;
+        d1.D2PeerDiagnostic = witness;
+        witness.SelectPhase("seed");
+        try { return await work(); }
+        finally { peerWitness = previous; d1.D2PeerDiagnostic = previousD1; }
     }
 
     internal void ConfigureBrowser(ProcessStartInfo browser)

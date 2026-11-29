@@ -56,6 +56,21 @@ internal sealed class D2PeerWitness : IAsyncDisposable
         return witness;
     }
 
+    // C.8 adds only in-process receipts for the fixed early fixture scopes. No observer is started.
+    internal static D2PeerWitness? TryStartClientOnly(string root, string source, DemoRun run,
+        string code, string slot, Func<(int ApiPid, int VitePid)>? pids)
+    {
+        if (!Enabled || !Rel755c7ClientTrace.C8Enabled || pids is null || slot is not ("A" or "B") ||
+            code is not ("D2-UPGRADE" or "D2-02" or "D2-03" or "D2-04" or "D2-05" or "D2-06" or "D2-17")) return null;
+        var output = DevSqlObserver.EvidenceDirectory(root, run.Id, "app02d2", "initial", create: true);
+        if (output is null) return null;
+        string scope = "early-" + code + "-" + slot;
+        var witness = new D2PeerWitness(output, source, run, scope, pids, []);
+        witness.Write($"d2-peer-{scope}-startup.json", new { schema = "REL755C8_CLIENT_ONLY_V1",
+            source, runId = run.Id, direction = scope, externalObservers = 0 });
+        return witness;
+    }
+
     internal void SelectPhase(string value)
     {
         if (!DevSqlObserverProtocol.IsD2Phase(value)) return;
