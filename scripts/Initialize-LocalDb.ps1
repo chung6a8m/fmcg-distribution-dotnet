@@ -154,7 +154,7 @@ function Initialize-LocalDb {
     param([string]$InstanceName = 'MSSQLLocalDB', [ValidateRange(1, 60)][int]$DeadlineSeconds = 60,
         [switch]$RequireWarm, [ValidateSet('Legacy15','Win2025LocalDb17')][string]$EnginePolicy = 'Legacy15')
 
-    $candidate = $EnginePolicy -ceq 'Win2025LocalDb17'
+    $candidate = $EnginePolicy -eq 'Win2025LocalDb17'
     $expectedVersion = if ($candidate) { '17.0' } else { '15.0' }
     $exactVersion = ''
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -180,7 +180,7 @@ function Initialize-LocalDb {
         if ($InstanceName -cne 'MSSQLLocalDB') { Stop-LocalDbBootstrap 'ForeignInstanceDenied' }
         if (!(Test-LocalDbHostedWindows)) { Stop-LocalDbBootstrap 'HostedWindowsRequired' }
         if ($candidate) {
-            $report['compatibilityPolicy'] = $EnginePolicy
+            $report['compatibilityPolicy'] = 'Win2025LocalDb17'
             $report['runnerBuild'] = Get-LocalDbRunnerBuild
             if ($report.runnerBuild -ne 26100 -or $env:GITHUB_EVENT_NAME -cne 'pull_request') {
                 Stop-LocalDbBootstrap 'CompatibilityRunnerMismatch'
