@@ -1,0 +1,207 @@
+name: REL755C2 app02b4-tenants — APP-02B.4 tenant registry and provisioning (CI-only)
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/rel755c2-*.yml'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+jobs:
+  classify:
+    name: rel755c2-app02b4-tenants-doc-ci-b4-classify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+      receipt: ${{ steps.route.outputs.receipt }}
+    steps:
+      - name: Checkout full Git history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify and verify this workflow's source and light checks
+        id: route
+        uses: ./.github/actions/doc-ci-classify
+
+  run-tenant-b4-unit:
+    name: rel755c2-app02b4-tenants-doc-ci-b4-run-tenant-b4-unit
+    needs: [classify]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build and run operator-only B4 unit tests
+        run: |
+          test "$(dotnet --version)" = '10.0.404'
+          dotnet restore tests/FmcgDms.Preprod.Tenancy.Tests/FmcgDms.Preprod.Tenancy.Tests.csproj
+          dotnet build tests/FmcgDms.Preprod.Tenancy.Tests/FmcgDms.Preprod.Tenancy.Tests.csproj -c Release --no-restore
+          dotnet build src/FmcgDms.Preprod.TenantTool/FmcgDms.Preprod.TenantTool.csproj -c Release
+          dotnet build src/FmcgDms.Preprod.Api/FmcgDms.Preprod.Api.csproj -c Release
+          dotnet test tests/FmcgDms.Preprod.Tenancy.Tests/FmcgDms.Preprod.Tenancy.Tests.csproj -c Release --no-build -- --report-trx
+      - name: Create redacted CI-only provenance
+        if: always()
+        shell: bash
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          mkdir -p TestResults
+          printf 'TestRunId=app02b4-unit-%s-%s\nSourceHeadSha=%s\nWorkflowSha=%s\nScope=GITHUB_HOSTED_CI_NOT_PREPROD\nG-B01..05=NOT_VERIFIED\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SOURCE_HEAD" "$GITHUB_SHA" > TestResults/APP-02B4-UNIT.txt
+      - name: Upload unit test evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app02b4-unit-ci-only
+          path: |
+            TestResults/
+            tests/FmcgDms.Preprod.Tenancy.Tests/TestResults/
+          if-no-files-found: warn
+
+  run-tenant-b4-sql:
+    name: rel755c2-app02b4-tenants-doc-ci-b4-run-tenant-b4-sql
+    needs: [classify]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs-only') }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.404'
+      - name: Verify disposable SQL Server LocalDB and pinned SDK
+        id: localdb
+        shell: pwsh
+        env:
+          CI_LOCALDB_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if ((dotnet --version).Trim() -ne '10.0.404') { throw 'SDK mismatch' }
+          ./scripts/Initialize-LocalDb.ps1 -EnginePolicy Win2025LocalDb17
+      - name: Collect redacted LocalDB startup failure diagnostics
+        if: always() && steps.localdb.outcome == 'failure'
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          LAB_E02_BOOTSTRAP: ${{ steps.localdb.outputs.bootstrap }}
+          CI_LOCALDB_BOOTSTRAP_RECEIPT: ${{ steps.localdb.outputs.receipt }}
+          LAB_E02_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/Collect-LocalDbDiagnostics.ps1
+      - name: Build SQL migration, state machine and fault tests
+        shell: pwsh
+        run: |
+          dotnet restore tests/FmcgDms.Preprod.Tenancy.SqlServer.Tests/FmcgDms.Preprod.Tenancy.SqlServer.Tests.csproj
+          dotnet build tests/FmcgDms.Preprod.Tenancy.SqlServer.Tests/FmcgDms.Preprod.Tenancy.SqlServer.Tests.csproj -c Release --no-restore
+      - name: Execute B4 two-tenant SQL migration/retry/isolation/race/quarantine tests
+        shell: pwsh
+        env:
+          APP02B4_SQL_SERVER: '(localdb)\MSSQLLocalDB'
+          APP02B4_TEST_RUN_ID: app02b4-sql-${{ github.run_id }}-${{ github.run_attempt }}
+          APP02B4_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          dotnet test tests/FmcgDms.Preprod.Tenancy.SqlServer.Tests/FmcgDms.Preprod.Tenancy.SqlServer.Tests.csproj -c Release --no-build -- --report-trx
+      - name: Gate redacted source-bound independent SQL readback witness
+        shell: pwsh
+        env:
+          B4_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $files = @(Get-ChildItem -Path . -Recurse -File -Filter 'APP-02B4-SQL-WITNESS.json')
+          if ($files.Count -ne 1) { throw 'Missing/ambiguous B4 SQL witness' }
+          $e = Get-Content -Raw $files[0].FullName | ConvertFrom-Json
+          if ($e.SourceHeadSha -cne $env:B4_SOURCE_HEAD -or
+              $e.ControlSchemaVersion -cne 'B4_20261118_001' -or
+              $e.TenantSchemaVersion -cne 'B4_TENANT_20261118_001' -or
+              $e.PhysicalTenantDatabases -ne 2 -or
+              !$e.DifferentDatabaseIds -or !$e.MakerCheckerDenied -or
+              !$e.LeaseCollisionDenied -or !$e.SameOperationRetry -or
+              !$e.PeerBindingDenied -or !$e.OwnerTransferEnforced -or
+              !$e.OwnerSidMatchesApproved -or !$e.SqlOwnerApprovalImmutable -or
+              !$e.DirectForgedOwnerWitnessDenied -or
+              !$e.ScopedFinalizerAutomation -or !$e.FinalizerDirectPeerDdlDenied -or
+              !$e.FinalizerLeaseCollisionDenied -or
+              !$e.FinalizerStableOperationRetry -or !$e.FinalizerPeerClaimDenied -or
+              !$e.FinalizerStaleCompletionDenied -or !$e.FinalizerRevokeDuringClaimDenied -or
+              !$e.IndependentDbaRetirement -or !$e.FinalizerCredentialUniqueAcrossTenants -or
+              !$e.CrossTenantCrossRoleCredentialReuseDenied -or
+              !$e.RetirementLostAckRecovery -or
+              !$e.FinalizerSelfCompletionDenied -or
+              !$e.FinalizerLoginDisabled -or !$e.FinalizerDbUserRemoved -or
+              !$e.FinalizerImpersonationRevoked -or !$e.FinalizerPostTransferRetakeDenied -or
+              !$e.SqlImpersonatedEndToEndVerifier -or
+              !$e.SqlScopeDenied -or
+              !$e.DdlCreatorDirectReadDenied -or
+              !$e.SuspendedEpochAdvanced -or
+              !$e.ReactivationRaceDenied -or !$e.UnmarkedDatabaseQuarantined -or
+              !$e.DecommissionPreservesSql -or $e.FullPreprodGate -cne 'NOT_VERIFIED') {
+            throw 'APP-02B.4 independent CI SQL witness mismatch'
+          }
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+          Copy-Item $files[0].FullName TestResults/APP-02B4-SQL-WITNESS.json -Force
+          $registryHash=(Get-FileHash src/FmcgDms.Preprod.Tenancy/Migrations/20261118_001_registry_control_plane.sql -Algorithm SHA256).Hash
+          $tenantHash=(Get-FileHash src/FmcgDms.Preprod.Tenancy/Migrations/20261118_001_tenant_marker.sql -Algorithm SHA256).Hash
+          @("SourceHeadSha=$env:B4_SOURCE_HEAD", "WorkflowSha=$env:GITHUB_SHA",
+            "TestRunId=$($e.TestRunId)","RegistryMigrationSha256=$registryHash",
+            "TenantMigrationSha256=$tenantHash","EvidenceClass=GITHUB_HOSTED_WINDOWS_LOCALDB_CI_ONLY",
+            "PhysicalPreprodVerification=NOT_VERIFIED") |
+            Set-Content TestResults/APP-02B4-SQL-PROVENANCE.txt -Encoding utf8
+      - name: Upload redacted disposable LocalDB evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app02b4-sql-localdb-ci-only
+          path: |
+            TestResults/APP-02B4-SQL-WITNESS.json
+            TestResults/APP-02B4-SQL-PROVENANCE.txt
+            tests/FmcgDms.Preprod.Tenancy.SqlServer.Tests/TestResults/
+            TestResults/LocalDbBootstrap/
+            TestResults/LAB-E02/
+          if-no-files-found: warn
+
+  tenant-b4-unit:
+    name: rel755c2-app02b4-tenants-tenant-b4-unit
+    needs: [classify, run-tenant-b4-unit, run-tenant-b4-sql]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout the tested integration tree
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify exact companion classification and job outcomes
+        env:
+          DOC_CI_COMPANION: app02b4-tenants.yml
+          DOC_CI_NEEDS_JSON: ${{ toJSON(needs) }}
+          APP00A_EVENT_NAME: ${{ github.event_name }}
+          APP00A_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          APP00A_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          APP00A_WORKFLOW_SHA: ${{ github.sha }}
+        run: python3 -B tools/verify_doc_ci_companions.py
+
+  tenant-b4-sql:
+    name: rel755c2-app02b4-tenants-tenant-b4-sql
+    needs: [classify, run-tenant-b4-unit, run-tenant-b4-sql]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout the tested integration tree
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify exact companion classification and job outcomes
+        env:
+          DOC_CI_COMPANION: app02b4-tenants.yml
+          DOC_CI_NEEDS_JSON: ${{ toJSON(needs) }}
+          APP00A_EVENT_NAME: ${{ github.event_name }}
+          APP00A_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          APP00A_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          APP00A_WORKFLOW_SHA: ${{ github.sha }}
+        run: python3 -B tools/verify_doc_ci_companions.py
