@@ -9,7 +9,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Rel755B6-NativeIo.ps1')
 
 if (!(Test-LocalDbHostedWindows) -or $env:GITHUB_REPOSITORY -cne 'chung6a8m/fmcg-distribution-dotnet' -or
-    $env:GITHUB_EVENT_NAME -cne 'pull_request' -or $env:GITHUB_BASE_REF -cne 'test/rel755b6-etw-path-alias' -or
+    $env:GITHUB_EVENT_NAME -cne 'pull_request' -or $env:GITHUB_BASE_REF -cne 'test/rel755b5-etw-path-alias' -or
     $env:GITHUB_HEAD_REF -cne 'test/rel755b6-prelog-io' -or
     $env:REL755B6_EXPERIMENT -cne 'DISPOSABLE_HOSTED_VM_ONLY' -or
     $env:REL755B6_PARENT_SHA -cne '0a6d2c41ad9ae9990ea8ac53e7aa54b346e216db' -or

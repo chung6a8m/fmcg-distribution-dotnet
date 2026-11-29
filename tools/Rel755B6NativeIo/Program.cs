@@ -241,7 +241,7 @@ internal static partial class Program
         if (!OperatingSystem.IsWindows() || Env("GITHUB_ACTIONS")!="true" || Env("RUNNER_ENVIRONMENT")!="github-hosted" ||
             Env("GITHUB_REPOSITORY")!="chung6a8m/fmcg-distribution-dotnet" || Env("GITHUB_EVENT_NAME")!="pull_request" ||
             Env("GITHUB_JOB")!="sample" || Env("GITHUB_HEAD_REF")!="test/rel755b6-prelog-io" ||
-            Env("GITHUB_BASE_REF")!="test/rel755b6-etw-path-alias" ||
+            Env("GITHUB_BASE_REF")!="test/rel755b5-etw-path-alias" ||
             Env("PR_BASE_SHA")!="0a6d2c41ad9ae9990ea8ac53e7aa54b346e216db" ||
             Env("REL755B6_EXPERIMENT")!="DISPOSABLE_HOSTED_VM_ONLY" ||
             !Regex.IsMatch(nonce,"^[a-f0-9]{32}$") || arm is not ("control" or "instance-mount") ||

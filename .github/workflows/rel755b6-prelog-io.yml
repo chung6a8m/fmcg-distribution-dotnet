@@ -1,9 +1,9 @@
 name: REL-75.5B.6 Pre-log startup and unfiltered I/O (non-gating)
 on:
   pull_request:
-    branches: ['test/rel755b6-etw-path-alias']
+    branches: ['test/rel755b5-etw-path-alias']
     paths:
-      - '.github/workflows/rel755b6-etw-alias.yml'
+      - '.github/workflows/rel755b6-prelog-io.yml'
       - 'scripts/Invoke-Rel755B6InstanceRoute.ps1'
       - 'scripts/Rel755B6-NativeIo.ps1'
       - 'scripts/rel755b6_instance_route.py'
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.REL75_SOURCE_SHA }}
-          fetch-depth: 3
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
