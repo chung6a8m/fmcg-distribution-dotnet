@@ -1,0 +1,134 @@
+name: REL-75.5B.5 ETW path alias and File IO coverage (non-gating)
+on:
+  pull_request:
+    branches: ['test/rel755b4-native-file-io']
+    paths:
+      - '.github/workflows/rel755b5-etw-alias.yml'
+      - 'scripts/Invoke-Rel755B5InstanceRoute.ps1'
+      - 'scripts/Rel755B5-NativeIo.ps1'
+      - 'scripts/rel755b5_instance_route.py'
+      - 'tests/ci/test_rel755b5_instance_route.py'
+      - 'tests/ci/Test-Rel755B5NativeIo.ps1'
+      - 'tools/Rel755B5NativeIo/**'
+permissions:
+  contents: read
+env:
+  REL75_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+  REL755B5_PARENT_SHA: 6c44cc32e61963687597921506d3c43a8a8e9313
+  PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Freeze original collector and prove experiment-only source scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$PR_BASE_SHA" = "$REL755B5_PARENT_SHA"
+          test "$GITHUB_HEAD_REF" = test/rel755b5-etw-path-alias
+          test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+          test "$(git rev-parse HEAD^^)" = "$REL755B5_PARENT_SHA"
+          test "$(git rev-parse HEAD^)" = "e7d1385a3e809c1707b5767644a60badbf1b0ff7"
+          expected="$(printf '%s\n' .github/workflows/rel755b5-etw-alias.yml docs/roadmap/rel755b5-etw-path-alias.md scripts/Invoke-Rel755B5InstanceRoute.ps1 scripts/Rel755B5-NativeIo.ps1 scripts/rel755b5_instance_route.py tests/ci/Test-Rel755B5NativeIo.ps1 tests/ci/test_rel755b5_instance_route.py tools/Rel755B5NativeIo/Program.cs tools/Rel755B5NativeIo/Rel755B5NativeIo.csproj)"
+          test "$(git diff --name-only "$REL755B5_PARENT_SHA" HEAD | sort)" = "$expected"
+      - name: Verify original and new matrix contracts
+        run: |
+          python -m unittest discover -s tests/ci -p 'test_rel75*localdb_matrix.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755b3_instance_route.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755b4_instance_route.py' -v
+          python -m unittest discover -s tests/ci -p 'test_rel755b5_instance_route.py' -v
+      - name: Native guard regression and syntax checks
+        shell: pwsh
+        run: |
+          ./tests/ci/Test-Rel75LocalDbMatrix.ps1
+          ./tests/ci/Test-Rel755ReadOnlyEvidence.ps1
+          $tokens=$null; $errors=$null
+          [void][Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/Invoke-Rel755B5InstanceRoute.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'REL755B5 parse failed.' }
+          $tokens=$null; $errors=$null
+          [void][Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/Rel755B5-NativeIo.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'REL755B5 helper parse failed.' }
+          ./tests/ci/Test-Rel755B4NativeIo.ps1
+          ./tests/ci/Test-Rel755B5NativeIo.ps1
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Compile isolated ETW collector and test correlation
+        run: |
+          dotnet build tools/Rel755B5NativeIo/Rel755B5NativeIo.csproj -c Release
+          dotnet tools/Rel755B5NativeIo/bin/Release/net10.0/Rel755B5NativeIo.dll --selftest
+  sample:
+    needs: plan
+    name: Route (${{ matrix.arm }} / ${{ matrix.iteration }})
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        arm: [control, instance-mount]
+        iteration: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Build isolated native collector before cold setup
+        run: dotnet build tools/Rel755B5NativeIo/Rel755B5NativeIo.csproj -c Release
+      - name: One cold observation with assigned instance route
+        shell: pwsh
+        env:
+          REL755B5_EXPERIMENT: DISPOSABLE_HOSTED_VM_ONLY
+          REL755B5_ARM: ${{ matrix.arm }}
+          REL755B5_ITERATION: ${{ matrix.iteration }}
+        run: ./scripts/Invoke-Rel755B5InstanceRoute.ps1 -ExperimentArm $env:REL755B5_ARM -ExperimentIteration ([int]$env:REL755B5_ITERATION)
+      - name: Retain original negative or positive observation
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755b5-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arm }}-${{ matrix.iteration }}
+          path: |
+            TestResults/REL755B5/route.json
+            TestResults/REL755B5/bootstrap.json
+          if-no-files-found: error
+          retention-days: 30
+  summarize:
+    needs: [plan,sample]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REL75_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "$REL75_SOURCE_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rel755b5-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: TestResults/REL755B5-Summary/inputs
+      - name: Aggregate exact-attempt feasibility evidence
+        if: always()
+        run: python scripts/rel755b5_instance_route.py --root TestResults/REL755B5-Summary/inputs --output TestResults/REL755B5-Summary/summary.json
+      - name: Retain experiment summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rel755b5-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/REL755B5-Summary/summary.json
+          if-no-files-found: error
+          retention-days: 30
