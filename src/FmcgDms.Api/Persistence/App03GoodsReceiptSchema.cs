@@ -13,6 +13,8 @@ public sealed class App03GoodsReceiptSchema : Migration
     public override void Up()
     {
         Execute.Sql("""
+            ALTER TABLE dbo.BusinessSourceLine ADD CONSTRAINT UQ_BusinessSourceLine_ReceiptIdentity
+                UNIQUE (TenantId,Id,BusinessSourceId,LineNumber,SkuId,BaseQuantity,Amount);
             ALTER TABLE dbo.F03Lot ADD CONSTRAINT UQ_F03Lot_TenantSkuId UNIQUE (TenantId,SkuId,Id);
             CREATE TABLE dbo.App03GoodsReceipt (
                 TenantId nvarchar(64) NOT NULL,

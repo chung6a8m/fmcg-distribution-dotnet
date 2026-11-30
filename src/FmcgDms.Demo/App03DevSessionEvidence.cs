@@ -383,16 +383,16 @@ internal static class App03DevSessionEvidence
             var invalidReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-INVALID",
                 Lines = [receipt.Lines![0], receipt.Lines[1]! with { Quantity = "0" }] };
             await Expect(active, receiptApi + "/post", HttpStatusCode.UnprocessableEntity, invalidReceipt, active.ReceiverToken);
-            Ensure(beforeReceipt.SequenceEqual(await DevF01Evidence.Capture(run, receiptTables)),
-                "Invalid second line left business effects.");
+            var afterInvalidReceipt = await DevF01Evidence.Capture(run, receiptTables);
+            Ensure(beforeReceipt.SequenceEqual(afterInvalidReceipt), "Invalid second line left business effects.");
             await Expect(active, receiptApi + "/post", HttpStatusCode.Forbidden, receipt, active.FinanceToken);
             await Expect(active, receiptApi + "/post", HttpStatusCode.UnprocessableEntity,
                 receipt with { CommandId = Guid.NewGuid(), WarehouseId = warehouseId }, active.ReceiverToken);
             await Expect(active, receiptApi + "/post", HttpStatusCode.UnprocessableEntity,
                 receipt with { CommandId = Guid.NewGuid(), WarehouseId = warehouse.Id, Lines = [new(expectedSku.Id, "1", "GR-NOT-READY", "2026-11-30", "1000")] },
                 active.ReceiverToken);
-            Ensure(beforeReceipt.SequenceEqual(await DevF01Evidence.Capture(run, receiptTables)),
-                "Unauthorized or unready receipt left business effects.");
+            var afterDeniedReceipt = await DevF01Evidence.Capture(run, receiptTables);
+            Ensure(beforeReceipt.SequenceEqual(afterDeniedReceipt), "Unauthorized or unready receipt left business effects.");
             var appliedReceipt = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", receipt);
             Ensure(appliedReceipt.Code == "APPLIED" && appliedReceipt.Id.HasValue && !appliedReceipt.Replayed, "Receipt was not applied.");
             var receiptHash = Convert.ToHexString(App03ReceiptPayload.Hash(Tenant, "c1-dev-sales", receipt));

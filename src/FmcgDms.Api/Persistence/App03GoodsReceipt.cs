@@ -13,21 +13,21 @@ public sealed record App03ReceiptInput(Guid CommandId, Guid WarehouseId, string?
     bool Confirmed, App03ReceiptLineInput?[]? Lines);
 public sealed record App03ReceiptOutcome(int HttpStatus, string Code, Guid? Id = null, bool Replayed = false);
 public sealed record App03ReceiptPair(Guid WarehouseId, string WarehouseCode, Guid SkuId, string SkuCode, string SkuName,
-    string BaseUom, [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Step,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Quantity,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Value,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Allocated);
+    string BaseUom, [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Step,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Quantity,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Value,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Allocated);
 public sealed record App03ReceiptCatalog(DateTime BusinessDate, DateTime AsOf, IReadOnlyList<App03ReceiptPair> Pairs);
 public sealed record App03ReceiptHeader(Guid Id, string SourceNumber, string ActorId, Guid WarehouseId, string WarehouseCode,
     DateTime BusinessDate, string? Note, DateTime OccurredAtUtc,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Value, int LineCount);
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Value, int LineCount);
 public sealed record App03ReceiptLine(Guid SourceLineId, int LineNumber, Guid SkuId, string SkuCode, string BaseUom,
     string LotCode, DateTime Expiry,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Quantity,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal UnitCost,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Amount,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal CurrentQuantity,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal CurrentValue);
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Quantity,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal UnitCost,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Amount,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal CurrentQuantity,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal CurrentValue);
 public sealed record App03ReceiptDetail(App03ReceiptHeader Header, IReadOnlyList<App03ReceiptLine> Lines, DateTime AsOf);
 
 public static class App03ReceiptPayload
@@ -76,7 +76,7 @@ internal sealed partial class App02c1Service
         JOIN dbo.StockPool p ON p.TenantId=b.TenantId AND p.StockLocationId=b.StockLocationId AND p.SkuId=b.SkuId
         JOIN dbo.StockLocation l ON l.TenantId=b.TenantId AND l.Id=b.StockLocationId
         JOIN dbo.Sku k ON k.TenantId=b.TenantId AND k.Id=b.SkuId
-        JOIN dbo.F03Unit u ON u.TenantId=k.TenantId AND u.SkuId=k.Id AND u.UomCode=k.BaseUom AND u.Factor=1
+        JOIN dbo.F03Unit u ON u.TenantId=k.TenantId AND u.SkuId=k.Id AND u.UomCode=k.BaseUom COLLATE Latin1_General_100_BIN2 AND u.Factor=1
         WHERE b.TenantId=@Tenant AND l.Kind='WAREHOUSE' AND l.IsActive=1 AND k.IsActive=1
             AND p.OnHandBaseQuantity=b.OnHandBaseQuantity
             AND EXISTS (SELECT 1 FROM dbo.F03LotOpening o JOIN dbo.F03Lot f

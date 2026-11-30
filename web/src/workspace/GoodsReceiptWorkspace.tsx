@@ -130,7 +130,7 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
       const applied = o.httpStatus === 200 && o.code === 'APPLIED' && typeof o.id === 'string' && uuid.test(o.id)
       const rejected = o.httpStatus === 409 && ['SOURCE_ALREADY_USED', 'COMMAND_PAYLOAD_CONFLICT'].includes(o.code)
         || o.httpStatus === 422 && Object.hasOwn(messages, o.code)
-      if (!lookup && o.httpStatus !== response.status || !applied && !rejected) throw new Error('Unknown outcome')
+      if ((!lookup && o.httpStatus !== response.status) || (!applied && !rejected)) throw new Error('Unknown outcome')
       forgetPending(key, command.commandId); setPending(null)
       if (applied) {
         setFields(empty()); setSelected(o.id!); setFilter(command.sourceNumber.trim().toUpperCase())
@@ -207,7 +207,7 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
         <Button type="button" disabled={disabled || fields.lines.length >= 100} onClick={() => patch({ lines: [...fields.lines, newLine()] })}>Thêm dòng</Button>
         <p>Tổng dự kiến: <strong>{total === null ? '—' : vnd(total)}</strong> · máy chủ tính lại khi ghi</p>
         <label><input type="checkbox" disabled={disabled} checked={fields.confirmed}
-          onChange={e => setFields(f => ({ ...f, confirmed: e.currentTarget.checked }))} /> Đã kiểm đếm và thực nhận</label>
+          onChange={e => { const confirmed = e.currentTarget.checked; setFields(f => ({ ...f, confirmed })) }} /> Đã kiểm đếm và thực nhận</label>
         <div className="button-row">
           <Button type="submit" variant="primary" disabled={disabled || !valid || !fields.confirmed}>Ghi phiếu nhập</Button>
           <Button type="button" disabled={disabled} onClick={() => { setFields(empty()); setError(''); setFeedback('') }}>Nhập mới</Button>

@@ -65,6 +65,7 @@ internal static class App03WorkspaceRoutes
                     ?? adjustment?.SessionId ?? refund?.SessionId ?? owner ?? app.Configuration["App02D4:Nonce"],
                 Sales = orders?.Sales ?? false,
                 Warehouse = orders?.Warehouse ?? false,
+                GoodsReceipt = connections.UsesApp03BusinessDay && orders?.Warehouse == true,
                 FieldB = field,
                 HandoffRoles = handoff?.Roles ?? [],
                 AdvanceRole = advance?.Role,

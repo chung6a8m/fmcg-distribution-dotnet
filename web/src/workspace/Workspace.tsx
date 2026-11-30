@@ -38,6 +38,7 @@ const tokenKey = 'app03.workspace.token.v1'
 const lastIdentityKey = 'app03.workspace.identity.v1'
 const guid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 type Access = Identity & {
+  goodsReceipt?: boolean
   handoffRoles?: HandoffRole[]; advanceRole?: AdvanceRole | null; giftRole?: GiftRole | null
   adjustmentRole?: 'finance' | 'case_checker' | null
   refundRole?: 'finance' | 'cashier' | 'case_checker' | null
@@ -58,7 +59,7 @@ const routes = [
   { id: 'warehouses', label: 'Danh mục kho', group: 'Danh mục', show: (a: Access) => a.warehouse },
   { id: 'orders', label: 'Đơn A và giữ hàng', group: 'Bán hàng', show: (a: Access) => a.sales || a.warehouse },
   { id: 'ar', label: 'Báo cáo AR', group: 'Bán hàng', show: (a: Access) => a.sales },
-  { id: 'goods-receipts', label: 'Nhập hàng', group: 'Kho', show: (a: Access) => a.warehouse },
+  { id: 'goods-receipts', label: 'Nhập hàng', group: 'Kho', show: (a: Access) => a.goodsReceipt === true },
   { id: 'load', label: 'Nạp hàng lên xe', group: 'Kho', show: (a: Access) => a.warehouse },
   { id: 'b-stock', label: 'Quota và nạp hàng B', group: 'Kho', show: (a: Access) => !!a.fieldB && a.warehouse },
   { id: 'field', label: 'Chuyến và công việc', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
