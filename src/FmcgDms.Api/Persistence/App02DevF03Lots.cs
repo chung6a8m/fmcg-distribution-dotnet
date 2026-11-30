@@ -6,7 +6,7 @@ namespace FmcgDms.Api.Persistence;
 
 public sealed record F03UnitView(Guid SkuId, string UomCode, decimal Factor, decimal Step);
 public sealed record F03LotView(string Code, DateTime ExpiresOn,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Quantity);
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Quantity);
 
 public sealed partial class App01a2CommandService
 {
@@ -60,7 +60,7 @@ public sealed partial class App01a2CommandService
             """, new { Tenant = tenant, Id = id }, tx, ct));
 
     private static async Task<IReadOnlyList<F03Pick>> PlanLotHold(SqlConnection db, SqlTransaction tx,
-        string tenant, Guid orderLine, Guid sku, Guid location, decimal quantity, bool returns, CancellationToken ct, bool successor = false)
+        string tenant, Guid orderLine, Guid sku, Guid location, decimal quantity, bool returns, CancellationToken ct, bool successor = false, bool inbound = false)
     {
         await App02a3Sql.Lock(db, tx, $"DEVF03:RESERVE:{sku:N}:{location:N}", ct);
         decimal? step = await db.QuerySingleOrDefaultAsync<decimal?>(Sql("""
@@ -76,7 +76,7 @@ public sealed partial class App01a2CommandService
             """ : "SELECT 0 AS Quantity";
         var eligible = await db.QueryAsync<F03Pick>(Sql($"""
             SELECT o.LotId,o.Quantity+released.Quantity+closed.Quantity-used.Quantity AS Quantity
-            FROM dbo.F03LotOpening o
+            FROM dbo.{(inbound ? "App03LotReceiptBasis" : "F03LotOpening")} o
             JOIN dbo.F03Lot l ON l.TenantId=o.TenantId AND l.Id=o.LotId
             JOIN dbo.StockLocation loc ON loc.TenantId=o.TenantId AND loc.Id=o.LocationId
             CROSS APPLY (

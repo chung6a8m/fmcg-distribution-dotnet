@@ -211,6 +211,10 @@ internal sealed class App03DevSession
             UsesFinance = false;
             if (await File.ReadAllTextAsync(ClockPath) != metadata.ClockUtc.ToString("O"))
                 throw new InvalidOperationException("APP-03 session clock does not match its manifest.");
+            // Legacy APP-03.1a sessions also require additive profile migrations.
+            // VerifyBindings has checked both owned nonce-bound databases; do not reseed or advance their clock.
+            foreach (string tenant in DemoRun.Tenants)
+                ScratchMigrator.MigrateApp03A1(RunId.Connection(tenant), tenant, RunId.Id, LogLevel.Warning);
         }
         else
         {

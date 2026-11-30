@@ -10,6 +10,7 @@ internal static class App03WorkspaceRoutes
         var routes = app.MapGroup("/api/synthetic/app03");
         App03SkuRoutes.Map(routes);
         App03WarehouseRoutes.Map(routes);
+        App03GoodsReceiptRoutes.Map(routes);
         if (finance)
             routes.MapGet("/owner-overview", async (HttpContext context, Tenancy.TenantConnections connections, CancellationToken ct) =>
             {
@@ -64,6 +65,7 @@ internal static class App03WorkspaceRoutes
                     ?? adjustment?.SessionId ?? refund?.SessionId ?? owner ?? app.Configuration["App02D4:Nonce"],
                 Sales = orders?.Sales ?? false,
                 Warehouse = orders?.Warehouse ?? false,
+                GoodsReceipt = connections.UsesApp03BusinessDay && orders?.Warehouse == true,
                 FieldB = field,
                 HandoffRoles = handoff?.Roles ?? [],
                 AdvanceRole = advance?.Role,

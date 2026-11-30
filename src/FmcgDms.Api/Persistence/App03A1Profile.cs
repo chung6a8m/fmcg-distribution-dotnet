@@ -80,6 +80,12 @@ public static class App03A1Profile
             RequireSchema(state, complete: true, field: connections.UsesApp03Field, settlement: connections.UsesApp03Settlement,
                 finance: connections.UsesApp03Finance, closeReadiness: connections.UsesApp05CloseReadiness,
                 tripClosure: connections.UsesApp05TripClosure, successor: connections.UsesApp05Successor);
+            if (!await db.ExecuteScalarAsync<bool>(new CommandDefinition("""
+                SELECT CONVERT(bit,CASE WHEN OBJECT_ID(N'dbo.App03GoodsReceipt',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.App03GoodsReceiptLine',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.App03LotReceiptBasis',N'V') IS NOT NULL THEN 1 ELSE 0 END);
+                """, cancellationToken: ct)))
+                throw new InvalidOperationException("APP-03 requires the complete goods receipt schema in both tenants.");
             if (connections.UsesApp03Settlement) await VerifySettlementSchema(db, ct);
             if (connections.UsesApp03Finance && !await db.ExecuteScalarAsync<bool>(new CommandDefinition("""
                 SELECT CONVERT(bit, CASE WHEN OBJECT_ID(N'd4app.FinanceQueueProvenance',N'V') IS NOT NULL
@@ -188,6 +194,7 @@ public static class App03A1Profile
             yield return (SuccessorName, App05ARemainderClosureSchema.Version);
             yield return (SuccessorName, App05ARemainderApprovalSchema.Version);
         }
+        yield return (App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version);
     }
 
     internal static Task<SchemaState> ReadSchema(SqlConnection db, string nonce, CancellationToken ct = default) =>
@@ -219,9 +226,14 @@ public static class App03A1Profile
         bool finance = false, bool closeReadiness = false, bool tripClosure = false, bool successor = false)
     {
         var installed = state.FeatureVersions.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse).ToHashSet();
-        var versions = MigrationSteps(field, settlement, finance, closeReadiness, tripClosure, successor);
-        if (!state.Owned || !state.HasBase || (field && !state.HasD1D2) || (complete && !state.HasFeatureTables) ||
-            !installed.SetEquals((complete ? versions : versions.Take(installed.Count)).Select(f => f.Version)))
+        var versions = MigrationSteps(field, settlement, finance, closeReadiness, tripClosure, successor).ToArray();
+        // Receipt is an independent additive sidecar; an older APP-03 profile can
+        // already have it when it upgrades to Field/Finance/Successor.
+        bool receiptInstalled = installed.Remove(App03GoodsReceiptSchema.Version);
+        var predecessor = versions.Where(v => v.Version != App03GoodsReceiptSchema.Version).ToArray();
+        if (!state.Owned || !state.HasBase || (field && !state.HasD1D2) || (complete && (!state.HasFeatureTables || !receiptInstalled)) ||
+            (receiptInstalled && !Features.All(f => installed.Contains(f.Version))) ||
+            !installed.SetEquals((complete ? predecessor : predecessor.Take(installed.Count)).Select(f => f.Version)))
             throw new InvalidOperationException(complete
                 ? $"{Name} requires its complete schema in both owned tenant databases."
                 : $"{Name} migration requires an owned C.5 scratch baseline with a supported DEV-F migration history.");
