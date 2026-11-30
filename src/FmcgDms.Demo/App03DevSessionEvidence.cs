@@ -17,13 +17,14 @@ internal static class App03DevSessionEvidence
     private const string C3 = "/api/synthetic/app02c3";
     private const string C4 = "/api/synthetic/app02c4";
     private const string Tenant = "tenant-a";
+    private const string SkuCatalog = "/api/synthetic/app03/skus";
     private static readonly string[] Tables =
     [
         "AOrder", "AOrderLine", "AConfirmedLineSnapshot", "TripManifestLine", "SaleDelivery",
         "ReceivableOpenItem", "PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
         "C2CommercialPolicy", "F04PricePlan", "F04DeliveryPricing", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "C1Command", "App02ActorRoleGrant", "F03LotOpening", "F03LotIssue", "F04PriceLine",
-        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft"
+        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku"
     ];
 
     internal static async Task Run(string root, string source)
@@ -51,6 +52,27 @@ internal static class App03DevSessionEvidence
             var master = await Read<C1Detail>(active, C1 + $"/customers/{customer.Id}");
             var registered = master.RegisteredShipTos.Single();
             Ensure(master.Outlets.Single().Id == registered.OutletId, "The seeded ship-to is not linked to its outlet.");
+            // Create real master data, never seed the expected result directly into SQL.
+            var skuCommand = new App03SkuCreate(Guid.NewGuid(), " sku-lifecycle-01 ", " Nước uống   mẫu ", "Chai");
+            var createdSku = await Read<C1Outcome>(active, SkuCatalog + "/create", skuCommand);
+            Ensure(createdSku.Id is Guid && createdSku.Code == "APPLIED" && !createdSku.Replayed,
+                "SKU create did not apply.");
+            var expectedSku = new App03Sku(createdSku.Id!.Value, "SKU-LIFECYCLE-01", "Nước uống mẫu", "Chai", false);
+            Ensure((await Read<App03Sku[]>(active, SkuCatalog)).Single(row => row.Id == expectedSku.Id) == expectedSku,
+                "SKU catalog did not read the persisted normalized fields.");
+            await Expect(active, SkuCatalog + "/create", HttpStatusCode.Conflict,
+                skuCommand with { CommandId = Guid.NewGuid(), Code = "SKU-LIFECYCLE-01" });
+            await Expect(active, SkuCatalog + "/create", HttpStatusCode.BadRequest,
+                skuCommand with { CommandId = Guid.NewGuid(), Name = " " });
+            await Expect(active, SkuCatalog + "/create", HttpStatusCode.Conflict, skuCommand with { Name = "Different" });
+            await Expect(active, SkuCatalog, HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            await Expect(active, SkuCatalog + "/create", HttpStatusCode.Forbidden, skuCommand, active.ReceiverToken);
+            var skuOutcomeUrl = SkuCatalog + $"/commands/{skuCommand.CommandId}";
+            await Expect(active, skuOutcomeUrl, HttpStatusCode.NotFound, token: active.PeerToken);
+            Ensure(!(await Read<App03Sku[]>(active, SkuCatalog, token: active.PeerToken)).Any(row => row.Code == expectedSku.Code),
+                "SKU leaked to peer tenant.");
+            Ensure(!(await Read<C2Catalog>(active, C2 + "/catalog")).Skus.Any(row => row.Id == expectedSku.Id),
+                "An unactivated SKU is offered for sales.");
             var (orderId, delivery) = await LoadOrder(trip.Id);
 
             // The transport observes completion, then discards the response before the caller learns the source ID.
@@ -58,6 +80,15 @@ internal static class App03DevSessionEvidence
                 Ensure(droppedAck.StatusCode == HttpStatusCode.OK, "Delivery did not commit at the lost ACK checkpoint.");
 
             await using var db = new SqlConnection(run.Connection(Tenant));
+            var skuSql = await db.QuerySingleAsync<App03Sku>(new CommandDefinition("""
+                SELECT Id,Code,Name,BaseUom,IsActive FROM dbo.Sku WHERE TenantId=@Tenant AND Code=@Code
+                """, new { Tenant, expectedSku.Code }, cancellationToken: ct));
+            Ensure(skuSql == expectedSku, "Independent SKU SQL row differs from the expected fields.");
+            await using (var peerDb = new SqlConnection(run.Connection("tenant-b")))
+                Ensure(await peerDb.ExecuteScalarAsync<int>(new CommandDefinition("""
+                    SELECT COUNT(*) FROM dbo.Sku WHERE Code=@Code OR Id=@Id
+                    """, new { expectedSku.Code, expectedSku.Id }, cancellationToken: ct)) == 0,
+                    "Peer SQL contains the new SKU.");
             var before = await ReadDelivery(db);
             Ensure(before.OrderId == orderId && before.Outstanding == expectedAr && before.Cost == expectedCost
                 && before.Quantity == 2 && before.Lot == "RET-ORIGIN", "Unexpected original sale/AR/lot.");
@@ -99,6 +130,12 @@ internal static class App03DevSessionEvidence
             var identity = await Read<C1Identity>(active, C1 + "/session");
             Ensure(identity.SessionId == run.Id && identity.TenantId == Tenant && identity.ActorId == "c1-dev-sales",
                 "Resume changed the run, actor or binding.");
+            var skuAfterResume = (await Read<App03Sku[]>(active, SkuCatalog)).Single(row => row.Id == expectedSku.Id);
+            var skuRecovered = await Read<C1Outcome>(active, skuOutcomeUrl);
+            var skuReplayed = await Read<C1Outcome>(active, SkuCatalog + "/create", skuCommand);
+            Ensure(skuAfterResume == expectedSku && skuRecovered.Id == expectedSku.Id && skuRecovered.Replayed
+                && skuReplayed.Id == expectedSku.Id && skuReplayed.Replayed,
+                "SKU row or original command changed after Stop/Resume.");
             var outcomeUrl = C4 + $"/trips/{trip.Id}/commands/{delivery.CommandId}";
             var recovered = await Read<JsonElement>(active, outcomeUrl);
             var replayed = await Post(C4 + "/deliver", delivery);
@@ -189,6 +226,9 @@ internal static class App03DevSessionEvidence
             var revokedSnapshot = await DevF01Evidence.Capture(run, Tables);
             active = await Open("Resume");
             await Expect(active, C1 + "/customers", HttpStatusCode.Forbidden);
+            await Expect(active, SkuCatalog, HttpStatusCode.Forbidden);
+            await Expect(active, skuOutcomeUrl, HttpStatusCode.Forbidden);
+            await Expect(active, SkuCatalog + "/create", HttpStatusCode.Forbidden, skuCommand);
             await Expect(active, outcomeUrl, HttpStatusCode.Forbidden);
             await Expect(active, C4 + "/deliver", HttpStatusCode.Forbidden, delivery);
             await Expect(active, C1 + "/customers/save", HttpStatusCode.Forbidden,
@@ -229,6 +269,8 @@ internal static class App03DevSessionEvidence
             {
                 status = "PASS", source, runId = run.Id, foreignRunId = foreign.Id, webOrigin, original = before,
                 expectedAr, expectedCost, recovered, replayed, ar, orderStatus = order.Status,
+                sku = new { expected = expectedSku, sql = skuSql, afterResume = skuAfterResume,
+                    commandId = skuCommand.CommandId, recovered = skuRecovered, replayed = skuReplayed, peerRows = 0 },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
                 verified = new[] { "Stop and Resume at the same browser origin", "startup failure preserves rows", "old credential rejected",
