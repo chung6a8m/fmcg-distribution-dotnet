@@ -41,13 +41,14 @@ public sealed partial class App01a2CommandService
     }
 
     private string C2SaleSkuFilter =>
-        (connections.UsesApp03Settlement ? "AND " + App03FieldB.NonGiftSku : "") +
-        (connections.UsesApp03BusinessDay ? $"""
+        (connections.UsesApp03Settlement ? "AND " + App03FieldB.NonGiftSku : "") + C2ReadySkuFilter;
+
+    private string C2ReadySkuFilter => connections.UsesApp03BusinessDay ? $"""
              AND (NOT EXISTS (SELECT 1 FROM dbo.App03ReceiptReadiness rr
                  WHERE rr.TenantId=k.TenantId AND rr.SkuId=k.Id)
                 OR EXISTS (SELECT 1 FROM ({App03SalesReadinessSql.CommittedStockPairs}) ready
                     WHERE ready.TenantId=k.TenantId AND ready.SkuId=k.Id))
-            """ : "");
+            """ : "";
 
     private string C2SaleWarehouseFilter => connections.UsesApp03BusinessDay ? $"""
             AND (NOT EXISTS (SELECT 1 FROM dbo.App03ReceiptReadiness rr

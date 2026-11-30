@@ -423,13 +423,14 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
         var saleCatalog = await Http(host, "/api/synthetic/app02c2/catalog");
         bool saleSkuAdmitted = saleCatalog.GetProperty("skus").EnumerateArray().Any(x => Id(x) == forged.Sku);
         bool saleWarehouseAdmitted = saleCatalog.GetProperty("warehouses").EnumerateArray().Any(x => Id(x) == forged.Warehouse);
+        bool saleUnitAdmitted = saleCatalog.GetProperty("units").EnumerateArray().Any(x => x.GetProperty("skuId").GetGuid() == forged.Sku);
         bool receiptAdmitted = (await Http(host, Goods + "/catalog", warehouse: true)).GetProperty("pairs").EnumerateArray()
             .Any(x => x.GetProperty("skuId").GetGuid() == forged.Sku && x.GetProperty("warehouseId").GetGuid() == forged.Warehouse);
-        Require(!saleSkuAdmitted && !saleWarehouseAdmitted && !receiptAdmitted, "Forged transition escaped a catalog fence.");
+        Require(!saleSkuAdmitted && !saleWarehouseAdmitted && !saleUnitAdmitted && !receiptAdmitted, "Forged transition escaped a catalog fence.");
         var forgedAfter = await Capture(includeSalesReadiness: true);
         Require(JsonElement.DeepEquals(forgedBefore, forgedAfter), "Lineage catalog reads mutated domain facts.");
         cases.Add(new { name = "LINEAGE", expectedReason = "PROMOTED_PAIR_INVALID", valid = forgedControl, row = forgedRow,
-            forgedId, saleSkuAdmitted, saleWarehouseAdmitted, receiptAdmitted, before = forgedBefore, after = forgedAfter });
+            forgedId, saleSkuAdmitted, saleWarehouseAdmitted, saleUnitAdmitted, receiptAdmitted, before = forgedBefore, after = forgedAfter });
         await Save("sales-readiness-negatives.json", new { status = "PASS", source, priorSource = PriorSha, runId,
             workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"), cases });
