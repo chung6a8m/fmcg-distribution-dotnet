@@ -53,6 +53,8 @@ internal static class D2PeerHttpTrace
         }
 
         string id = parsed.ToString("N");
+        using var delivery = Rel755c9ResponseTrace.TryBegin(context, id, route, write);
+        if (delivery is not null) write = delivery.Write;
         long start = Stopwatch.GetTimestamp();
         Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "start",
             apiPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow });

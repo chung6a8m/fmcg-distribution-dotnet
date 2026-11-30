@@ -1,6 +1,8 @@
 // Fixed synthetic route labels and canonical correlation IDs only.
 // Never log request URLs, credentials, payloads, socket addresses or exception messages.
 
+import { deliveryMode, observeProxyDelivery } from './rel755c9-response.mjs'
+
 const header = 'x-fmcg-d2-peer-witness'
 const posts = new Map([
   ['/api/synthetic/app02d2/sales','D2_POST'],
@@ -44,10 +46,17 @@ export function resumeProxyPort(args) {
 export function resumeProxyWitness(enabled, write = console.log) {
   const c7 = process.env.FMCG_REL755C7_MODE === 'sync' || process.env.FMCG_REL755C7_MODE === 'deferred'
   const timings = new WeakMap()
+  const c9 = deliveryMode()
+  const delivery = new WeakMap()
   const marker = (req, phase, status, errorCode) => {
     if (!enabled) return
     const identity = resumeIdentity(req)
     if (!identity) return
+    const observation = delivery.get(req)
+    observation?.mark('event-' + phase)
+    const logLabel = 'log-' + phase
+    const operation = observation?.begin(logLabel)
+    let outcome = 'returned'
     try {
       const stamp = process.hrtime.bigint()
       if (c7 && phase === 'ingress') timings.set(req, { start: stamp, writeMs: 0 })
@@ -57,14 +66,20 @@ export function resumeProxyWitness(enabled, write = console.log) {
         utc: new Date().toISOString(), ...(timing ? { elapsedMs: Number(stamp - timing.start) / 1e6, priorLogCallMs: timing.writeMs } : {}), ...(status === undefined ? {} : { status }), ...(errorCode === undefined ? {} : { errorCode })
       }))
       if (timing) timing.writeMs += Number(process.hrtime.bigint() - stamp) / 1e6
-    } catch { /* Diagnostic logging cannot change the proxy outcome. */ }
+    } catch { outcome = 'fault' /* Diagnostic logging cannot change the proxy outcome. */ }
+    finally { if (operation !== undefined) observation.end(operation, logLabel, outcome) }
   }
   const ingress = {
     name: 'dev-http-proxy-witness',
     configureServer(server) {
       if (!enabled) return
       server.middlewares.use((req, res, next) => {
-        if (resumeIdentity(req)) {
+        const identity = resumeIdentity(req)
+        if (identity) {
+          if (c9) {
+            try { delivery.set(req, observeProxyDelivery(res, identity, c9, write)) }
+            catch { /* Missing observation is an evidence gap. */ }
+          }
           marker(req, 'ingress')
           res.once('finish', () => marker(req, 'client-finish', res.statusCode))
           res.once('close', () => {

@@ -337,7 +337,9 @@ internal static class App02c1Dev
             if (traceProxy) viteStart.Environment["FMCG_APP03_RESUME_PROXY"] = "1";
             viteStart.Environment.Remove("FMCG_DEV_HTTP_PROXY");
             if (sharedHttpWitness) viteStart.Environment["FMCG_DEV_HTTP_PROXY"] = "1";
-            viteProcess = Start(viteStart, childJob);
+            viteProcess = Rel755c9StdoutRelay.Mode is not null && c8CaptureDir is not null
+                ? Start(viteStart, childJob, c8CaptureDir, source, "proxy")
+                : Start(viteStart, childJob);
             await WaitFor(viteProcess, client, webUrl + "/sales/customers", lifetime.Token);
 
             // Preserve the merged APP-03 resume/catalog path and its original session assertions.
@@ -944,7 +946,7 @@ internal static class App02c1Dev
 
     private static Process Start(ProcessStartInfo start) => Start(start, null);
 
-    private static Process Start(ProcessStartInfo start, App03ChildJob? job, string? c8CaptureDir = null, string? c8Source = null)
+    private static Process Start(ProcessStartInfo start, App03ChildJob? job, string? c8CaptureDir = null, string? c8Source = null, string role = "api")
     {
         var process = Process.Start(start) ?? throw new InvalidOperationException("C.1 DEV process did not start.");
         try { job?.Attach(process); }
@@ -956,7 +958,8 @@ internal static class App02c1Dev
         }
         // Capture only the already emitted allowlisted SQL witness lines, not stdout generally.
         // The same output callback retains raw logs; flush to the guarded artifact directory at EOF.
-        List<string>? c8Lines = c8CaptureDir is null ? null : [];
+        var c9Relay = Rel755c9StdoutRelay.TryCreate(c8CaptureDir, c8Source, role, process.Id);
+        List<string>? c8Lines = c8CaptureDir is null || role != "api" ? null : [];
         int c8Dropped = 0, c8Chars = 0;
         int c8Pid = process.Id;
         string captureId = Guid.NewGuid().ToString("N");
@@ -964,7 +967,8 @@ internal static class App02c1Dev
         {
             if (line.Data is { } data)
             {
-                Console.WriteLine(data);
+                if (c9Relay is null) Console.WriteLine(data);
+                else c9Relay.Receive(data);
                 if (c8Lines is not null && (data.StartsWith("REL755C8_SQL_TRACE ", StringComparison.Ordinal) ||
                     data.StartsWith("REL755C8_SQL_ABORT ", StringComparison.Ordinal) ||
                     data.StartsWith("REL755C8_SQL_COMPLETION ", StringComparison.Ordinal)))
@@ -977,6 +981,7 @@ internal static class App02c1Dev
                 }
                 return;
             }
+            c9Relay?.Finish();
             if (c8Lines is null) return;
             try
             {
