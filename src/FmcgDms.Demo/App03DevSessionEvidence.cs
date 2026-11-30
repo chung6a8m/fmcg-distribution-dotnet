@@ -27,7 +27,7 @@ internal static class App03DevSessionEvidence
         "ReceivableOpenItem", "PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
         "C2CommercialPolicy", "F04PricePlan", "F04DeliveryPricing", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "C1Command", "App02ActorRoleGrant", "F03LotOpening", "F03LotIssue", "F04PriceLine",
-        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot", "App03ReceiptReadiness"
+        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot", "App03ReceiptReadiness", "App03SalesStockReady"
     ];
 
     internal static async Task Run(string root, string source)
@@ -801,6 +801,135 @@ internal static class App03DevSessionEvidence
                 reserveDenied, deniedReserveOutcome, quotaDenied, deniedQuotaOutcome, quotaWarehouseDenied,
                 deniedQuotaWarehouseOutcome, beforeFence, afterFence
             });
+            // Separate pair: keep the original GR-07 receive-only witness unchanged.
+            const string salesReadyApi = receiptApi + "/sales-readiness";
+            var srSku = (await Read<C1Outcome>(active, SkuCatalog + "/create",
+                new App03SkuCreate(Guid.NewGuid(), "SR-LIFECYCLE-SKU", "Hàng chuẩn bị A", "EA"))).Id!.Value;
+            var srWarehouse = (await Read<C1Outcome>(active, warehouseSave,
+                new App03WarehouseSave(Guid.NewGuid(), null, null, "SR-LIFECYCLE-WH"), active.ReceiverToken)).Id!.Value;
+            var srMaster = (await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.ReceiverToken)).Single(w => w.Id == srWarehouse);
+            var srReadiness = (await Read<C1Outcome>(active, receiptApi + "/readiness",
+                new App03PrepareReceipt(Guid.NewGuid(), srWarehouse, srMaster.Version, srSku, "EA", "0.5", true),
+                active.ReceiverToken)).Id!.Value;
+            var srCommand = new App03PromoteSalesStock(Guid.NewGuid(), srReadiness, srWarehouse, srSku,
+                srMaster.Version, "4", "54000", true);
+            await Expect(active, salesReadyApi, HttpStatusCode.Forbidden, srCommand, active.FinanceToken);
+            await Expect(active, salesReadyApi, HttpStatusCode.NotFound, srCommand, active.PeerToken);
+            await Expect(active, salesReadyApi, HttpStatusCode.Conflict, srCommand with { CommandId = Guid.NewGuid() }, active.ReceiverToken);
+            var srReceipt = new App03ReceiptInput(Guid.NewGuid(), srWarehouse, "SR-RECEIPT-01", "", true,
+                [new(srSku, "2.5", "SR-LOT", "2026-11-30", "12000")]);
+            var srFirst = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", srReceipt, active.ReceiverToken);
+            Ensure(srFirst.Code == "APPLIED", "SR first receipt failed.");
+            var srSecond = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", srReceipt with
+            {
+                CommandId = Guid.NewGuid(), SourceNumber = "SR-RECEIPT-02",
+                Lines = [new(srSku, "1.5", "SR-LOT", "2026-11-30", "16000")]
+            }, active.ReceiverToken);
+            Ensure(srSecond.Code == "APPLIED", "SR second receipt failed.");
+            var srPrecheck = (await Read<App03SalesReadinessCatalog>(active, salesReadyApi, token: active.ReceiverToken))
+                .Pairs.Single(p => p.ReadinessId == srReadiness);
+            Ensure(srPrecheck.Status == "PRECHECK_PASSED" && srPrecheck.Quantity == 4m && srPrecheck.Value == 54000m,
+                "SR precheck mismatch.");
+            var srPeer = await Read<App03SalesReadinessCatalog>(active, salesReadyApi, token: active.PeerToken);
+            Ensure(!srPeer.Pairs.Any(p => p.ReadinessId == srReadiness), "SR peer catalog leak.");
+            string[] srTables = [.. fenceTables, "App03SalesStockReady", "Sku", "StockLocation", "C2CommercialPolicy", "F04PricePlan", "F04PlanQuote"];
+            var srBefore = await DevF01Evidence.Capture(run, srTables);
+            await Expect(active, salesReadyApi, HttpStatusCode.Conflict,
+                srCommand with { CommandId = Guid.NewGuid(), ExpectedQuantity = "3" }, active.ReceiverToken);
+            await Expect(active, salesReadyApi, HttpStatusCode.Conflict,
+                srCommand with { CommandId = Guid.NewGuid(), WarehouseVersion = "0000000000000000" }, active.ReceiverToken);
+            Ensure(srBefore.SequenceEqual(await DevF01Evidence.Capture(run, srTables)), "SR stale request changed domain rows.");
+            // Failure after unit/pool insert: SQL rolls back command, transition, flags and counters.
+            await db.ExecuteAsync("""
+                CREATE TRIGGER dbo.TR_SalesReady_VerifierFault ON dbo.StockPool AFTER INSERT AS
+                BEGIN
+                    IF EXISTS(SELECT 1 FROM inserted i JOIN dbo.Sku k ON k.TenantId=i.TenantId AND k.Id=i.SkuId
+                        WHERE k.Code='SR-LIFECYCLE-SKU') THROW 51296, 'SR controlled rollback.', 1;
+                END;
+                """);
+            try
+            {
+                await Expect(active, salesReadyApi, HttpStatusCode.InternalServerError, srCommand, active.ReceiverToken);
+                var srAfterFault = await DevF01Evidence.Capture(run, [.. srTables, "C1Command"]);
+                // Compare all domain rows and independently ensure no command from the failed transaction survived.
+                Ensure(srBefore.SequenceEqual(srAfterFault.Where(x => x.Table != "C1Command")),
+                    "SR injected rollback left domain effects.");
+                Ensure(await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.C1Command WHERE TenantId=@Tenant AND CommandId=@CommandId",
+                    new { Tenant, srCommand.CommandId }) == 0, "SR injected rollback retained command.");
+            }
+            finally { await db.ExecuteAsync("DROP TRIGGER dbo.TR_SalesReady_VerifierFault;"); }
+
+            // Competing actor uses identical resource with a different ID; one promotion wins.
+            var srOther = srCommand with { CommandId = Guid.NewGuid() };
+            async Task<C1Outcome> SubmitPromotion(App03PromoteSalesStock cmd, string token)
+            {
+                using var response = await Send(active, salesReadyApi, cmd, ct, token);
+                var outcome = await response.Content.ReadFromJsonAsync<C1Outcome>(cancellationToken: ct);
+                Ensure(outcome is not null && (int)response.StatusCode == outcome.HttpStatus, "SR inconsistent outcome.");
+                return outcome!;
+            }
+            var srConcurrent = await Task.WhenAll(SubmitPromotion(srCommand, active.ReceiverToken),
+                SubmitPromotion(srOther, active.Token));
+            Ensure(srConcurrent.Count(x => x.Code == "APPLIED" && x.Id.HasValue && !x.Replayed) == 1 &&
+                srConcurrent.Count(x => x.Code == "SALES_READY_ALREADY_APPLIED") == 1, "SR competing promotions did not serialize.");
+            var srWinner = srConcurrent[0].Code == "APPLIED" ? srCommand : srOther;
+            var srWinnerToken = srConcurrent[0].Code == "APPLIED" ? active.ReceiverToken : active.Token;
+            var srApplied = srConcurrent.Single(x => x.Code == "APPLIED");
+            var srReplay = await Read<C1Outcome>(active, salesReadyApi, srWinner, srWinnerToken);
+            Ensure(srReplay.Replayed && srReplay.Id == srApplied.Id, "SR same payload replay lost transition identity.");
+            await Expect(active, salesReadyApi, HttpStatusCode.Conflict, srWinner with { ExpectedValue = "54001" }, srWinnerToken);
+            var srScope = new { Tenant, Location = srWarehouse, Sku = srSku, Id = srApplied.Id };
+            const string srSql = """
+                SELECT b.OnHandBaseQuantity AS Quantity,b.OnHandCostAmount AS Value,p.OnHandBaseQuantity AS Pool,
+                    p.AllocatedBaseQuantity AS Allocated, o.BaseQuantity AS OpeningQuantity,o.CostAmount AS OpeningValue,
+                    k.IsActive AS SkuActive,w.IsActive AS WarehouseActive,u.Factor,u.Step,
+                    sr.Quantity AS InitialQuantity,sr.CostAmount AS InitialValue,
+                    (SELECT COUNT(*) FROM dbo.StockRight WHERE TenantId=@Tenant AND SkuId=@Sku) AS Rights,
+                    (SELECT COUNT(*) FROM dbo.F03LotOpening o2 JOIN dbo.F03Lot l
+                        ON l.TenantId=o2.TenantId AND l.Id=o2.LotId WHERE l.TenantId=@Tenant AND l.SkuId=@Sku) AS FakeLotOpenings
+                FROM dbo.App03SalesStockReady sr
+                JOIN dbo.PhysicalStockBalance b ON b.TenantId=sr.TenantId AND b.StockLocationId=sr.LocationId AND b.SkuId=sr.SkuId
+                JOIN dbo.PhysicalStockOpening o ON o.TenantId=sr.TenantId AND o.StockLocationId=sr.LocationId AND o.SkuId=sr.SkuId
+                JOIN dbo.StockPool p ON p.TenantId=sr.TenantId AND p.StockLocationId=sr.LocationId AND p.SkuId=sr.SkuId
+                JOIN dbo.Sku k ON k.TenantId=sr.TenantId AND k.Id=sr.SkuId
+                JOIN dbo.StockLocation w ON w.TenantId=sr.TenantId AND w.Id=sr.LocationId
+                JOIN dbo.F03Unit u ON u.TenantId=sr.TenantId AND u.SkuId=sr.SkuId
+                WHERE sr.TenantId=@Tenant AND sr.Id=@Id AND sr.LocationId=@Location AND sr.SkuId=@Sku
+                """;
+            var srStock = await db.QuerySingleAsync<SalesStockProof>(srSql, srScope);
+            Ensure(srStock == new SalesStockProof(4, 54000, 4, 0, 0, 0, true, true, 1, 0.5m, 4, 54000, 0, 0),
+                "SR atomic transition changed custody or allocated rights.");
+            var srAfter = await DevF01Evidence.Capture(run, srTables);
+            Ensure(srBefore.Where(x => x.Tenant != Tenant || x.Table is not ("Sku" or "StockLocation" or "F03Unit" or "StockPool" or "App03SalesStockReady"))
+                .SequenceEqual(srAfter.Where(x => x.Tenant != Tenant || x.Table is not ("Sku" or "StockLocation" or "F03Unit" or "StockPool" or "App03SalesStockReady"))),
+                "SR promotion changed original source, ledger, peer or commercial rows.");
+            var srMore = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", srReceipt with
+            {
+                CommandId = Guid.NewGuid(), SourceNumber = "SR-RECEIPT-03",
+                Lines = [new(srSku, "1", "SR-LOT", "2026-11-30", "16000")]
+            }, active.ReceiverToken);
+            Ensure(srMore.Code == "APPLIED", "SR promoted pair stopped receiving.");
+            var srFinal = await db.QuerySingleAsync<SalesStockProof>(srSql, srScope);
+            Ensure(srFinal == (srStock with { Quantity = 5m, Value = 70000m, Pool = 5m }), "SR post-promotion Q/V/pool mismatch.");
+            var srCatalog = await Read<C2Catalog>(active, C2 + "/catalog");
+            Ensure(srCatalog.Skus.Any(x => x.Id == srSku) && srCatalog.Warehouses.Any(x => x.Id == srWarehouse),
+                "SR active catalog was not exposed to Sales A.");
+            var srDraft = await Post(C2 + "/drafts", new C2DraftInput(Guid.NewGuid(), customer.Id, next.Id,
+                await SelectShipTo(), [new(srSku, 1)]));
+            Guid srOrder = srDraft.GetProperty("sourceId").GetGuid();
+            using (var srConfirm = await Send(active, C2 + "/confirm", new C2ConfirmInput(Guid.NewGuid(), srOrder), ct))
+            {
+                var outcome = await srConfirm.Content.ReadFromJsonAsync<BusinessCommandOutcome>(cancellationToken: ct);
+                Ensure(srConfirm.StatusCode == HttpStatusCode.UnprocessableEntity && outcome?.ReasonCode == "C2_POLICY_REQUIRED",
+                    "SR missing commercial policy did not deny Confirm.");
+            }
+            string srQuotaId = Guid.NewGuid().ToString("N");
+            var srQuota = await RequireFence(quotaPath, new GrantBQuotaCommand("warehouse", srQuotaId, srQuotaId,
+                next.Id, srWarehouse, srSku, 1), "APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
+            Ensure(srQuota.SourceId is null && await db.QuerySingleAsync<SalesStockProof>(srSql, srScope) == srFinal,
+                "SR negative B quota changed custody or rights.");
+            await SaveReceiptCheckpoint("11-sales-readiness", new { srPrecheck, srCommand, srOther, srConcurrent,
+                srReplay, srStock, srFinal, srMore, srOrder, srQuota, srBefore, srAfter });
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -849,6 +978,12 @@ internal static class App03DevSessionEvidence
                 await db.QuerySingleAsync<ReceiveOnlyProof>(readySql, readyScope) == secondReady,
                 "Receive-only stock/source changed on Stop/Resume.");
             await SaveReceiptCheckpoint("09-receive-only-resume", new { selfAfterResume, secondReady, readyId, runId = run.Id });
+            await Expect(active, salesReadyApi, HttpStatusCode.Forbidden, srCommand, active.ReceiverToken);
+            var srAfterResume = (await Read<App03SalesReadinessCatalog>(active, salesReadyApi)).Pairs.Single(p => p.ReadinessId == srReadiness);
+            Ensure(srAfterResume.Status == "A_STOCK_READY" && srAfterResume.TransitionId == srApplied.Id
+                && srAfterResume.Quantity == 5m && srAfterResume.Value == 70000m &&
+                await db.QuerySingleAsync<SalesStockProof>(srSql, srScope) == srFinal, "SR state did not survive Stop/Resume.");
+            await SaveReceiptCheckpoint("12-sales-readiness-resume", new { srAfterResume, srFinal, runId = run.Id });
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
                 warehouseScope, cancellationToken: ct)) == (expectedWarehouse with { CanEdit = false }),
                 "Denied warehouse command changed the master or reopened editing.");
@@ -1212,4 +1347,8 @@ internal static class App03DevSessionEvidence
     private sealed record DayBalance(int Trips, decimal Main, decimal MainCost, decimal Ar, int Deliveries);
     private sealed record IdView(Guid Id);
     private sealed record DeliveryLine(Guid Id, int ShipToVersion);
+    private sealed record SalesStockProof(decimal Quantity, decimal Value, decimal Pool, decimal Allocated,
+        decimal OpeningQuantity, decimal OpeningValue, bool SkuActive, bool WarehouseActive, decimal Factor, decimal Step,
+        decimal InitialQuantity, decimal InitialValue, int Rights, int FakeLotOpenings);
+
 }

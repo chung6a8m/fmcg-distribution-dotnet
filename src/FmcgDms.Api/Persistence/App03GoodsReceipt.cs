@@ -89,7 +89,7 @@ internal sealed partial class App02c1Service
                     JOIN dbo.App03ReceiptReadiness rr ON rr.TenantId=sr.TenantId AND rr.Id=sr.ReadinessId
                         AND rr.LocationId=sr.LocationId AND rr.SkuId=sr.SkuId
                     WHERE sr.TenantId=b.TenantId AND sr.LocationId=l.Id AND sr.SkuId=k.Id
-                        AND sr.BaseUom=u.UomCode AND sr.BaseStep=u.Step))
+                        AND CONVERT(varbinary(48),sr.BaseUom)=CONVERT(varbinary(48),u.UomCode) AND sr.BaseStep=u.Step))
             {(connections.UsesApp03Settlement ? " AND " + App03FieldB.NonGiftSku : "")}
         UNION ALL
         SELECT l.Id,l.Code,k.Id,k.Code,k.Name,r.BaseUom,r.BaseStep,b.OnHandBaseQuantity,b.OnHandCostAmount,

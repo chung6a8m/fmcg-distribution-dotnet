@@ -693,6 +693,11 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                             THEN 1 ELSE 0 END);
                         """, new { Tenant = tenant, request.SkuId }, tx, token))))
                     return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
+                if (connections.UsesApp03BusinessDay && await db.ExecuteScalarAsync<bool>(Sql("""
+                    SELECT CONVERT(bit,CASE WHEN EXISTS(SELECT 1 FROM dbo.App03SalesStockReady
+                        WHERE TenantId=@Tenant AND SkuId=@SkuId) THEN 1 ELSE 0 END)
+                    """, new { Tenant = tenant, request.SkuId }, tx, token)))
+                    return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
                 string? stockError = await AllocateStock(db, tx, tenant, request.StockLocationId,
                     request.SkuId, request.BaseQuantity, token);
                 if (stockError is not null) return BusinessCommandOutcome.Rejected(stockError);
