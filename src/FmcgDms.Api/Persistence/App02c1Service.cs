@@ -247,8 +247,11 @@ internal sealed partial class App02c1Service(TenantConnections connections)
 
             // Local synthetic DEV has one writer at a time per tenant DB. A
             // retry sees the committed result before rechecking master versions.
+            Rel755c8SqlTrace.Mark("c1-write-lock-start");
             await App02a3Sql.Lock(s.Db, s.Tx, "APP02C1:WRITE", ct);
+            Rel755c8SqlTrace.Mark("c1-outcome-read-start");
             var old = await s.Outcome(input.CommandId);
+            Rel755c8SqlTrace.Mark("c1-outcome-read-complete");
             if (old is not null)
             {
                 if (old.HashVersion != 1 || !CryptographicOperations.FixedTimeEquals(old.RequestHash, hash))
@@ -258,8 +261,10 @@ internal sealed partial class App02c1Service(TenantConnections connections)
                 return old.ToOutcome();
             }
 
+            Rel755c8SqlTrace.Mark("c1-decision-start");
             var change = await decide(s);
             var result = change.Outcome;
+            Rel755c8SqlTrace.Mark("c1-command-insert-start");
             await s.Db.ExecuteAsync(s.Sql("""
                 INSERT dbo.C1Command(TenantId,ActorId,CommandId,Kind,HashVersion,RequestHash,HttpStatus,Code,ResultId,Revision)
                 VALUES(@Tenant,@Actor,@CommandId,@Kind,1,@Hash,@HttpStatus,@Code,@Id,@Revision)
@@ -268,7 +273,10 @@ internal sealed partial class App02c1Service(TenantConnections connections)
                 s.Tenant, s.Actor, input.CommandId, Kind = kind, Hash = hash,
                 result.HttpStatus, result.Code, result.Id, result.Revision
             }));
+            Rel755c8SqlTrace.Mark("c1-command-insert-complete");
+            Rel755c8SqlTrace.Mark("c1-apply-start");
             if (change.Apply is not null) await change.Apply();
+            Rel755c8SqlTrace.Mark("c1-apply-complete");
             return result;
         }, ct, role);
 
@@ -279,7 +287,9 @@ internal sealed partial class App02c1Service(TenantConnections connections)
             throw new UnauthorizedAccessException("Current synthetic role required.");
         return InBoundSession(principal, async s =>
         {
+            Rel755c8SqlTrace.Mark("role-check-start");
             await App02a3Sql.RequireRole(s.Db, s.Tx, s.Tenant, s.Actor, role, ct);
+            Rel755c8SqlTrace.Mark("role-check-complete");
             return await work(s);
         }, ct);
     }
@@ -289,10 +299,20 @@ internal sealed partial class App02c1Service(TenantConnections connections)
         string tenant = App02a3Sql.Tenant(principal);
         string actor = App02a3Sql.Actor(principal);
         await using var db = await connections.OpenApp02c1Async(principal, ct);
+        Rel755c8SqlTrace.Mark("transaction-start");
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        var result = await work(new Session(db, tx, tenant, actor, ct));
-        await tx.CommitAsync(ct);
-        return result;
+        Rel755c8SqlTrace.Mark("transaction-ready");
+        try
+        {
+            Rel755c8SqlTrace.Mark("session-work-start");
+            var result = await work(new Session(db, tx, tenant, actor, ct));
+            Rel755c8SqlTrace.Mark("session-work-complete");
+            Rel755c8SqlTrace.Mark("commit-start");
+            await tx.CommitAsync(ct);
+            Rel755c8SqlTrace.Mark("commit-complete");
+            return result;
+        }
+        catch (Exception ex) { Rel755c8SqlTrace.Fault(ex); throw; }
     }
 
     private static bool ValidEdit(Guid? id, string? version) =>

@@ -315,9 +315,11 @@ internal static class App02c1Dev
                 apiStart.Environment["App02D4__Nonce"] = run.Id;
                 apiStart.Environment["App02D4__PartnerKey"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             }
-            api = Start(apiStart, childJob);
+            string? c8CaptureDir = d2 && sharedHttpWitness && Rel755c7ClientTrace.C8Enabled
+                ? DevSqlObserver.EvidenceDirectory(root, run.Id, "app02d2", "initial", create: true) : null;
+            api = Start(apiStart, childJob, c8CaptureDir, source);
 
-            using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) };
+            using var client = new HttpClient(Rel755c8Transport.CreateHandler(d2 && sharedHttpWitness && Rel755c7ClientTrace.TransportEnabled)) { Timeout = TimeSpan.FromSeconds(3) };
             await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
             int webPort = persistent?.WebPort ?? FreePort();
             string webUrl = $"http://127.0.0.1:{webPort}";
@@ -361,14 +363,16 @@ internal static class App02c1Dev
                             {
                                 if (id is not null) request.Headers.Add(App03SettlementHttpWitness.Header, id);
                                 return ticket is null ? client.SendAsync(request, lifetime.Token) : SendWitnessed();
-                            });
+                            }, ticket?.Trace is { } sessionTiming ? phase => sessionTiming.Mark(phase) : null);
                     }
                     catch (Exception ex) { probeFailure = ex; throw; }
                     finally { initialWitness?.End(ticket, status, probeFailure, lifetime.Token); }
 
                     async Task<HttpResponseMessage> SendWitnessed()
                     {
-                        var response = await client.SendAsync(request, lifetime.Token);
+                        var response = ticket?.Trace is { } sendTiming
+                            ? await sendTiming.Send(client, request, lifetime.Token)
+                            : await client.SendAsync(request, lifetime.Token);
                         status = (int)response.StatusCode;
                         return response;
                     }
@@ -573,7 +577,7 @@ internal static class App02c1Dev
                     apiStart.Environment["DevF02__Enabled"] = "true";
                     await App03A1Evidence.ExpectStartupRejection(apiStart, "does not support D", lifetime.Token);
                     apiStart.Environment["DevF02__Enabled"] = "false";
-                    api = Start(apiStart);
+                    api = Start(apiStart, null, c8CaptureDir, source);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 }, lifetime.Token);
                 return;
@@ -619,7 +623,7 @@ internal static class App02c1Dev
                 {
                     await Stop(api);
                     apiStart.Environment["App02D4__Enabled"] = enabled ? "true" : "false";
-                    api = Start(apiStart);
+                    api = Start(apiStart, null, c8CaptureDir, source);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 }
                 await acceptanceD4.Execute(client, apiUrl, browserStart, Start, Restart, lifetime.Token);
@@ -637,7 +641,7 @@ internal static class App02c1Dev
                     apiStart.Environment["App02C3__Enabled"] = profile == "legacy" ? "false" : "true";
                     if (profile == "legacy") apiStart.Environment.Remove("App02C6__ClockFile");
                     else apiStart.Environment["App02C6__ClockFile"] = d1Run!.ClockPath;
-                    api = Start(apiStart);
+                    api = Start(apiStart, null, c8CaptureDir, source);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 }
                 await d3Run.Initialize(client, webUrl, lifetime.Token, Restart);
@@ -658,7 +662,7 @@ internal static class App02c1Dev
                     apiStart.Environment["App02C3__Enabled"] = profile == "legacy" ? "false" : "true";
                     if (profile == "legacy") apiStart.Environment.Remove("App02C6__ClockFile");
                     else apiStart.Environment["App02C6__ClockFile"] = d1Run!.ClockPath;
-                    api = Start(apiStart);
+                    api = Start(apiStart, null, c8CaptureDir, source);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 }
                 await d2Run.Initialize(client, webUrl, lifetime.Token, Restart,
@@ -688,7 +692,7 @@ internal static class App02c1Dev
                     apiStart.Environment["App02C3__Enabled"] = legacy ? "false" : "true";
                     if (legacy) apiStart.Environment.Remove("App02C6__ClockFile");
                     else apiStart.Environment["App02C6__ClockFile"] = d1Run.ClockPath;
-                    api = Start(apiStart);
+                    api = Start(apiStart, null, c8CaptureDir, source);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 });
                 return;
@@ -705,7 +709,7 @@ internal static class App02c1Dev
                     async () =>
                     {
                         await Stop(api);
-                        api = Start(apiStart);
+                        api = Start(apiStart, null, c8CaptureDir, source);
                         await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                     }, lifetime.Token);
                 return;
@@ -940,7 +944,7 @@ internal static class App02c1Dev
 
     private static Process Start(ProcessStartInfo start) => Start(start, null);
 
-    private static Process Start(ProcessStartInfo start, App03ChildJob? job)
+    private static Process Start(ProcessStartInfo start, App03ChildJob? job, string? c8CaptureDir = null, string? c8Source = null)
     {
         var process = Process.Start(start) ?? throw new InvalidOperationException("C.1 DEV process did not start.");
         try { job?.Attach(process); }
@@ -950,7 +954,42 @@ internal static class App02c1Dev
                 if (!process.HasExited) process.Kill(entireProcessTree: true);
             throw;
         }
-        process.OutputDataReceived += (_, line) => { if (line.Data is not null) Console.WriteLine(line.Data); };
+        // Capture only the already emitted allowlisted SQL witness lines, not stdout generally.
+        // The same output callback retains raw logs; flush to the guarded artifact directory at EOF.
+        List<string>? c8Lines = c8CaptureDir is null ? null : [];
+        int c8Dropped = 0, c8Chars = 0;
+        int c8Pid = process.Id;
+        string captureId = Guid.NewGuid().ToString("N");
+        process.OutputDataReceived += (_, line) =>
+        {
+            if (line.Data is { } data)
+            {
+                Console.WriteLine(data);
+                if (c8Lines is not null && (data.StartsWith("REL755C8_SQL_TRACE ", StringComparison.Ordinal) ||
+                    data.StartsWith("REL755C8_SQL_ABORT ", StringComparison.Ordinal) ||
+                    data.StartsWith("REL755C8_SQL_COMPLETION ", StringComparison.Ordinal)))
+                {
+                    if (data.Length <= 65536 && c8Lines.Count < 2048 && c8Chars + data.Length <= 16 * 1024 * 1024)
+                    {
+                        c8Lines.Add(data[(data.IndexOf(' ') + 1)..]); c8Chars += data.Length;
+                    }
+                    else c8Dropped++;
+                }
+                return;
+            }
+            if (c8Lines is null) return;
+            try
+            {
+                string name = Path.Combine(c8CaptureDir!, "rel755c8-api-" + captureId);
+                using (var output = new StreamWriter(File.Open(name + ".ndjson", FileMode.CreateNew)))
+                    foreach (string entry in c8Lines) output.WriteLine(entry);
+                using var receipt = File.Open(name + "-capture.json", FileMode.CreateNew);
+                JsonSerializer.Serialize(receipt, new { schema = "REL755C8_API_CAPTURE_V1", source = c8Source,
+                    runId = Path.GetFileName(c8CaptureDir), captureId, apiPid = c8Pid, count = c8Lines.Count,
+                    dropped = c8Dropped, eof = true });
+            }
+            catch { try { Console.Error.WriteLine("REL755C8 SQL artifact capture unavailable."); } catch { } }
+        };
         process.ErrorDataReceived += (_, line) => { if (line.Data is not null) Console.Error.WriteLine(line.Data); };
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
