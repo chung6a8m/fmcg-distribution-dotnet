@@ -130,7 +130,10 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
       const applied = o.httpStatus === 200 && o.code === 'APPLIED' && typeof o.id === 'string' && uuid.test(o.id)
       const rejected = o.httpStatus === 409 && ['SOURCE_ALREADY_USED', 'COMMAND_PAYLOAD_CONFLICT'].includes(o.code)
         || o.httpStatus === 422 && Object.hasOwn(messages, o.code)
-      if ((!lookup && o.httpStatus !== response.status) || (!applied && !rejected)) throw new Error('Unknown outcome')
+      // Lookup maps stored terminal rejections to HTTP 200, but payload conflicts
+      // remain HTTP 409. Never clear pending on an inconsistent envelope.
+      const expectedStatus = lookup && o.code !== 'COMMAND_PAYLOAD_CONFLICT' ? 200 : o.httpStatus
+      if (expectedStatus !== response.status || (!applied && !rejected)) throw new Error('Unknown outcome')
       forgetPending(key, command.commandId); setPending(null)
       if (applied) {
         setFields(empty()); setSelected(o.id!); setFilter(command.sourceNumber.trim().toUpperCase())

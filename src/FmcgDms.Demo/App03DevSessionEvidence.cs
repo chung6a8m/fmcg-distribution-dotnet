@@ -427,6 +427,60 @@ internal static class App03DevSessionEvidence
             Ensure(beforeReceipt.Where(row => row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")
                 .SequenceEqual(afterReceipt.Where(row => row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")),
                 "Receipt changed opening, rights, AR or delivery evidence.");
+            // A real transaction fault on line two, after line one has written its
+            // source and ledger effect. The trigger is verifier-only in this nonce-owned DB.
+            await run.Verify(Tenant, app03Session: true);
+            string[] rollbackTables = [.. receiptTables, "BusinessCommand", "C2CommandScope"];
+            var beforeFault = await DevF01Evidence.Capture(run, rollbackTables);
+            var faultReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-ROLLBACK",
+                Lines = [new(sku.Id, "1", "GR-FAULT-FIRST", "2026-11-29", "12000"),
+                         new(sku.Id, "1", "GR-FAULT-SECOND", "2026-11-29", "12000")] };
+            await db.ExecuteAsync("""
+                CREATE TRIGGER dbo.TR_App03GoodsReceipt_VerifierFault ON dbo.App03GoodsReceiptLine AFTER INSERT AS
+                BEGIN
+                    IF EXISTS(SELECT 1 FROM inserted WHERE LineNumber=2)
+                        THROW 51291, 'GR verifier controlled second-line failure.', 1;
+                END;
+                """);
+            try
+            {
+                await Expect(active, receiptApi + "/post", HttpStatusCode.InternalServerError, faultReceipt);
+                Ensure(beforeFault.SequenceEqual(await DevF01Evidence.Capture(run, rollbackTables)),
+                    "Injected second-line fault did not roll back command/source/lot/effect/stock/pool.");
+            }
+            finally
+            {
+                await db.ExecuteAsync("DROP TRIGGER dbo.TR_App03GoodsReceipt_VerifierFault;");
+            }
+            var afterFaultRetry = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", faultReceipt);
+            Ensure(afterFaultRetry.Code == "APPLIED" && afterFaultRetry.Id.HasValue && !afterFaultRetry.Replayed,
+                "The same command must apply once after the transaction was rolled back.");
+            var faultReplay = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", faultReceipt);
+            Ensure(faultReplay.Replayed && faultReplay.Id == afterFaultRetry.Id, "Rollback retry duplicated the source.");
+
+            // Two independent HTTP submissions for the same existing lot and resource.
+            var concurrentA = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-CONCURRENT-A",
+                Lines = [new(sku.Id, "1", "GR-EARLY", "2026-11-29", "10000")] };
+            var concurrentB = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-CONCURRENT-B",
+                Lines = [new(sku.Id, "2", "GR-EARLY", "2026-11-29", "15000")] };
+            var concurrentResults = await Task.WhenAll(
+                Read<App03ReceiptOutcome>(active, receiptApi + "/post", concurrentA),
+                Read<App03ReceiptOutcome>(active, receiptApi + "/post", concurrentB, active.ReceiverToken));
+            Ensure(concurrentResults.All(o => o.Code == "APPLIED" && o.Id.HasValue && !o.Replayed)
+                && concurrentResults[0].Id != concurrentResults[1].Id, "Concurrent receipt sources must be distinct.");
+            var concurrentActual = await ReadBalances(db);
+            Ensure(concurrentActual == new DayBalance(3, 10, 124000, 64000, 3), "Concurrent receipt Q/V lost update.");
+            Ensure(await db.QuerySingleAsync<decimal>("""
+                SELECT OnHandBaseQuantity FROM dbo.StockPool WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
+                """, new { Tenant, Location = warehouse.Id, Sku = sku.Id }) == 10, "Concurrent receipt pool lost update.");
+            Ensure(await db.QuerySingleAsync<decimal>("""
+                SELECT b.Quantity FROM dbo.App03LotReceiptBasis b JOIN dbo.F03Lot l ON l.TenantId=b.TenantId AND l.Id=b.LotId
+                WHERE b.TenantId=@Tenant AND b.LocationId=@Location AND l.SkuId=@Sku AND l.Code='GR-EARLY'
+                """, new { Tenant, Location = warehouse.Id, Sku = sku.Id }) == 5, "Concurrent lot basis lost or duplicated receipt facts.");
+            var afterConcurrent = await DevF01Evidence.Capture(run, receiptTables);
+            Ensure(afterReceipt.Where(row => row.Tenant != Tenant || row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")
+                .SequenceEqual(afterConcurrent.Where(row => row.Tenant != Tenant || row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")),
+                "Rollback retry or concurrent receipts changed peer or unrelated business facts.");
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -516,7 +570,10 @@ internal static class App03DevSessionEvidence
                     replayed = warehouseReplayed, editReplayed = warehouseEditReplayed, peerRows = 0,
                     warehouseEffectsBefore, warehouseEffectsAfter },
                 goodsReceipt = new { input = receipt, expected = new { quantity = 5, value = 60000 }, actual = receiptActual,
-                    appliedReceipt, receiptRecovered, receiptReplay, receiptAfterResume, beforeReceipt, afterReceipt },
+                    appliedReceipt, receiptRecovered, receiptReplay, receiptAfterResume, beforeReceipt, afterReceipt,
+                    rollback = new { faultReceipt.CommandId, beforeFault, afterFaultRetry, faultReplay },
+                    concurrency = new { commands = new[] { concurrentA.CommandId, concurrentB.CommandId }, concurrentResults,
+                        expected = new { quantity = 10, value = 124000, earlyLot = 5 }, actual = concurrentActual, afterConcurrent } },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
                 verified = new[] { "Stop and Resume at the same browser origin", "startup failure preserves rows", "old credential rejected",
