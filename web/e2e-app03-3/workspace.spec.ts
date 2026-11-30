@@ -49,6 +49,63 @@ test('one session moves through real A workspaces and isolates a lost return ACK
   await expect(page.locator('main')).toHaveCSS('font-size', '14px')
   await expect(page.locator('main')).toHaveCSS('font-family', /Noto Sans/)
   await expect(page.getByRole('link', { name: /Mixed|Quota|Tạm ứng|Hoàn tiền/ })).toHaveCount(0)
+  await nav(page, 'Danh mục kho').click()
+  const warehouseEndpoint = app03 + '/warehouses'
+  const warehouseTable = page.getByRole('table', { name: 'Danh sách kho' })
+  await expect(warehouseTable.getByRole('row').filter({ hasText: 'C2-MAIN' })).toContainText('Đang hoạt động')
+  await expect(warehouseTable.getByRole('row').filter({ hasText: 'C2-MAIN' })).toContainText('Chỉ đọc')
+  await expect(warehouseTable.getByRole('row').filter({ hasText: /DEV-TRUCK|F05-QA/ })).toHaveCount(0)
+  await page.getByLabel('Mã kho', { exact: true }).fill('WH-WORKSPACE-01')
+  let warehouseCommandId = ''
+  await page.route('**' + warehouseEndpoint + '/save', async route => {
+    warehouseCommandId = route.request().postDataJSON().commandId
+    const committed = await route.fetch({ maxRetries: 0 })
+    expect(committed.status()).toBe(200)
+    await route.abort()
+  }, { times: 1 })
+  await page.getByRole('button', { name: 'Lưu kho', exact: true }).click()
+  await expect(page.getByText('Chưa rõ kết quả lưu kho. Tra cứu hoặc gửi lại đúng yêu cầu gốc.')).toBeVisible()
+  await page.reload()
+  await expect(page.getByRole('region', { name: 'Khôi phục yêu cầu' })).toContainText(warehouseCommandId)
+  await page.getByRole('button', { name: 'Tra cứu kết quả' }).click()
+  await expect(page.getByText('Đã lưu kho vào cơ sở dữ liệu.')).toBeVisible()
+  await expect(warehouseTable.getByRole('row').filter({ hasText: 'WH-WORKSPACE-01' })).toContainText('Chưa kích hoạt')
+  await page.getByRole('button', { name: 'Sửa kho WH-WORKSPACE-01' }).click()
+  await page.getByLabel('Mã kho', { exact: true }).fill('WH-WORKSPACE-02')
+  await page.getByRole('button', { name: 'Lưu kho', exact: true }).click()
+  await expect(page.getByText('Đã lưu kho vào cơ sở dữ liệu.')).toBeVisible()
+  await expect(warehouseTable.getByRole('row').filter({ hasText: 'WH-WORKSPACE-02' })).toHaveCount(1)
+  await page.getByLabel('Tìm kho').fill('khong-ton-tai')
+  await expect(page.getByText('Không tìm thấy kho.')).toBeVisible()
+  await page.getByLabel('Tìm kho').fill('wh-workspace-02')
+  await expect(warehouseTable.getByRole('row').filter({ hasText: 'WH-WORKSPACE-02' })).toHaveCount(1)
+  await page.getByLabel('Mã kho', { exact: true }).fill('wh-workspace-02')
+  await page.getByRole('button', { name: 'Lưu kho', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Mã đã được sử dụng')
+  // Inject a competing payload under the new command ID, then submit the
+  // actual form payload once. A real 409 must not become a recoverable ACK.
+  await page.getByLabel('Mã kho', { exact: true }).fill('WH-CONFLICT-REQUESTED')
+  await page.route('**' + warehouseEndpoint + '/save', async route => {
+    const original = route.request().postDataJSON()
+    const committed = await route.fetch({
+      maxRetries: 0, postData: JSON.stringify({ ...original, code: 'WH-CONFLICT-COMMITTED' }),
+    })
+    expect(committed.status()).toBe(200)
+    await route.continue()
+  }, { times: 1 })
+  await page.getByRole('button', { name: 'Lưu kho', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Mã yêu cầu đã được sử dụng cho nội dung khác')
+  await expect(page.getByLabel('Mã kho', { exact: true })).toHaveValue('WH-CONFLICT-REQUESTED')
+  await expect(page.getByRole('region', { name: 'Khôi phục yêu cầu' })).toHaveCount(0)
+  await expect(page.getByText('Đã lưu kho vào cơ sở dữ liệu.')).toHaveCount(0)
+  const conflictRows = await get(warehouseEndpoint) as { code: string }[]
+  expect(conflictRows.filter(row => row.code === 'WH-CONFLICT-COMMITTED')).toHaveLength(1)
+  expect(conflictRows.some(row => row.code === 'WH-CONFLICT-REQUESTED')).toBe(false)
+  expect((await request.get(c1 + '/commands/' + warehouseCommandId, { headers: headers(source) })).status()).toBe(404)
+  const peerWarehouses = await get(warehouseEndpoint, peer) as { code: string }[]
+  expect(peerWarehouses.some(row => row.code === 'WH-WORKSPACE-02')).toBe(false)
+  expect((await request.get(warehouseEndpoint, { headers: headers(finance) })).status()).toBe(403)
+  expect((await request.get(warehouseEndpoint + '/commands/' + warehouseCommandId, { headers: headers(warehouse) })).status()).toBe(404)
   await nav(page, 'Danh mục hàng hóa').click()
   await page.getByLabel('Mã hàng', { exact: true }).fill('SKU-WORKSPACE-01')
   await page.getByLabel('Tên hàng', { exact: true }).fill('Nước uống mẫu')

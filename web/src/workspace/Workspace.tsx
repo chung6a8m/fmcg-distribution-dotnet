@@ -7,6 +7,7 @@ import './workspace.css'
 
 const Customer = lazy(() => import('../sales/CustomerWorkspace').then(m => ({ default: m.CustomerWorkspace })))
 const Sku = lazy(() => import('./SkuWorkspace').then(m => ({ default: m.SkuWorkspace })))
+const WarehouseCatalog = lazy(() => import('./WarehouseWorkspace').then(m => ({ default: m.WarehouseWorkspace })))
 const Order = lazy(() => import('../sales/OrderWorkspace').then(m => ({ default: m.OrderWorkspace })))
 const Load = lazy(() => import('../sales/LoadWorkspace').then(m => ({ default: m.LoadWorkspace })))
 const Delivery = lazy(() => import('../sales/DeliveryWorkspace').then(m => ({ default: m.DeliveryWorkspace })))
@@ -53,6 +54,7 @@ type Selection = 'customer' | 'order' | 'trip' | 'source'
 const routes = [
   { id: 'skus', label: 'Danh mục hàng hóa', group: 'Danh mục', show: (a: Access) => a.sales },
   { id: 'customers', label: 'Khách hàng và địa chỉ giao', group: 'Danh mục', show: (a: Access) => a.sales },
+  { id: 'warehouses', label: 'Danh mục kho', group: 'Danh mục', show: (a: Access) => a.warehouse },
   { id: 'orders', label: 'Đơn A và giữ hàng', group: 'Bán hàng', show: (a: Access) => a.sales || a.warehouse },
   { id: 'ar', label: 'Báo cáo AR', group: 'Bán hàng', show: (a: Access) => a.sales },
   { id: 'load', label: 'Nạp hàng lên xe', group: 'Kho', show: (a: Access) => a.warehouse },
@@ -430,6 +432,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
         {current?.id === 'refunds' && access.refundRole && <Refunds offline={offline} integrated canOpenReturn={access.returnRole != null} linkedRefund={linkedId}
           session={{ token, identity: { ...access, role: access.refundRole } }} />}
         {current?.id === 'skus' && <Sku key={token} token={token} identity={access} offline={offline} />}
+        {current?.id === 'warehouses' && <WarehouseCatalog key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'customers' && <Customer key={token} workspaceToken={token} startCustomer={customer} onCustomerChange={saveCustomer} />}
         {current?.id === 'orders' && <Order workspaceToken={token} successorReserve={access.aSuccessorReserve === true} onOpenAr={openAr}
           selectedOrder={requestedOrder} selectedSource={guid.test(requestedSource) ? requestedSource : ''}
