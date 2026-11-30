@@ -97,6 +97,9 @@ def attribution_gaps(t, arm):
         if arm=="transport":
             writes={x["streamId"] for x in rows if x["phase"]=="stream-write-start"}
             reads={x["streamId"] for x in rows if x["phase"]=="stream-read-start"}
+            if t["outcome"]=="RESPONSE_PARSED":
+                # Preserve the successful response's original positive-byte witness gate.
+                reads &= {x["streamId"] for x in rows if x["phase"]=="stream-read-complete" and (x["bytes"] or 0)>0}
             if not ((writes & reads)-{None}): gaps.append("streamUnbound")
             operations={}
             for x in rows:

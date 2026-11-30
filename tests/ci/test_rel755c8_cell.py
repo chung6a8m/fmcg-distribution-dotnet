@@ -25,6 +25,10 @@ class AttributionTests(unittest.TestCase):
             row("scheduler-enqueue",4,probe="request-headers-stop"),row("scheduler-run",5,probe="request-headers-stop"),
             row("stream-read-start",6,streamId=1,operation=1),row("stream-read-complete",7,streamId=1,operation=1,bytes=10,synchronous=True)]
         self.assertEqual([],attribution_gaps(trace(rows),"transport"))
+    def test_success_requires_positive_bytes(self):
+        rows=[row("stream-write-start",1,streamId=1),row("stream-read-start",2,streamId=1,operation=1),
+            row("stream-read-complete",3,streamId=1,operation=1,bytes=0,synchronous=True)]
+        self.assertIn("streamUnbound",attribution_gaps(trace(rows),"transport"))
     def test_timeout_reports_missing_attribution(self):
         gaps=attribution_gaps(trace([]) | {"outcome":"HTTP_TIMEOUT"},"transport")
         self.assertIn("connectionUnbound",gaps)
