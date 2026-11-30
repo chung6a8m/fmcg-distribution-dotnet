@@ -4,6 +4,37 @@ using Dapper;
 
 namespace FmcgDms.Api.Persistence;
 
+// Both sale and receipt eligibility use the same committed source lineage.
+// A foreign key to any C1 command alone does not establish an APPLIED promotion.
+internal static class App03SalesReadinessSql
+{
+    internal const string CommittedTransitionJoins = """
+        JOIN dbo.App03ReceiptReadiness rr ON rr.TenantId=sr.TenantId AND rr.Id=sr.ReadinessId
+            AND rr.LocationId=sr.LocationId AND rr.SkuId=sr.SkuId
+            AND rr.WarehouseVersion=sr.WarehouseVersion AND rr.BaseStep=sr.BaseStep
+            AND CONVERT(varbinary(48),rr.BaseUom)=CONVERT(varbinary(48),sr.BaseUom)
+        JOIN dbo.C1Command rc ON rc.TenantId=rr.TenantId AND rc.ActorId=rr.ActorId AND rc.CommandId=rr.CommandId
+            AND rc.Kind='GR_RECEIVE_READY' AND rc.Code='APPLIED' AND rc.HttpStatus=200 AND rc.ResultId=rr.Id
+        JOIN dbo.C1Command pc ON pc.TenantId=sr.TenantId AND pc.ActorId=sr.ActorId AND pc.CommandId=sr.CommandId
+            AND pc.Kind='GR_A_STOCK_READY' AND pc.Code='APPLIED' AND pc.HttpStatus=200 AND pc.ResultId=sr.Id
+        """;
+
+    internal static string CommittedStockPairs => $"""
+        SELECT sr.TenantId,sr.SkuId,sr.LocationId
+        FROM dbo.App03SalesStockReady sr
+        {CommittedTransitionJoins}
+        JOIN dbo.StockLocation w ON w.TenantId=sr.TenantId AND w.Id=sr.LocationId
+        JOIN dbo.Sku k ON k.TenantId=sr.TenantId AND k.Id=sr.SkuId
+        JOIN dbo.F03Unit u ON u.TenantId=sr.TenantId AND u.SkuId=sr.SkuId
+            AND u.Factor=1 AND u.Step=sr.BaseStep
+            AND CONVERT(varbinary(48),u.UomCode)=CONVERT(varbinary(48),sr.BaseUom)
+        JOIN dbo.StockPool p ON p.TenantId=sr.TenantId AND p.StockLocationId=sr.LocationId AND p.SkuId=sr.SkuId
+        JOIN dbo.PhysicalStockBalance b ON b.TenantId=p.TenantId AND b.StockLocationId=p.StockLocationId AND b.SkuId=p.SkuId
+        WHERE w.Kind='WAREHOUSE' AND w.IsActive=1 AND k.IsActive=1 AND p.OnHandBaseQuantity=b.OnHandBaseQuantity
+            AND CONVERT(varbinary(48),k.BaseUom)=CONVERT(varbinary(48),sr.BaseUom)
+        """;
+}
+
 // Stock readiness is separate from commercial approval and sale admission.
 public sealed record App03SalesReadinessFacts(bool ReceivePairValid, bool ProvenanceValid,
     bool IsolatedPair, int ReceiptLines, decimal? Quantity, decimal? Value, decimal ReceiptQuantity,

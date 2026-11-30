@@ -823,7 +823,7 @@ internal static class App03DevSessionEvidence
             var srSecond = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", srReceipt with
             {
                 CommandId = Guid.NewGuid(), SourceNumber = "SR-RECEIPT-02",
-                Lines = [new(srSku, "1.5", "SR-LOT", "2026-11-30", "16000")]
+                Lines = [new(srSku, "1.5", "SR-LATER-LOT", "2026-12-10", "16000")]
             }, active.ReceiverToken);
             Ensure(srSecond.Code == "APPLIED", "SR second receipt failed.");
             var srPrecheck = (await Read<App03SalesReadinessCatalog>(active, salesReadyApi, token: active.ReceiverToken))
@@ -962,10 +962,22 @@ internal static class App03DevSessionEvidence
             Ensure(srReserveOutcome.SourceId.HasValue, "SR approved A Reserve did not allocate.");
             var srRight = (await Read<C3RightView[]>(active, C3 + $"/trips/{next.Id}/rights", token: active.ReceiverToken))
                 .Single(x => x.OrderId == srApprovedOrder);
-            Ensure(await db.QuerySingleAsync<decimal>("""
-                SELECT SUM(h.Quantity) FROM dbo.F03LotHold h JOIN dbo.F03Lot l ON l.TenantId=h.TenantId AND l.Id=h.LotId
-                WHERE h.TenantId=@Tenant AND h.StockRightId=@Right AND l.SkuId=@Sku AND l.Code='SR-LOT'
-                """, new { Tenant, Right = srRight.Id, Sku = srSku }) == 1m, "SR FEFO did not allocate actual inbound lot.");
+            var srInboundLots = (await db.QueryAsync<SalesLotProof>("""
+                SELECT l.Code,l.ExpiresOn,b.Quantity FROM dbo.App03LotReceiptBasis b
+                JOIN dbo.F03Lot l ON l.TenantId=b.TenantId AND l.Id=b.LotId
+                WHERE b.TenantId=@Tenant AND b.LocationId=@Location AND l.SkuId=@Sku
+                ORDER BY l.ExpiresOn,l.Code
+                """, srScope)).ToArray();
+            var srHeldLots = (await db.QueryAsync<SalesLotProof>("""
+                SELECT l.Code,l.ExpiresOn,h.Quantity FROM dbo.F03LotHold h
+                JOIN dbo.F03Lot l ON l.TenantId=h.TenantId AND l.Id=h.LotId
+                WHERE h.TenantId=@Tenant AND h.StockRightId=@Right AND l.SkuId=@Sku
+                ORDER BY l.ExpiresOn,l.Code
+                """, new { Tenant, Right = srRight.Id, Sku = srSku })).ToArray();
+            Ensure(srInboundLots.SequenceEqual(new[] { new SalesLotProof("SR-LOT", new DateTime(2026, 11, 30), 3.5m),
+                    new SalesLotProof("SR-LATER-LOT", new DateTime(2026, 12, 10), 1.5m) }) &&
+                srHeldLots.SequenceEqual(new[] { new SalesLotProof("SR-LOT", new DateTime(2026, 11, 30), 1m) }),
+                "SR FEFO did not choose the earlier eligible lot over the later lot.");
             var srReserved = await db.QuerySingleAsync<SalesStockProof>(srSql, srScope);
             Ensure(srReserved == (srFinal with { Allocated = 1, Rights = 1 }), "SR Reserve changed physical custody or wrong pool.");
             var srLoadDenied = await RequireFence(C3 + "/load", new C3LoadInput(Guid.NewGuid(), next.Id,
@@ -973,7 +985,7 @@ internal static class App03DevSessionEvidence
             Ensure(srLoadDenied.SourceId is null && await db.QuerySingleAsync<SalesStockProof>(srSql, srScope) == srReserved,
                 "SR missing vehicle opening did not fence Load.");
             await SaveReceiptCheckpoint("13-sales-readiness-eligible-A", new { srCustomer, srPolicy, srPlan,
-                srApprovedOrder, srReserveOutcome, srRight, srReserved, srLoadDenied });
+                srApprovedOrder, srReserveOutcome, srRight, srInboundLots, srHeldLots, srReserved, srLoadDenied });
 
             // Two additional isolated pairs: true lost ACK through UI, and simultaneous
             // receipt/promotion without assuming which HTTP request commits first.
@@ -1495,6 +1507,7 @@ internal static class App03DevSessionEvidence
     private sealed record DayBalance(int Trips, decimal Main, decimal MainCost, decimal Ar, int Deliveries);
     private sealed record IdView(Guid Id);
     private sealed record DeliveryLine(Guid Id, int ShipToVersion);
+    private sealed record SalesLotProof(string Code, DateTime ExpiresOn, decimal Quantity);
     private sealed record SalesStockProof(decimal Quantity, decimal Value, decimal Pool, decimal Allocated,
         decimal OpeningQuantity, decimal OpeningValue, bool SkuActive, bool WarehouseActive, decimal Factor, decimal Step,
         decimal InitialQuantity, decimal InitialValue, int Rights, int FakeLotOpenings);

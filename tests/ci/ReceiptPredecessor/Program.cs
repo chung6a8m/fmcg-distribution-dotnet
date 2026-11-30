@@ -379,10 +379,60 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                         AND Kind='GR_A_STOCK_READY' AND Code='SALES_READY_BLOCKED' AND HttpStatus=409 AND ResultId IS NULL
                     """, new { Tenant = tenant, CommandId = commandId }) == 1, "Durable denial missing: " + name);
             cases.Add(new { name, expectedReason, valid, row, command, outcome, before, after });
-            await Save("sales-readiness-negatives.json", new { status = cases.Count == 7 ? "PASS" : "INCOMPLETE",
+            await Save("sales-readiness-negatives.json", new { status = "INCOMPLETE",
                 source, priorSource = PriorSha, runId, workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
                 workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"), cases });
         }
+        // A fabricated sidecar referencing the original GR_RECEIVE_READY command
+        // (not an APPLIED promotion) must never admit a SKU or warehouse. Even a
+        // deliberately inserted F03 opening cannot make this a legacy pair.
+        var forged = await NewPair("LINEAGE");
+        var forgedControl = await ReadPair(forged);
+        Require(forgedControl.GetProperty("status").GetString() == "PRECHECK_PASSED", "Lineage control was not initially valid.");
+        Guid forgedId = Guid.NewGuid();
+        await using (var db = await Open(tenant))
+        {
+            await db.OpenAsync();
+            await using var tx = (SqlTransaction)await db.BeginTransactionAsync();
+            await db.ExecuteAsync("""
+                INSERT dbo.App03SalesStockReady(TenantId,Id,ReadinessId,LocationId,SkuId,ActorId,CommandId,
+                    WarehouseVersion,BaseUom,BaseStep,Quantity,CostAmount,BusinessDate,PreparedAtUtc)
+                SELECT r.TenantId,@Id,r.Id,r.LocationId,r.SkuId,r.ActorId,r.CommandId,r.WarehouseVersion,r.BaseUom,r.BaseStep,
+                    b.OnHandBaseQuantity,b.OnHandCostAmount,h.BusinessDate,SYSUTCDATETIME()
+                FROM dbo.App03ReceiptReadiness r JOIN dbo.PhysicalStockBalance b
+                    ON b.TenantId=r.TenantId AND b.StockLocationId=r.LocationId AND b.SkuId=r.SkuId
+                JOIN dbo.App03GoodsReceipt h ON h.TenantId=r.TenantId AND h.SourceId=@Receipt
+                WHERE r.TenantId=@Tenant AND r.Id=@Readiness;
+                IF @@ROWCOUNT<>1 THROW 51297, 'SR forged lineage fixture missing.', 1;
+                INSERT dbo.F03Unit(TenantId,SkuId,UomCode,Factor,Step) VALUES(@Tenant,@Sku,'EA',1,1);
+                INSERT dbo.StockPool(TenantId,StockLocationId,SkuId,OnHandBaseQuantity,AllocatedBaseQuantity)
+                VALUES(@Tenant,@Location,@Sku,2,0);
+                INSERT dbo.F03LotOpening(TenantId,LotId,LocationId,Quantity)
+                SELECT TenantId,LotId,LocationId,1 FROM dbo.App03GoodsReceiptLine
+                WHERE TenantId=@Tenant AND SourceId=@Receipt AND LocationId=@Location AND SkuId=@Sku;
+                UPDATE dbo.Sku SET IsActive=1 WHERE TenantId=@Tenant AND Id=@Sku;
+                UPDATE dbo.StockLocation SET IsActive=1 WHERE TenantId=@Tenant AND Id=@Location;
+                """, new { Tenant = tenant, Id = forgedId, forged.Readiness, Location = forged.Warehouse, forged.Sku, forged.Receipt }, tx);
+            await tx.CommitAsync();
+        }
+        var forgedBefore = await Capture(includeSalesReadiness: true);
+        var forgedRow = await ReadPair(forged);
+        Require(forgedRow.GetProperty("status").GetString() == "BLOCKED" &&
+            forgedRow.GetProperty("reasons").EnumerateArray().Any(r => r.GetString() == "PROMOTED_PAIR_INVALID"),
+            "Forged transition was accepted by precheck.");
+        var saleCatalog = await Http(host, "/api/synthetic/app02c2/catalog");
+        bool saleSkuAdmitted = saleCatalog.GetProperty("skus").EnumerateArray().Any(x => Id(x) == forged.Sku);
+        bool saleWarehouseAdmitted = saleCatalog.GetProperty("warehouses").EnumerateArray().Any(x => Id(x) == forged.Warehouse);
+        bool receiptAdmitted = (await Http(host, Goods + "/catalog", warehouse: true)).GetProperty("pairs").EnumerateArray()
+            .Any(x => x.GetProperty("skuId").GetGuid() == forged.Sku && x.GetProperty("warehouseId").GetGuid() == forged.Warehouse);
+        Require(!saleSkuAdmitted && !saleWarehouseAdmitted && !receiptAdmitted, "Forged transition escaped a catalog fence.");
+        var forgedAfter = await Capture(includeSalesReadiness: true);
+        Require(JsonElement.DeepEquals(forgedBefore, forgedAfter), "Lineage catalog reads mutated domain facts.");
+        cases.Add(new { name = "LINEAGE", expectedReason = "PROMOTED_PAIR_INVALID", valid = forgedControl, row = forgedRow,
+            forgedId, saleSkuAdmitted, saleWarehouseAdmitted, receiptAdmitted, before = forgedBefore, after = forgedAfter });
+        await Save("sales-readiness-negatives.json", new { status = "PASS", source, priorSource = PriorSha, runId,
+            workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+            workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"), cases });
         return JsonSerializer.SerializeToElement(new { status = "PASS", cases }, Web);
     }
 

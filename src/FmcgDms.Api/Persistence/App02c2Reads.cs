@@ -62,6 +62,7 @@ public sealed partial class App01a2CommandService
                 WHERE l.TenantId=@Tenant AND l.Kind='WAREHOUSE' AND l.IsActive=1
                     AND (@Settlement=0 OR EXISTS (SELECT 1 FROM dbo.StockPool p
                         WHERE p.TenantId=l.TenantId AND p.StockLocationId=l.Id))
+                    {C2SaleWarehouseFilter}
                 ORDER BY l.Code;
                 """, new { Tenant = tenant, CurrentDayOnly = connections.UsesApp03BusinessDay, Settlement = connections.UsesApp03Settlement }, tx, ct));
             var customers = (await grid.ReadAsync<C2Option>()).AsList();
