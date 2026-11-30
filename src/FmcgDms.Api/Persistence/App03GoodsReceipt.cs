@@ -370,6 +370,8 @@ internal static class App03GoodsReceiptRoutes
             var result = await service.PrepareReceipt(user, input, ct);
             return Results.Json(result, statusCode: result.HttpStatus);
         });
+        routes.MapGet("/sales-readiness", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
+            Results.Ok(await service.SalesReadinessCatalog(user, ct)));
         routes.MapGet("/catalog", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
             Results.Ok(await service.ReceiptCatalog(user, ct)));
         routes.MapGet("", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
