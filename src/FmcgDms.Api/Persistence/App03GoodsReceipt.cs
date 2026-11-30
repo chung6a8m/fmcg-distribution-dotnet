@@ -164,6 +164,15 @@ internal sealed partial class App02c1Service
             if (input.CommandId == Guid.Empty) return new App03ReceiptOutcome(422, "COMMAND_ID_INVALID");
             var hash = App03ReceiptPayload.Hash(s.Tenant, s.Actor, input);
             await App02a3Sql.Lock(s.Db, s.Tx, "APP03:GR:WRITE:" + s.Tenant, s.Ct);
+            // APP-05 Reserve takes STOCK-ALLOC before reading/writing BusinessCommand.
+            // Match that order so receipt cannot hold a command key range while
+            // waiting for Reserve's allocation lock. Reject malformed shapes without
+            // acquiring resource locks; the normal durable rejection below is unchanged.
+            Guid[] skus = input.WarehouseId != Guid.Empty && input.Lines is { Length: >= 1 and <= 100 }
+                && input.Lines.All(l => l is not null && l.SkuId != Guid.Empty)
+                ? input.Lines.Select(l => l!.SkuId).Distinct().Order().ToArray() : [];
+            foreach (Guid sku in skus)
+                await App01a2CommandService.LockStockAllocation(s.Db, s.Tx, s.Tenant, input.WarehouseId, sku, s.Ct);
             var old = await FindReceiptCommand(s, input.CommandId);
             if (old is not null) return ReceiptReplay(s, old, hash);
 
@@ -199,9 +208,6 @@ internal sealed partial class App02c1Service
             if (input.Lines.Any(l => l is null || l.SkuId == Guid.Empty))
                 return await Complete("RECEIPT_LINE_INVALID");
 
-            var skus = input.Lines.Select(l => l!.SkuId).Distinct().Order().ToArray();
-            foreach (Guid sku in skus)
-                await App02a3Sql.Lock(s.Db, s.Tx, $"APP01A:STOCK-ALLOC:{s.Tenant}:{input.WarehouseId:N}:{sku:N}", s.Ct);
             foreach (Guid sku in skus)
                 await App02a3Sql.Lock(s.Db, s.Tx, $"DEVF03:RESERVE:{sku:N}:{input.WarehouseId:N}", s.Ct);
 

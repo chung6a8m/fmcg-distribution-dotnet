@@ -445,7 +445,8 @@ internal static class App03DevSessionEvidence
             try
             {
                 await Expect(active, receiptApi + "/post", HttpStatusCode.InternalServerError, faultReceipt);
-                Ensure(beforeFault.SequenceEqual(await DevF01Evidence.Capture(run, rollbackTables)),
+                var afterFault = await DevF01Evidence.Capture(run, rollbackTables);
+                Ensure(beforeFault.SequenceEqual(afterFault),
                     "Injected second-line fault did not roll back command/source/lot/effect/stock/pool.");
             }
             finally
@@ -481,6 +482,138 @@ internal static class App03DevSessionEvidence
             Ensure(afterReceipt.Where(row => row.Tenant != Tenant || row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")
                 .SequenceEqual(afterConcurrent.Where(row => row.Tenant != Tenant || row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")),
                 "Rollback retry or concurrent receipts changed peer or unrelated business facts.");
+            // Reserve and Load consume the newly received stock. Equal incremental
+            // unit cost (12,400) makes the Q/V oracle independent of commit order.
+            // Submit two independent HTTP requests per pair; no automatic retry.
+            var inboundDraft = await Post(C2 + "/drafts", new C2DraftInput(Guid.NewGuid(), customer.Id, next.Id,
+                await SelectShipTo(), [new(sku.Id, 2)]));
+            Guid inboundOrder = inboundDraft.GetProperty("sourceId").GetGuid();
+            await Post(C2 + "/confirm", new C2ConfirmInput(Guid.NewGuid(), inboundOrder));
+            var inboundConfirmed = (await Read<C2OrderView[]>(active, C2 + "/orders")).Single(row => row.Id == inboundOrder);
+            var reserveInput = new C2ReserveInput(Guid.NewGuid(), inboundOrder, inboundConfirmed.Lines.Single().LineId!.Value,
+                warehouse.Id, 2, inboundConfirmed.ConfirmSourceId!.Value);
+            var reserveReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-WITH-RESERVE",
+                Lines = [new(sku.Id, "2", "GR-LATE", "2026-11-30", "12400")] };
+            var reserveTask = Read<JsonElement>(active, C2 + "/reserve", reserveInput, active.ReceiverToken);
+            var reserveReceiptTask = Read<App03ReceiptOutcome>(active, receiptApi + "/post", reserveReceipt);
+            await Task.WhenAll(reserveTask, reserveReceiptTask);
+            var reserveResult = await reserveTask;
+            var reserveReceiptResult = await reserveReceiptTask;
+            Ensure(reserveResult.GetProperty("status").GetString() == "APPLIED" &&
+                reserveReceiptResult.Code == "APPLIED", "Receipt/Reserve did not both apply.");
+            var inboundRight = (await Read<C3RightView[]>(active, C3 + $"/trips/{next.Id}/rights", token: active.ReceiverToken))
+                .Single(r => r.OrderId == inboundOrder);
+            var heldLots = (await db.QueryAsync<(string Code, decimal Quantity)>("""
+                SELECT l.Code,h.Quantity FROM dbo.F03LotHold h JOIN dbo.F03Lot l ON l.TenantId=h.TenantId AND l.Id=h.LotId
+                WHERE h.TenantId=@Tenant AND h.StockRightId=@Right
+                """, new { Tenant, Right = inboundRight.Id })).ToArray();
+            Ensure(heldLots.Length == 1 && heldLots[0] == ("GR-EARLY", 2m), "Reserve did not pick the newly received earliest lot.");
+            var afterReserve = await ReadBalances(db);
+            Ensure(afterReserve == new DayBalance(3, 12, 148800, 64000, 3), "Receipt/Reserve changed custody incorrectly.");
+            var reservedPool = await db.QuerySingleAsync<(decimal OnHand, decimal Allocated)>("""
+                SELECT OnHandBaseQuantity,AllocatedBaseQuantity FROM dbo.StockPool
+                WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
+                """, new { Tenant, Location = warehouse.Id, Sku = sku.Id });
+            Ensure(reservedPool == (12m, 2m), "Receipt/Reserve pool or allocation differs.");
+
+            var loadInput = new C3LoadInput(Guid.NewGuid(), next.Id, [new(inboundRight.Id, 2, 2)]);
+            var loadReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-WITH-LOAD",
+                Lines = [new(sku.Id, "1", "GR-LATE", "2026-11-30", "12400")] };
+            var loadTask = Read<JsonElement>(active, C3 + "/load", loadInput, active.ReceiverToken);
+            var loadReceiptTask = Read<App03ReceiptOutcome>(active, receiptApi + "/post", loadReceipt);
+            await Task.WhenAll(loadTask, loadReceiptTask);
+            var loadResult = await loadTask;
+            var loadReceiptResult = await loadReceiptTask;
+            Ensure(loadResult.GetProperty("status").GetString() == "APPLIED" &&
+                loadReceiptResult.Code == "APPLIED", "Receipt/Load did not both apply.");
+            var loaded = (await db.QueryAsync<(string Code, decimal Quantity, decimal Cost)>("""
+                SELECT l.Code,f.Quantity,m.CostAmount
+                FROM dbo.F03LotLoad f
+                JOIN dbo.F03Lot l ON l.TenantId=f.TenantId AND l.Id=f.LotId
+                JOIN dbo.TripManifestLine t ON t.TenantId=f.TenantId AND t.Id=f.ManifestLineId
+                JOIN dbo.PhysicalStockMovement m ON m.TenantId=t.TenantId AND m.TripManifestLineId=t.Id
+                WHERE t.TenantId=@Tenant AND t.StockRightId=@Right
+                """, new { Tenant, Right = inboundRight.Id })).ToArray();
+            Ensure(loaded.Length == 1 && loaded[0] == ("GR-EARLY", 2m, 24800m), "Load lot or moving-average cost differs.");
+            var afterLoad = await ReadBalances(db);
+            Ensure(afterLoad == new DayBalance(3, 11, 136400, 64000, 3), "Receipt/Load changed warehouse Q/V or unrelated posting.");
+            var loadedPool = await db.QuerySingleAsync<(decimal OnHand, decimal Allocated)>("""
+                SELECT OnHandBaseQuantity,AllocatedBaseQuantity FROM dbo.StockPool
+                WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
+                """, new { Tenant, Location = warehouse.Id, Sku = sku.Id });
+            Ensure(loadedPool == (11m, 0m), "Receipt/Load pool lost or double-counted stock.");
+            var vehicleStock = await db.QuerySingleAsync<(decimal Quantity, decimal Cost)>("""
+                SELECT b.OnHandBaseQuantity,b.OnHandCostAmount FROM dbo.PhysicalStockBalance b
+                JOIN dbo.Trip t ON t.TenantId=b.TenantId AND t.VehicleLocationId=b.StockLocationId
+                WHERE b.TenantId=@Tenant AND t.Id=@Trip AND b.SkuId=@Sku
+                """, new { Tenant, Trip = next.Id, Sku = sku.Id });
+            Ensure(vehicleStock == (2m, 24800m), "Load did not transfer the exact received-stock carrying value to the vehicle.");
+            var ownerReport = await Read<JsonElement>(active, "/api/synthetic/app03/owner-overview",
+                token: active.FinanceCredentials!["OWNER"]);
+            decimal OwnerValue(string metric, Guid id, Guid related)
+            {
+                var row = ownerReport.GetProperty("metrics").EnumerateArray()
+                    .Where(m => m.GetProperty("metric").GetString() == metric)
+                    .SelectMany(m => m.GetProperty("sources").EnumerateArray().ToArray())
+                    .Single(s => s.GetProperty("id").GetGuid() == id && s.GetProperty("relatedId").GetGuid() == related);
+                var value = row.GetProperty("value");
+                return decimal.Parse(value.GetString()!, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            var earlyLot = await db.QuerySingleAsync<Guid>("""
+                SELECT Id FROM dbo.F03Lot WHERE TenantId=@Tenant AND SkuId=@Sku AND Code='GR-EARLY'
+                """, new { Tenant, Sku = sku.Id });
+            var nextVehicle = await db.QuerySingleAsync<Guid>("SELECT VehicleLocationId FROM dbo.Trip WHERE TenantId=@Tenant AND Id=@Trip",
+                new { Tenant, Trip = next.Id });
+            var ownerStock = new { quantity = OwnerValue("main-qty", warehouse.Id, sku.Id),
+                value = OwnerValue("main-value", warehouse.Id, sku.Id),
+                mainEarly = OwnerValue("main-lots", earlyLot, warehouse.Id),
+                vehicleEarly = OwnerValue("vehicle-lots", earlyLot, nextVehicle) };
+            Ensure(ownerStock.quantity == 11m && ownerStock.value == 136400m &&
+                ownerStock.mainEarly == 3m && ownerStock.vehicleEarly == 2m, "Owner report lost or double-counted inbound lot facts.");
+            var peerAfterLoad = await DevF01Evidence.Capture(run, receiptTables);
+            Ensure(beforeReceipt.Where(row => row.Tenant != Tenant).SequenceEqual(peerAfterLoad.Where(row => row.Tenant != Tenant)),
+                "Receipt/Reserve/Load changed peer effects.");
+
+            // Browser submits once through the real Vite/API/SQL path, drops only
+            // the committed response, then recovers by payload hash after reload.
+            var browserFolder = Directory.CreateDirectory(Path.Combine(root, "TestResults", "app03-2", run.Id, "goods-receipt-browser")).FullName;
+            var browserStart = new ProcessStartInfo("node")
+            {
+                WorkingDirectory = Path.Combine(root, "web"), UseShellExecute = false, CreateNoWindow = true
+            };
+            foreach (string arg in new[] { "node_modules/@playwright/test/cli.js", "test", "--config", "playwright.app03-goods-receipt.config.ts" })
+                browserStart.ArgumentList.Add(arg);
+            browserStart.Environment["APP02C1_WEB_URL"] = active.WebUrl;
+            browserStart.Environment["APP02C1_RUN_ID"] = run.Id;
+            browserStart.Environment["APP03_RECEIVER_TOKEN"] = active.ReceiverToken;
+            browserStart.Environment["APP03_EVIDENCE_DIR"] = browserFolder;
+            using (var browser = Process.Start(browserStart) ?? throw new InvalidOperationException("Cannot start receipt browser verification."))
+            {
+                try
+                {
+                    await browser.WaitForExitAsync(ct);
+                    Ensure(browser.ExitCode == 0, $"Receipt browser verification exited {browser.ExitCode}.");
+                }
+                finally
+                {
+                    if (!browser.HasExited)
+                    {
+                        browser.Kill(entireProcessTree: true);
+                        await browser.WaitForExitAsync(CancellationToken.None);
+                    }
+                }
+            }
+            var browserProof = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(browserFolder, "receipt-browser.json"), ct));
+            var browserSource = browserProof.GetProperty("sourceId").GetGuid();
+            Ensure(await db.QuerySingleAsync<int>("""
+                SELECT COUNT(*) FROM dbo.BusinessSource s
+                JOIN dbo.BusinessSourceLine l ON l.TenantId=s.TenantId AND l.BusinessSourceId=s.Id
+                JOIN dbo.LedgerEffect e ON e.TenantId=l.TenantId AND e.BusinessSourceLineId=l.Id
+                WHERE s.TenantId=@Tenant AND s.Id=@Source AND s.SourceNumber='GR-BROWSER-ACK' AND s.SourceKind='GOODS_RECEIPT'
+                    AND e.EffectKey='RECEIPT-IN' AND e.QuantityDelta=1 AND e.AmountDelta=12400
+                """, new { Tenant, Source = browserSource }) == 1, "Browser recovery did not prove exactly one source-bound effect.");
+            var afterBrowser = await ReadBalances(db);
+            Ensure(afterBrowser == new DayBalance(3, 12, 148800, 64000, 3), "Browser lost-ACK recovery duplicated or lost receipt Q/V.");
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -573,7 +706,11 @@ internal static class App03DevSessionEvidence
                     appliedReceipt, receiptRecovered, receiptReplay, receiptAfterResume, beforeReceipt, afterReceipt,
                     rollback = new { faultReceipt.CommandId, beforeFault, afterFaultRetry, faultReplay },
                     concurrency = new { commands = new[] { concurrentA.CommandId, concurrentB.CommandId }, concurrentResults,
-                        expected = new { quantity = 10, value = 124000, earlyLot = 5 }, actual = concurrentActual, afterConcurrent } },
+                        expected = new { quantity = 10, value = 124000, earlyLot = 5 }, actual = concurrentActual, afterConcurrent },
+                    reserveLoad = new { inboundOrder, right = inboundRight.Id, reserveInput.CommandId, reserveReceiptResult,
+                        reserveResult, heldLots, afterReserve, reservedPool, loadCommandId = loadInput.CommandId, loadResult,
+                        loadReceiptResult, loaded, afterLoad, loadedPool, vehicleStock, ownerStock },
+                    browser = new { proof = browserProof, actual = afterBrowser } },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
                 verified = new[] { "Stop and Resume at the same browser origin", "startup failure preserves rows", "old credential rejected",
