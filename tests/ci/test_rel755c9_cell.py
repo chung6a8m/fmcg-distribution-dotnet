@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"tools"))
-from verify_rel755c9_cell import inspect_rows, inspect_relay, read_records
+from verify_rel755c9_cell import inspect_rows, inspect_relay, read_records, inspect_original_log_coverage
 
 def row(stage,time,role="api",**fields):
     result=dict(stage=stage,elapsedMs=time,operation=None,label=None,bytes=None,outcome=None)
@@ -65,6 +65,27 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaises(ValueError): read_records(root,path,0)
             (root/path).unlink()
             with self.assertRaises(OSError): read_records(root,path,0)
+
+    def test_original_log_coverage_retains_late_proxy_failure(self):
+        report = dict(api={"completed": {"operations": [{"label": "api-log"}, {"label": "sql-trace-log"}]}},
+            proxy={"client-close": {"markers": {"event-ingress": [1], "event-client-close": [2]},
+                "operations": [{"label": "log-ingress"}, {"label": "log-client-close"}]}},
+            relay=[dict(role="api", kind="D2_PEER_HTTP", phase="start"),
+                dict(role="api", kind="REL755C8_SQL_TRACE", phase="record"),
+                dict(role="proxy", kind="DEV_HTTP_PROXY", phase="ingress"),
+                dict(role="proxy", kind="DEV_HTTP_PROXY", phase="client-close")])
+        self.assertEqual([], inspect_original_log_coverage(report))
+        report["relay"].extend(dict(role="proxy", kind="DEV_HTTP_PROXY", phase=phase)
+            for phase in ("upstream-aborted", "upstream-error"))
+        self.assertEqual(["proxyEventCoverage:upstream-aborted", "proxyEventCoverage:upstream-error",
+            "proxyLogCoverage:upstream-aborted", "proxyLogCoverage:upstream-error"],
+            inspect_original_log_coverage(report))
+
+    def test_missing_original_api_log_timing_is_a_gap(self):
+        report = dict(api={"completed": {"operations": [{"label": "api-log"}]}}, proxy={},
+            relay=[dict(role="api", kind="D2_PEER_HTTP", phase="start"),
+                dict(role="api", kind="REL755C8_SQL_TRACE", phase="record")])
+        self.assertEqual(["apiLogCoverage:sql-trace-log"], inspect_original_log_coverage(report))
 
 if __name__=="__main__":
     unittest.main()

@@ -105,6 +105,35 @@ def inspect_relay(row, receipt, p, prior):
                      queueMs=b-a, forwardMs=c-b, fault=row["fault"])
 
 
+def inspect_original_log_coverage(report):
+    """Match original sink timing coverage to the independently captured relay inventory."""
+    labels = {"D2_PEER_HTTP": "api-log", "REL755C8_SQL_TRACE": "sql-trace-log",
+              "REL755C8_SQL_COMPLETION": "sql-completion-log", "REL755C8_SQL_ABORT": "sql-abort-log"}
+    api = report["api"].get("completed", report["api"].get("pipeline", {}))
+    api_expected = collections.Counter(labels[x["kind"]] for x in report["relay"]
+        if x["role"] == "api" and x["kind"] in labels)
+    api_actual = collections.Counter(x["label"] for x in api.get("operations", [])
+        if x["label"] in labels.values())
+    proxy_expected = collections.Counter(x["phase"] for x in report["relay"]
+        if x["role"] == "proxy" and x["kind"] == "DEV_HTTP_PROXY")
+    proxy_markers, proxy_calls = collections.Counter(), collections.Counter()
+    for snapshot in report["proxy"].values():
+        proxy_markers.update({k.removeprefix("event-"): len(v)
+            for k, v in snapshot["markers"].items() if k.startswith("event-")})
+        proxy_calls.update(x["label"].removeprefix("log-") for x in snapshot["operations"]
+            if x["label"].startswith("log-"))
+    gaps = []
+    for name, expected, actual in (
+        ("apiLogCoverage", api_expected, api_actual),
+        ("proxyEventCoverage", proxy_expected, proxy_markers),
+        ("proxyLogCoverage", proxy_expected, proxy_calls),
+    ):
+        for label in sorted(expected.keys() | actual.keys()):
+            if expected[label] != actual[label]:
+                gaps.append(f"{name}:{label}")
+    return gaps
+
+
 def expected_context():
     return dict(zip(("sourceHead","baseSha","checkout","run","attempt","scenario","os","mode"),
         (os.environ[k] for k in ("SOURCE_HEAD","BASE_SHA","GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT",
@@ -234,6 +263,7 @@ def verify(root, expected, relay_mode):
             gaps.append("apiRelayLifecycleMissing:"+ident)
         if not any(x["phase"]=="ingress" for x in proxy_relay):
             gaps.append("proxyRelayIngressMissing:"+ident)
+        gaps.extend(f"{gap}:{ident}" for gap in inspect_original_log_coverage(r))
     result.update(fixtureRunId=folder.name, captures=receipts, proxiedPairs=len(pairs), gaps=gaps,
                   requests=sorted(reports.values(),key=lambda p:p["elapsedMs"],reverse=True))
     if cell["scenarioOutcome"] != "success": return dict(result,status="SCENARIO_FAILED_OR_NOT_RUN")
