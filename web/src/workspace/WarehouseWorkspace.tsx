@@ -17,6 +17,7 @@ const messages: Record<string, string> = {
   WAREHOUSE_READ_ONLY: 'Kho hiện hữu hoặc đang hoạt động không được đổi mã trong increment này.',
   STALE_VERSION: 'Kho đã thay đổi. Chọn lại kho từ danh sách mới trước khi sửa tiếp.',
   COMMAND_ID_INVALID: 'Mã yêu cầu không hợp lệ.',
+  COMMAND_PAYLOAD_CONFLICT: 'Mã yêu cầu đã được sử dụng cho nội dung khác. Nội dung đang nhập chưa được lưu.',
 }
 
 function restore(key: string): Pending | null {
@@ -97,6 +98,9 @@ export function WarehouseWorkspace({ token, identity, offline }: { token: string
       const rejected = (outcome.httpStatus === 400 && ['WAREHOUSE_FIELDS_INVALID', 'COMMAND_ID_INVALID'].includes(outcome.code))
         || (outcome.httpStatus === 404 && outcome.code === 'WAREHOUSE_NOT_FOUND')
         || (outcome.httpStatus === 409 && ['WAREHOUSE_CODE_IN_USE', 'WAREHOUSE_READ_ONLY', 'STALE_VERSION'].includes(outcome.code))
+        // A confirmed same-ID/different-payload conflict is not a lost ACK.
+        // Looking up that ID could return APPLIED for the other payload.
+        || (!lookup && outcome.httpStatus === 409 && outcome.code === 'COMMAND_PAYLOAD_CONFLICT')
       if (!applied && !rejected) throw new Error('Unknown or conflicting result')
       forgetPending(key, command.commandId)
       setPending(null)

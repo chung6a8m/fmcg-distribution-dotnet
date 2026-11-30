@@ -29,3 +29,9 @@ Các verifier tạo scratch riêng; không chạy trên phiên Owner. Chưa có 
 4. Stop và Resume cùng RunId, dùng mã truy cập mới, tìm lại WH-002. Không Remove hoặc Start mới để kiểm persistence.
 
 Tên/địa chỉ kho và kích hoạt kho chưa thuộc phạm vi này; cần quyết định riêng nếu muốn mở rộng schema hoặc cho dùng kho trong nghiệp vụ.
+
+## Independent review — PR #217
+
+- F217-01: Verify now requires the two exact committed warehouse command receipts, checks the precise rejection codes, and preserves a two-tenant digest of all WAREHOUSE rows (including RowVersion) across lifecycle checkpoints. The deliberate peer VEHICLE toggle used by NextDay does not invalidate that warehouse-only digest.
+- F217-02: a confirmed same-ID/different-payload conflict is a rejection, not UNKNOWN. The workspace preserves the form, clears that rejected pending request and does not offer lookup/replay of the conflicting ID as if it proved the submitted payload. VerifyWorkspace exercises an actual conflict and the generic C1 outcome route exclusion.
+- Required Full CI still executes Verify and VerifyWorkspace; VerifyAcceptance is a separate existing operator/diagnostic command, not an additional claim of hosted CI acceptance. Both fixes require hosted verification on the final HEAD. No business, schema, CI gate, timeout or authorization changes.

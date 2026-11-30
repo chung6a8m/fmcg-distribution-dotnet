@@ -82,6 +82,26 @@ test('one session moves through real A workspaces and isolates a lost return ACK
   await page.getByLabel('Mã kho', { exact: true }).fill('wh-workspace-02')
   await page.getByRole('button', { name: 'Lưu kho', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('Mã đã được sử dụng')
+  // Inject a competing payload under the new command ID, then submit the
+  // actual form payload once. A real 409 must not become a recoverable ACK.
+  await page.getByLabel('Mã kho', { exact: true }).fill('WH-CONFLICT-REQUESTED')
+  await page.route('**' + warehouseEndpoint + '/save', async route => {
+    const original = route.request().postDataJSON()
+    const committed = await route.fetch({
+      maxRetries: 0, postData: JSON.stringify({ ...original, code: 'WH-CONFLICT-COMMITTED' }),
+    })
+    expect(committed.status()).toBe(200)
+    await route.continue()
+  }, { times: 1 })
+  await page.getByRole('button', { name: 'Lưu kho', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Mã yêu cầu đã được sử dụng cho nội dung khác')
+  await expect(page.getByLabel('Mã kho', { exact: true })).toHaveValue('WH-CONFLICT-REQUESTED')
+  await expect(page.getByRole('region', { name: 'Khôi phục yêu cầu' })).toHaveCount(0)
+  await expect(page.getByText('Đã lưu kho vào cơ sở dữ liệu.')).toHaveCount(0)
+  const conflictRows = await get(warehouseEndpoint) as { code: string }[]
+  expect(conflictRows.filter(row => row.code === 'WH-CONFLICT-COMMITTED')).toHaveLength(1)
+  expect(conflictRows.some(row => row.code === 'WH-CONFLICT-REQUESTED')).toBe(false)
+  expect((await request.get(c1 + '/commands/' + warehouseCommandId, { headers: headers(source) })).status()).toBe(404)
   const peerWarehouses = await get(warehouseEndpoint, peer) as { code: string }[]
   expect(peerWarehouses.some(row => row.code === 'WH-WORKSPACE-02')).toBe(false)
   expect((await request.get(warehouseEndpoint, { headers: headers(finance) })).status()).toBe(403)
