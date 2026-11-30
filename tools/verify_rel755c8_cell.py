@@ -89,18 +89,39 @@ def attribution_gaps(t, arm):
         require(x["probe"] in (None,"send-enter","request-headers-stop","read-pending"),"probe")
     gaps=[]
     if t["attributionDropped"]: gaps.append("attributionOverflow")
-    if t["outcome"]=="RESPONSE_PARSED" and t["route"]!="LOCAL_DROP_ACK":
+    # Missing evidence on a failed request is a gap, not proof that a phase ran.
+    if t["outcome"] in ("RESPONSE_PARSED","HTTP_TIMEOUT","HTTP_TRANSPORT_FAILURE",
+                        "CALLER_CANCELLED","CANCELLED_UNKNOWN","HTTP_STATUS_FAILURE",
+                        "RESPONSE_PROCESSING_FAILURE") and t["route"]!="LOCAL_DROP_ACK":
         if not any(x["phase"]=="event-RequestHeadersStart" and type(x["connectionId"]) is int for x in rows): gaps.append("connectionUnbound")
         if arm=="transport":
             writes={x["streamId"] for x in rows if x["phase"]=="stream-write-start"}
-            reads={x["streamId"] for x in rows if x["phase"]=="stream-read-complete" and (x["bytes"] or 0)>0}
+            reads={x["streamId"] for x in rows if x["phase"]=="stream-read-start"}
             if not ((writes & reads)-{None}): gaps.append("streamUnbound")
+            operations={}
             for x in rows:
-                if x["phase"]=="stream-read-issued" and x["synchronous"] is False:
-                    terminal=[y for y in rows if y["phase"]=="stream-read-task-terminal" and y["streamId"]==x["streamId"] and y["operation"]==x["operation"]]
-                    if len(terminal)!=1 or terminal[0]["elapsedMs"]<x["elapsedMs"]: gaps.append("readTerminalUnobserved")
+                if x["phase"].startswith("stream-read-"):
+                    key=(x["streamId"],x["operation"])
+                    if None in key: gaps.append("readIdentityUnbound"); continue
+                    operations.setdefault(key,{}).setdefault(x["phase"],[]).append(x)
+            pending_read=False
+            for op in operations.values():
+                start=op.get("stream-read-start",[])
+                issued=op.get("stream-read-issued",[])
+                terminal=op.get("stream-read-task-terminal",[])
+                ended=op.get("stream-read-complete",[])+op.get("stream-read-fault",[])
+                if len(start)!=1 or len(ended)!=1 or len(issued)>1 or len(terminal)>1:
+                    gaps.append("readLifecycleIncomplete")
+                elif ended[0]["elapsedMs"]<start[0]["elapsedMs"] or (issued and not start[0]["elapsedMs"]<=issued[0]["elapsedMs"]<=ended[0]["elapsedMs"]):
+                    gaps.append("readLifecycleOrder")
+                if len(issued)==1 and issued[0]["synchronous"] is False:
+                    pending_read=True
+                    if len(terminal)!=1 or terminal[0]["elapsedMs"]<issued[0]["elapsedMs"]: gaps.append("readTerminalUnobserved")
+                    elif len(ended)==1 and terminal[0]["elapsedMs"]>ended[0]["elapsedMs"]:
+                        # This race is possible; no positive dispatch latency can be inferred.
+                        gaps.append("readTerminalAfterContinuation")
             probes=["send-enter","request-headers-stop"]
-            if any(x["phase"]=="scheduler-enqueue" and x["probe"]=="read-pending" for x in rows): probes.append("read-pending")
+            if pending_read or any(x["phase"]=="scheduler-enqueue" and x["probe"]=="read-pending" for x in rows): probes.append("read-pending")
             for probe in probes:
                 enqueued=[x["elapsedMs"] for x in rows if x["phase"]=="scheduler-enqueue" and x["probe"]==probe]
                 ran=[x["elapsedMs"] for x in rows if x["phase"]=="scheduler-run" and x["probe"]==probe]
@@ -124,7 +145,7 @@ def inspect_sql(row, p):
         utc(event["utc"])
         require(event["kind"] in ("phase","fault") and isinstance(event["stage"],str),"sqlStage")
         if event["spid"] is not None:
-            require(type(event["spid"]) is int and event["spid"]>0 and event["tenant"] in ("tenant-a","tenant-b") and
+            require(type(event["spid"]) is int and event["spid"]>0 and event["tenant"] == p["tenant"] and event["tenant"] in ("tenant-a","tenant-b") and
                 re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",event["connectionId"] or ""),"sqlOwnedConnection")
         prior=x
         stages.append(event["stage"])
