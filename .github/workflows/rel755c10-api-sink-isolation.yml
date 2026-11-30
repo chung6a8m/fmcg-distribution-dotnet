@@ -1,14 +1,14 @@
-name: REL755C9 post-commit response delivery D2 diagnostics (nonofficial)
+name: REL755C10 API diagnostic sink isolation D2 (nonofficial)
 on:
   pull_request:
     branches: [main]
     paths:
-      - '.github/workflows/rel755c9-post-commit-delivery.yml'
+      - '.github/workflows/rel755c10-api-sink-isolation.yml'
 permissions:
   contents: read
 jobs:
   compare:
-    name: REL755C9 ${{ matrix.os }} / ${{ matrix.relayMode }}
+    name: REL755C10 ${{ matrix.os }} / ${{ matrix.sinkMode }} / iteration ${{ matrix.iteration }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -16,7 +16,8 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
         scenario: [D2]
-        relayMode: [inline, buffered]
+        sinkMode: [sync, queued]
+        iteration: [1, 2]
         include:
           - os: windows-2022
             build: 20348
@@ -32,7 +33,9 @@ jobs:
       EXPECTED_BUILD: ${{ matrix.build }}
       EXPECTED_POLICY: ${{ matrix.policy }}
       RECEIPT_MODE: transport
-      RELAY_MODE: ${{ matrix.relayMode }}
+      RELAY_MODE: buffered
+      SINK_MODE: ${{ matrix.sinkMode }}
+      C10_ITERATION: ${{ matrix.iteration }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,7 +45,7 @@ jobs:
         run: |
           $checkout = (git rev-parse HEAD).Trim()
           New-Item -ItemType Directory TestResults -Force | Out-Null
-          [ordered]@{schema='REL755C8_CELL_V1';c9Schema='REL755C9_CELL_V1';relayMode=$env:RELAY_MODE;sourceHead=$env:SOURCE_HEAD;baseSha=$env:BASE_SHA;checkout=$checkout;
+          [ordered]@{schema='REL755C8_CELL_V1';c9Schema='REL755C9_CELL_V1';c10Schema='REL755C10_CELL_V1';relayMode=$env:RELAY_MODE;sinkMode=$env:SINK_MODE;iteration=$env:C10_ITERATION;sourceHead=$env:SOURCE_HEAD;baseSha=$env:BASE_SHA;checkout=$checkout;
             run=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;scenario=$env:SCENARIO;
             os=$env:EXPECTED_OS;build=[Environment]::OSVersion.Version.Build;imageVersion=$env:ImageVersion;
             policy=$env:EXPECTED_POLICY;mode=$env:RECEIPT_MODE;scope='NONOFFICIAL_DIAGNOSTIC_ONLY';startedUtc=[DateTime]::UtcNow.ToString('O')} |
@@ -127,6 +130,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Transport regression failed' }
           dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 4 -- --filter-class FmcgDms.Api.Tests.Rel755c9ResponseTests --report-trx --results-directory TestResults/rel755c9-response
           if ($LASTEXITCODE -ne 0) { throw 'Response/relay regression failed' }
+          dotnet test tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 3 -- --filter-class FmcgDms.Api.Tests.Rel755c10SinkTests --report-trx --results-directory TestResults/rel755c10-sink
+          if ($LASTEXITCODE -ne 0) { throw 'Controlled API sink regression failed' }
           # Both real Vite integration fixtures own localhost:5116; run files serially.
           node --test --test-concurrency=1 web/tests/app03-resume-proxy.test.mjs web/tests/app03-resume-vite.integration.test.mjs web/tests/dev-http-proxy.test.mjs web/tests/dev-http-vite.integration.test.mjs web/tests/rel755c9-response.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Proxy regression failed' }
@@ -136,6 +141,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Attribution verifier regression failed' }
           python -B -m unittest discover -s tests/ci -p test_rel755c9_cell.py -v
           if ($LASTEXITCODE -ne 0) { throw 'Response delivery verifier regression failed' }
+          python -B -m unittest discover -s tests/ci -p test_rel755c10_cell.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'API sink verifier regression failed' }
       - name: Execute original scenario exactly once
         id: scenario
         shell: pwsh
@@ -143,7 +150,8 @@ jobs:
           FMCG_REL755C7_MODE: deferred
           FMCG_REL755C8_WITNESS: "1"
           FMCG_REL755C8_TRANSPORT: "1"
-          FMCG_REL755C9_MODE: ${{ matrix.relayMode }}
+          FMCG_REL755C9_MODE: buffered
+          FMCG_REL755C10_SINK: ${{ matrix.sinkMode }}
           FMCG_APP03_SETTLEMENT_WITNESS: '0'
           FMCG_D2_PEER_WITNESS: '1'
         run: |
@@ -170,15 +178,19 @@ jobs:
       - name: Verify C9 response and relay witnesses without promoting failure
         if: always()
         run: python -B tools/verify_rel755c9_cell.py
+      - name: Verify C10 original sink timing without promoting failure
+        if: always()
+        run: python -B tools/verify_rel755c10_cell.py
       - name: Preserve original receipts even on failure
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: rel755c9-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-${{ matrix.relayMode }}
+          name: rel755c10-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-${{ matrix.sinkMode }}-${{ matrix.iteration }}
           path: |
             TestResults/rel755c8-cell.json
             TestResults/rel755c8-verification.json
             TestResults/rel755c9-verification.json
+            TestResults/rel755c10-verification.json
             TestResults/LocalDbBootstrap/
             TestResults/LAB-E02/
             TestResults/app02d2/
@@ -187,6 +199,7 @@ jobs:
             TestResults/rel755c8-sql/
             TestResults/rel755c8-transport/
             TestResults/rel755c9-response/
+            TestResults/rel755c10-sink/
             web/test-results-app02d2/
           if-no-files-found: error
           retention-days: 30

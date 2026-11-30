@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace FmcgDms.Demo;
 
@@ -12,6 +14,9 @@ internal sealed class Rel755c9StdoutRelay
     private const int MaxRecords = 8192;
     private const int MaxChars = 32 * 1024 * 1024;
     private readonly string directory, source, role, mode;
+    private readonly string? sinkMode;
+    private readonly List<string> sinkRows = [];
+    private int sinkChars, sinkDropped;
     private readonly int childPid;
     private readonly Action<string> forward;
     private readonly long stamp = Stopwatch.GetTimestamp();
@@ -22,7 +27,7 @@ internal sealed class Rel755c9StdoutRelay
     private readonly Thread? worker;
     private int dropped, witnessChars, overflow, forwardFaults;
     private long sequence;
-    private sealed record Identity(string Id, string Route, string Kind, string Phase);
+    private sealed record Identity(string Id, string Route, string Kind, string Phase, string? LineHash = null);
     private sealed record Line(string Text, long Sequence, double ReceivedMs, Identity? Identity);
 
     internal static string? Mode => Rel755c7ClientTrace.C8Enabled &&
@@ -32,14 +37,19 @@ internal sealed class Rel755c9StdoutRelay
     internal static Rel755c9StdoutRelay? TryCreate(string? directory, string? source, string role, int pid)
     {
         if (directory is null || source is null || Mode is not { } mode || role is not ("api" or "proxy")) return null;
-        try { return new(directory, source, role, mode, pid, Console.WriteLine); }
+        try
+        {
+            string? sink = Environment.GetEnvironmentVariable("FMCG_REL755C10_SINK");
+            return new(directory, source, role, mode, pid, Console.WriteLine,
+                role == "api" && mode == "buffered" && sink is ("sync" or "queued") ? sink : null);
+        }
         catch { return null; }
     }
 
-    internal Rel755c9StdoutRelay(string directory, string source, string role, string mode, int childPid, Action<string> forward)
+    internal Rel755c9StdoutRelay(string directory, string source, string role, string mode, int childPid, Action<string> forward, string? sinkMode = null)
     {
         this.directory = directory; this.source = source; this.role = role; this.mode = mode;
-        this.childPid = childPid; this.forward = forward;
+        this.childPid = childPid; this.forward = forward; this.sinkMode = sinkMode;
         if (mode == "buffered")
         {
             var buffer = new BlockingCollection<Line>(256);
@@ -77,7 +87,8 @@ internal sealed class Rel755c9StdoutRelay
         if (split <= 0) return null;
         string kind = data[..split];
         bool isNew = kind is "REL755C9_API" or "REL755C9_PROXY";
-        if (!isNew && kind is not ("D2_PEER_HTTP" or "REL755C8_SQL_TRACE" or "REL755C8_SQL_ABORT"
+        bool isSink = sinkMode is not null && kind == "REL755C10_SINK";
+        if (!isNew && !isSink && kind is not ("D2_PEER_HTTP" or "REL755C8_SQL_TRACE" or "REL755C8_SQL_ABORT"
             or "REL755C8_SQL_COMPLETION" or "DEV_HTTP_PROXY")) return null;
         if (data.Length > 65536) { lock (gate) dropped++; return null; }
         string json = data[(split + 1)..];
@@ -99,6 +110,18 @@ internal sealed class Rel755c9StdoutRelay
                 "upstream-end" => "upstream-end", "upstream-aborted" => "upstream-aborted", "upstream-error" => "upstream-error",
                 "client-finish" => "client-finish", "client-close" => "client-close", "proxy-error" => "proxy-error", _ => "other"
             };
+        if (isSink)
+        {
+            lock (gate)
+            {
+                if (row.GetProperty("schema").GetString() != "REL755C10_SINK_V1" ||
+                    row.GetProperty("apiPid").GetInt32() != childPid || row.GetProperty("mode").GetString() != sinkMode ||
+                    sinkRows.Count >= MaxRecords || sinkChars + json.Length > MaxChars) sinkDropped++;
+                else { sinkRows.Add(json); sinkChars += json.Length; }
+            }
+            // Forward the line unchanged; do not change the C9 relay inventory.
+            return null;
+        }
         if (isNew)
         {
             lock (gate)
@@ -107,7 +130,10 @@ internal sealed class Rel755c9StdoutRelay
                 else { witness.Add(json); witnessChars += json.Length; }
             }
         }
-        return new(id, route, kind, phase);
+        string? hash = sinkMode is not null && kind is ("D2_PEER_HTTP" or "REL755C8_SQL_TRACE" or
+            "REL755C8_SQL_ABORT" or "REL755C8_SQL_COMPLETION")
+            ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(data))) : null;
+        return new(id, route, kind, phase, hash);
     }
 
     private void Forward(Line line)
@@ -126,7 +152,7 @@ internal sealed class Rel755c9StdoutRelay
                 timings.Add(new { schema = "REL755C9_RELAY_V1", id = identity.Id, route = identity.Route,
                     kind = identity.Kind, phase = identity.Phase, sequence = line.Sequence, childPid,
                     parentPid = Environment.ProcessId, receivedMs = line.ReceivedMs, forwardStartMs = started,
-                    forwardEndMs = ended, fault });
+                    forwardEndMs = ended, fault, lineHash = identity.LineHash });
             }
         }
         catch { lock (gate) dropped++; }
@@ -147,8 +173,17 @@ internal sealed class Rel755c9StdoutRelay
             }
             string captureId = Guid.NewGuid().ToString("N");
             string path = Path.Combine(directory, "rel755c9-" + role + "-" + captureId);
-            string[] raw; object[] relay; int lost;
-            lock (gate) { raw = witness.ToArray(); relay = timings.ToArray(); lost = dropped; }
+            string[] raw, sink; object[] relay; int lost, lostSink;
+            lock (gate)
+            {
+                raw = witness.ToArray(); relay = timings.ToArray(); lost = dropped;
+                sink = sinkRows.ToArray(); lostSink = sinkDropped;
+            }
+            if (sinkMode is not null)
+            {
+                using var output = new StreamWriter(File.Open(path + "-sink.ndjson", FileMode.CreateNew));
+                foreach (var row in sink) output.WriteLine(row);
+            }
             using (var output = new StreamWriter(File.Open(path + "-witness.ndjson", FileMode.CreateNew)))
                 foreach (var row in raw) output.WriteLine(row);
             using (var output = new StreamWriter(File.Open(path + "-relay.ndjson", FileMode.CreateNew)))
@@ -157,7 +192,8 @@ internal sealed class Rel755c9StdoutRelay
             JsonSerializer.Serialize(receipt, new { schema = "REL755C9_CAPTURE_V1", source, runId = Path.GetFileName(directory),
                 captureId, role, mode, childPid, parentPid = Environment.ProcessId, eof = true, drained,
                 witnessCount = raw.Length, relayCount = relay.Length, dropped = lost,
-                overflow = Volatile.Read(ref overflow), forwardFaults = Volatile.Read(ref forwardFaults) });
+                overflow = Volatile.Read(ref overflow), forwardFaults = Volatile.Read(ref forwardFaults),
+                sinkMode, sinkCount = sink.Length, sinkDropped = lostSink });
         }
         catch { try { Console.Error.WriteLine("REL755C9 stdout receipt unavailable."); } catch { } }
     }

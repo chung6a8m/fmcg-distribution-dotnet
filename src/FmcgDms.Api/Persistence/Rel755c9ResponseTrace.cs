@@ -118,15 +118,31 @@ internal sealed class Rel755c9ResponseTrace : IDisposable
     private void End(long op, string label, string outcome = "returned")
         => Mark("operation-end", op, label, outcome: outcome);
 
-    // This is the original sink call, not an additional synchronous write.
-    internal void Write(string line)
+    // C9 labels retain caller-side duration; in C10 queued mode this is
+    // admission, not the actual sink call. The C10 record measures that separately.
+    internal void Write(string line) => MeasureWrite(line, () => write(line));
+
+    internal void WriteRecord(string kind, object row, string phase)
+    {
+        if (Rel755c10SinkPublisher.Active is not { } publisher)
+        {
+            Write(kind + " " + JsonSerializer.Serialize(row));
+            return;
+        }
+        long started = Stopwatch.GetTimestamp();
+        string line = kind + " " + JsonSerializer.Serialize(row);
+        double serializationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        MeasureWrite(line, () => publisher.Dispatch(write, line, id, route, kind, phase, serializationMs));
+    }
+
+    private void MeasureWrite(string line, Action send)
     {
         string label = line.StartsWith("REL755C8_SQL_TRACE ", StringComparison.Ordinal) ? "sql-trace-log"
             : line.StartsWith("REL755C8_SQL_ABORT ", StringComparison.Ordinal) ? "sql-abort-log"
             : line.StartsWith("REL755C8_SQL_COMPLETION ", StringComparison.Ordinal) ? "sql-completion-log"
             : "api-log";
         long op = Begin(label);
-        try { write(line); End(op, label); }
+        try { send(); End(op, label); }
         catch { End(op, label, "fault"); throw; }
     }
 

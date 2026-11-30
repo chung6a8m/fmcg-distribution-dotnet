@@ -12,6 +12,7 @@ internal sealed class Rel755c8SqlTrace : IDisposable
     private readonly Rel755c8SqlTrace? prior;
     private readonly string id, route;
     private readonly Action<string> write;
+    private readonly Action<string, object, string>? emitRecord;
     private readonly long stamp = Stopwatch.GetTimestamp();
     private readonly object gate = new();
     private readonly List<object> events = [];
@@ -27,17 +28,18 @@ internal sealed class Rel755c8SqlTrace : IDisposable
         Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" &&
         Environment.GetEnvironmentVariable("FMCG_REL755C8_WITNESS") == "1";
 
-    private Rel755c8SqlTrace(string id, string route, Action<string> write)
+    private Rel755c8SqlTrace(string id, string route, Action<string> write, Action<string, object, string>? emitRecord)
     {
-        this.id = id; this.route = route; this.write = write;
+        this.id = id; this.route = route; this.write = write; this.emitRecord = emitRecord;
         prior = Current.Value; Current.Value = this;
         Add("request-start");
     }
 
-    internal static Rel755c8SqlTrace? Begin(string id, string route, bool enabled, Action<string> write) =>
+    internal static Rel755c8SqlTrace? Begin(string id, string route, bool enabled, Action<string> write,
+        Action<string, object, string>? emitRecord = null) =>
         enabled && route is ("C1_SESSION" or "C1_SHIP_TO" or "C2_SESSION" or "C2_DRAFT" or "C2_CONFIRM" or "C2_RESERVE" or "D2_POST" or "D2_LOOKUP") &&
         Guid.TryParseExact(id, "N", out var parsed) && parsed.ToString("N") == id
-            ? new(id, route, write) : null;
+            ? new(id, route, write, emitRecord) : null;
 
     private object Record(string kind, string value, Exception? error = null)
     {
@@ -96,6 +98,12 @@ internal sealed class Rel755c8SqlTrace : IDisposable
         catch { return default; }
     }
 
+    private void EmitRecord(string kind, object row)
+    {
+        if (emitRecord is not null) emitRecord(kind, row, "record");
+        else write(kind + " " + JsonSerializer.Serialize(row));
+    }
+
     private void EmitAbort()
     {
         // Record the last known phase even if the request never reaches normal middleware disposal.
@@ -108,9 +116,9 @@ internal sealed class Rel755c8SqlTrace : IDisposable
                 rows = events.ToArray(); wasTruncated = truncated;
                 last = Record("abort", stage);
             }
-            write("REL755C8_SQL_ABORT " + JsonSerializer.Serialize(new {
+            EmitRecord("REL755C8_SQL_ABORT", new {
                 schema = "REL755C8_SQL_ABORT_V1", id, route, apiPid = Environment.ProcessId,
-                truncated = wasTruncated, rows, last }));
+                truncated = wasTruncated, rows, last });
         }
         catch { }
     }
@@ -127,10 +135,10 @@ internal sealed class Rel755c8SqlTrace : IDisposable
                 {
                     object row;
                     lock (gate) row = Record("phase", "response-on-completed");
-                    write("REL755C8_SQL_COMPLETION " + JsonSerializer.Serialize(new {
+                    EmitRecord("REL755C8_SQL_COMPLETION", new {
                         schema = "REL755C8_SQL_COMPLETION_V1", id, route, apiPid = Environment.ProcessId,
                         responseStarted = context.Response.HasStarted,
-                        requestAborted = context.RequestAborted.IsCancellationRequested, row }));
+                        requestAborted = context.RequestAborted.IsCancellationRequested, row });
                 }
                 catch { }
                 return Task.CompletedTask;
@@ -158,9 +166,9 @@ internal sealed class Rel755c8SqlTrace : IDisposable
         {
             object[] rows; bool wasTruncated;
             lock (gate) { rows = events.ToArray(); wasTruncated = truncated; }
-            write("REL755C8_SQL_TRACE " + JsonSerializer.Serialize(new {
+            EmitRecord("REL755C8_SQL_TRACE", new {
                 schema = "REL755C8_SQL_TRACE_V1", id, route, apiPid = Environment.ProcessId,
-                truncated = wasTruncated, rows }));
+                truncated = wasTruncated, rows });
         }
         catch { }
     }
