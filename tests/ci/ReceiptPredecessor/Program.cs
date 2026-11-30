@@ -11,24 +11,27 @@ using Microsoft.Data.SqlClient;
 
 if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
     throw new PlatformNotSupportedException("The predecessor proof is hosted Windows scratch CI only.");
-if (args is not [var mode, var root, var source, var runId, var folder] ||
-    mode is not ("prepare" or "upgrade") || !Guid.TryParseExact(runId, "N", out var nonce) || nonce.ToString("N") != runId)
-    throw new ArgumentException("Expected prepare/upgrade, checkout, source SHA, new scratch RunId, evidence folder.");
-await new ReceiptUpgradeHarness(root, source, runId, folder).Run(mode);
+if (args is not [var mode, var root, var source, var runId, var folder, var priorSource] ||
+    mode is not ("prepare" or "upgrade") ||
+    priorSource is not ("f9ee98ba6131096ffa23c196511e5fbd8694654a" or "2af0a91984d7d6420de43dc8df95b948d428dab6") ||
+    !Guid.TryParseExact(runId, "N", out var nonce) || nonce.ToString("N") != runId)
+    throw new ArgumentException("Expected prepare/upgrade, checkout, source SHA, new scratch RunId, evidence folder, pinned predecessor SHA.");
+await new ReceiptUpgradeHarness(root, source, runId, folder, priorSource).Run(mode);
 
 [SupportedOSPlatform("windows")]
-internal sealed class ReceiptUpgradeHarness(string root, string source, string runId, string folder)
+internal sealed class ReceiptUpgradeHarness(string root, string source, string runId, string folder, string PriorSha)
 {
-    private const string PriorSha = "f9ee98ba6131096ffa23c196511e5fbd8694654a";
+    private bool Is01B => PriorSha == "2af0a91984d7d6420de43dc8df95b948d428dab6";
     private const string Goods = "/api/synthetic/app03/goods-receipts";
     private const string Skus = "/api/synthetic/app03/skus";
     private const string Customers = "/api/synthetic/app02c1/customers";
     private const string Warehouses = "/api/synthetic/app03/warehouses";
     private static readonly string[] Tenants = ["tenant-a", "tenant-b"];
-    private static readonly string[] Preserved = ["Sku", "Customer", "StockLocation", "C1Command", "PhysicalStockOpening",
+    private static readonly string[] PreservedBase = ["Sku", "Customer", "StockLocation", "C1Command", "PhysicalStockOpening",
         "PhysicalStockBalance", "F03Lot", "F03LotOpening", "F03Unit", "StockPool", "StockRight", "BQuota",
         "App03GoodsReceipt", "App03GoodsReceiptLine", "BusinessSource", "BusinessSourceLine",
         "BusinessCommand", "LedgerEffect", "ReceivableOpenItem", "SaleDelivery"];
+    private string[] Preserved => Is01B ? [.. PreservedBase, "App03ReceiptReadiness"] : PreservedBase;
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly Assembly demo = Assembly.Load("FmcgDms.Demo");
     private Func<object, Task>? observer;
@@ -95,12 +98,31 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                     Decimal(line, "currentQuantity") == Decimal(oldPair, "quantity") + 1 &&
                     Decimal(line, "currentValue") == Decimal(oldPair, "value") + 10000,
                     "Predecessor 01A receipt Q/V differs.");
+                JsonElement? receiveOnly = null;
+                if (Is01B)
+                {
+                    // This API call is served by the separately built 01B predecessor,
+                    // not the current assembly or a synthetic schema downgrade.
+                    var readyCommand = new { commandId = Guid.NewGuid(), warehouseId = Id(warehouse),
+                        warehouseVersion = oldWarehouse.GetProperty("version").GetString(),
+                        skuId = Id(sku), baseUom = "Chai", step = "0.5", confirmedEmpty = true };
+                    var ready = await Http(host, Goods + "/readiness", readyCommand, warehouse: true);
+                    Applied(ready, false);
+                    var inbound = new App03ReceiptInput(Guid.NewGuid(), Id(warehouse), "GR-UPGRADE-01B", "", true,
+                        [new(Id(sku), "2.5", "GR-UPGRADE-LOT-B", "2026-11-30", "12000")]);
+                    var inboundPosted = await Http(host, Goods + "/post", inbound, warehouse: true);
+                    Applied(inboundPosted, false);
+                    var state = await PairState(Id(warehouse), Id(sku));
+                    Require(state == new StockProof(Id(ready), 0, 0, 2.5m, 30000m, 0, 0, 0, 0, 0, 1, 2.5m),
+                        "Real 01B predecessor did not preserve receive-only custody.");
+                    receiveOnly = JsonSerializer.SerializeToElement(new { readyCommand, ready, inbound, posted = inboundPosted, state }, Web);
+                }
                 prior = JsonSerializer.SerializeToElement(new { skuCommand, customerCommand, warehouseCommand,
-                    sku, customer, warehouse, oldWarehouse, receipt, posted, detail, oldPair }, Web);
+                    sku, customer, warehouse, oldWarehouse, receipt, posted, detail, oldPair, receiveOnly }, Web);
             });
             var versions = await Versions();
-            Require(versions.All(v => v.Contains(202611300001L) && !v.Contains(202611300002L)),
-                "Predecessor did not run with 01A-only schema in both tenants.");
+            Require(versions.All(v => v.Contains(202611300001L) && v.Contains(202611300002L) == Is01B && !v.Contains(202611300003L)),
+                "Predecessor migration profile differs from the pinned 01A/01B binary in both tenants.");
             await Save("predecessor.json", new { status = "PREDECESSOR_STOPPED", source, runId, demoHash, apiHash,
                 versions, prior, manifest = await Manifest(), digest = await Capture(), workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
                 workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") });
@@ -130,8 +152,9 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                 new Uri(Property<string>(host, "WebUrl")).Port == priorManifest.GetProperty("WebPort").GetInt32(),
                 "Resume changed the predecessor web origin.");
             var afterVersions = await Versions();
-            Require(beforeVersions.Zip(afterVersions).All(pair => pair.First.Append(202611300002L).Append(202611300003L).Order().SequenceEqual(pair.Second)),
-                "Upgrade did not add exactly 01B and the A stock readiness sidecar in both tenants.");
+            long[] added = Is01B ? [202611300003L] : [202611300002L, 202611300003L];
+            Require(beforeVersions.Zip(afterVersions).All(pair => pair.First.Concat(added).Order().SequenceEqual(pair.Second)),
+                "Upgrade did not add exactly the expected receipt sidecars in both tenants.");
             Require(JsonElement.DeepEquals(oldDigest, await Capture()), "Resume changed historical rows or reseeded masters.");
             foreach (var (path, command, result, warehouse) in new[]
             {
@@ -148,6 +171,35 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
             var priorDetail = await Http(host, Goods + "/" + Id(old.GetProperty("posted")), warehouse: true);
             Require(JsonElement.DeepEquals(old.GetProperty("detail"), priorDetail), "01A receipt detail changed on upgrade.");
             Require(JsonElement.DeepEquals(oldDigest, await Capture()), "Replay changed predecessor rows.");
+            if (Is01B)
+            {
+                var priorPair = old.GetProperty("receiveOnly");
+                var readyReplay = await Http(host, Goods + "/readiness", priorPair.GetProperty("readyCommand"), warehouse: true);
+                var inboundReplay = await Http(host, Goods + "/post", priorPair.GetProperty("inbound"), warehouse: true);
+                Applied(readyReplay, true); Applied(inboundReplay, true);
+                Require(Id(readyReplay) == Id(priorPair.GetProperty("ready")) &&
+                    Id(inboundReplay) == Id(priorPair.GetProperty("posted")), "01B source replay changed identity.");
+                var unchanged = await PairState(warehouseId, skuId);
+                Require(JsonElement.DeepEquals(priorPair.GetProperty("state"), JsonSerializer.SerializeToElement(unchanged, Web)),
+                    "01B receipt or opening changed on real predecessor upgrade.");
+                var precheck = (await Http(host, Goods + "/sales-readiness", warehouse: true)).GetProperty("pairs")
+                    .EnumerateArray().Single(p => p.GetProperty("readinessId").GetGuid() == unchanged.Id);
+                Require(precheck.GetProperty("status").GetString() == "PRECHECK_PASSED" &&
+                    precheck.GetProperty("transitionId").ValueKind == JsonValueKind.Null &&
+                    Decimal(precheck, "quantity") == 2.5m && Decimal(precheck, "value") == 30000m,
+                    "Upgraded 01B pair is not correctly eligible for explicit A preparation.");
+                foreach (string tenant in Tenants)
+                {
+                    await using var db = await Open(tenant);
+                    Require(await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.App03SalesStockReady") == 0,
+                        "Upgrade automatically promoted a receipt-only pair.");
+                }
+                Require(JsonElement.DeepEquals(oldDigest, await Capture()), "01B upgrade or replay changed historical rows.");
+                proof = JsonSerializer.SerializeToElement(new { manifest, afterVersions, readyCommand = priorPair.GetProperty("readyCommand"),
+                    ready = readyReplay, inbound = priorPair.GetProperty("inbound"), posted = inboundReplay, state = unchanged,
+                    priorDetail, precheck }, Web);
+                return;
+            }
             var readyCommand = new { commandId = Guid.NewGuid(), warehouseId,
                 warehouseVersion = old.GetProperty("oldWarehouse").GetProperty("version").GetString(),
                 skuId, baseUom = "Chai", step = "0.5", confirmedEmpty = true };
