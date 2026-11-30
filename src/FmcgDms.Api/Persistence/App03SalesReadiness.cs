@@ -4,7 +4,7 @@ using Dapper;
 
 namespace FmcgDms.Api.Persistence;
 
-// Read-only engineering precheck. This is intentionally not sale admission.
+// Stock readiness is separate from commercial approval and sale admission.
 public sealed record App03SalesReadinessFacts(bool ReceivePairValid, bool ProvenanceValid,
     bool IsolatedPair, int ReceiptLines, decimal? Quantity, decimal? Value, decimal ReceiptQuantity,
     decimal ReceiptValue, decimal LotQuantity, int ExpiredLots, bool ProfileMatches, bool LedgerMatches);
@@ -67,15 +67,18 @@ internal sealed partial class App02c1Service
         public bool LedgerMatches { get; set; }
         public string WarehouseVersion { get; set; } = "";
         public Guid? TransitionId { get; set; }
+        public bool PromotedPairValid { get; set; }
 
         public App03SalesReadinessItem ToView()
         {
             var reasons = App03SalesReadinessRules.Reasons(new(ReceivePairValid, ProvenanceValid,
                 IsolatedPair, ReceiptLines, Quantity, Value, ReceiptQuantity, ReceiptValue, LotQuantity,
                 ExpiredLots, ProfileMatches, LedgerMatches));
+            if (TransitionId.HasValue)
+                reasons = PromotedPairValid ? [] : ["PROMOTED_PAIR_INVALID"];
             return new(ReadinessId, WarehouseId, WarehouseCode, SkuId, SkuCode, SkuName, BaseUom,
-                Step, Quantity, Value, ReceiptLines, TransitionId.HasValue ? "A_STOCK_READY" : reasons.Length == 0 ? "PRECHECK_PASSED" : "BLOCKED",
-                TransitionId.HasValue ? [] : reasons, WarehouseVersion, TransitionId);
+                Step, Quantity, Value, ReceiptLines, reasons.Length != 0 ? "BLOCKED" :
+                    TransitionId.HasValue ? "A_STOCK_READY" : "PRECHECK_PASSED", reasons, WarehouseVersion, TransitionId);
         }
     }
 
@@ -94,6 +97,11 @@ internal sealed partial class App02c1Service
                 SELECT r.Id AS ReadinessId, r.LocationId AS WarehouseId, w.Code AS WarehouseCode,
                     r.SkuId, k.Code AS SkuCode, k.Name AS SkuName, r.BaseUom, r.BaseStep AS Step,
                     r.WarehouseVersion, transition.Id AS TransitionId,
+                    CONVERT(bit,CASE WHEN promoted.WarehouseId IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM dbo.C1Command c WHERE c.TenantId=transition.TenantId AND c.ActorId=transition.ActorId
+                            AND c.CommandId=transition.CommandId AND c.Kind='GR_A_STOCK_READY' AND c.Code='APPLIED'
+                            AND c.HttpStatus=200 AND c.ResultId=transition.Id
+                    ) THEN 1 ELSE 0 END) AS PromotedPairValid,
                     bal.OnHandBaseQuantity AS Quantity, bal.OnHandCostAmount AS Value,
                     receipts.ReceiptLines, receipts.ReceiptQuantity, receipts.ReceiptValue,
                     lots.LotQuantity, lots.ExpiredLots,
@@ -148,6 +156,8 @@ internal sealed partial class App02c1Service
                     AND bal.StockLocationId=r.LocationId AND bal.SkuId=r.SkuId
                 LEFT JOIN ({ReceiptPairsSql}) eligible ON eligible.WarehouseId=r.LocationId
                     AND eligible.SkuId=r.SkuId AND eligible.ReceiveOnly=1
+                LEFT JOIN ({ReceiptPairsSql}) promoted ON promoted.WarehouseId=r.LocationId
+                    AND promoted.SkuId=r.SkuId AND promoted.ReceiveOnly=0
                 CROSS APPLY (
                     SELECT COUNT(*) AS ReceiptLines,
                         CONVERT(decimal(28,3),COALESCE(SUM(d.Quantity),0)) AS ReceiptQuantity,

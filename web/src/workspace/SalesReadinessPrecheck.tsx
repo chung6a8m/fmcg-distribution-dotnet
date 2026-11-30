@@ -21,6 +21,7 @@ const reasons: Record<string, string> = {
   EXPIRED_LOT: 'Có lô hết hạn theo ngày nghiệp vụ.',
   PROFILE_MISMATCH: 'ĐVT hoặc bước số lượng không khớp.',
   LEDGER_MISMATCH: 'Hiệu ứng sổ kho hoặc nguồn chứng từ không khớp.',
+  PROMOTED_PAIR_INVALID: 'Hồ sơ chuyển trạng thái tồn A không còn khớp điều kiện kho/SKU.',
 }
 const rejected: Record<string, number> = {
   SALES_READY_FIELDS_INVALID: 400, COMMAND_ID_INVALID: 400, SALES_READY_NOT_FOUND: 404,
@@ -62,7 +63,8 @@ export function SalesReadinessPrecheck({ token, identity, offline, disabled, ref
         if (typeof value.businessDate !== 'string' || typeof value.asOf !== 'string' || !Array.isArray(value.pairs)
           || value.pairs.some(p => !Array.isArray(p.reasons) || !['PRECHECK_PASSED', 'BLOCKED', 'A_STOCK_READY'].includes(p.status)
             || (p.status !== 'BLOCKED') !== (p.reasons.length === 0)
-            || (p.status === 'A_STOCK_READY') !== (typeof p.transitionId === 'string' && uuid.test(p.transitionId))))
+            || (p.status === 'A_STOCK_READY' && !(typeof p.transitionId === 'string' && uuid.test(p.transitionId)))
+            || (p.status === 'PRECHECK_PASSED' && p.transitionId != null)))
           throw new Error('Invalid precheck')
         if (current) setResult(value)
       }).catch(() => { if (current) setError('Không kiểm tra được điều kiện tồn kho. Kiểm tra kết nối và quyền hiện hành.') })

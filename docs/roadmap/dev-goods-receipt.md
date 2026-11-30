@@ -127,4 +127,4 @@ Bước code tiếp theo đề xuất: **01A** một PR implementation API/SQL/U
 
 ## 11. Sales readiness follow-up
 
-See [DEV-SALES-READY-01A contract candidate](dev-sales-ready-01a.md). This is a separate A-only stock preparation track; existing RECEIVE_READY behavior, receipt source, immutable opening and GR-07 evidence remain unchanged. The first source candidate supplies a read-only precheck, not permission to sell or create pool/rights. No main CI PASS inferred.
+See [DEV-SALES-READY-01A contract candidate](dev-sales-ready-01a.md). This is a separate A-only stock preparation track; existing RECEIVE_READY behavior, receipt source, immutable opening and GR-07 evidence remain unchanged. The continued source candidate adds explicit A stock preparation with pool but no rights or commercial approval; precheck alone is not permission to sell. No main CI PASS inferred.
