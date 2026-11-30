@@ -127,7 +127,10 @@ public sealed class TenantConnections(IConfiguration config, IHostEnvironment ho
         var connection = new SqlConnection(target.ConnectionString);
         try
         {
+            Rel755c6Trace.Mark("connection-open-start");
             await connection.OpenAsync(ct);
+            Rel755c6Trace.Mark("connection-open-complete");
+            Rel755c6Trace.Mark("ownership-check-start");
             string? markerNonce = await connection.ExecuteScalarAsync<string?>(
                 new CommandDefinition(
                     "IF OBJECT_ID(N'dbo.App00ScratchMarker', N'U') IS NOT NULL SELECT TOP(1) Nonce FROM dbo.App00ScratchMarker",
@@ -141,12 +144,15 @@ public sealed class TenantConnections(IConfiguration config, IHostEnvironment ho
                     cancellationToken: ct));
             if (!string.Equals(boundTenant, tenantId, StringComparison.Ordinal))
                 throw new UnauthorizedAccessException("Tenant is not bound to this database.");
+            Rel755c6Trace.MarkBound("ownership-verified", tenantId, connection);
             if (clockPath is not null)
                 await App02c6Clock.SetSessionAsync(connection, clockPath, ct);
+            Rel755c6Trace.Mark("connection-ready");
             return connection;
         }
-        catch
+        catch (Exception ex)
         {
+            Rel755c6Trace.Fault(ex);
             await connection.DisposeAsync();
             throw;
         }

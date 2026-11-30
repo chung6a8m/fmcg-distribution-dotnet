@@ -113,6 +113,13 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             info.Environment["GITHUB_ACTIONS"] = "true";
             info.Environment["RUNNER_OS"] = "Windows";
             info.Environment["FMCG_DEV_SQL_CHILD"] = "1";
+            if (Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" &&
+                Environment.GetEnvironmentVariable("FMCG_REL755C6_WITNESS") == "1" &&
+                profile == "app02d2" && scope is ("initial" or "D2-14-A" or "D2-14-B"))
+            {
+                info.Environment["GITHUB_EVENT_NAME"] = "pull_request";
+                info.Environment["FMCG_REL755C6_WITNESS"] = "1";
+            }
             job = new App03ChildJob();
             process = Process.Start(info) ?? throw new InvalidOperationException();
             pid = process.Id;
@@ -307,6 +314,7 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         var run = new DemoRun(runId);
         var names = Names(profile, scope, tenant);
         StreamWriter? writer = null;
+        Rel755c6IoSampler? io = null;
         string phase = "file", reason = "unavailable", finalSampleStatus = "notAttempted";
         long stamp = Stopwatch.GetTimestamp();
         const int connectTimeoutSeconds = 2;
@@ -390,6 +398,10 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
             Emit("sample-loop");
             bool first = true;
+            if (Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" &&
+                Environment.GetEnvironmentVariable("FMCG_REL755C6_WITNESS") == "1" &&
+                profile == "app02d2" && scope is ("initial" or "D2-14-A" or "D2-14-B"))
+                io = Rel755c6IoSampler.TryCreate(directory, source, runId, scope, tenant);
             reason = "deadline";
             while (!ct.IsCancellationRequested)
             {
@@ -417,6 +429,9 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                     if (finalSample) finalSampleStatus = "unavailable";
                 }
                 if (first) { Emit(sampleStatus); first = false; }
+                // Do not delay admission or pad the scenario: capture the first VFS sample
+                // immediately after the existing readiness signal, then retain normal spacing.
+                if (io is not null) await io.Sample(db, ct);
                 if (finalSample) { reason = "parentEnded"; break; }
                 await Task.WhenAny(stop, Task.Delay(250, ct));
             }
@@ -429,7 +444,7 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow }); } catch { }
             return 1;
         }
-        finally { writer?.Dispose(); }
+        finally { io?.Dispose(); writer?.Dispose(); }
 
         void Row(object row)
         {

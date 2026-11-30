@@ -13,7 +13,11 @@ internal static class App02c1Routes
             return await next(context);
         });
         routes.MapGet("/session", async (ClaimsPrincipal actor, App02c1Service service, CancellationToken ct) =>
-            Results.Ok(await service.Identity(actor, ct)));
+        {
+            var result = await service.Identity(actor, ct);
+            Rel755c6Trace.Mark("endpoint-service-return");
+            return Rel755c6Trace.WrapResult(Results.Ok(result));
+        });
         routes.MapGet("/customers", async (ClaimsPrincipal actor, App02c1Service service, CancellationToken ct) =>
             Results.Ok(await service.Customers(actor, ct)));
         routes.MapGet("/customers/{id:guid}", async (Guid id, ClaimsPrincipal actor, App02c1Service service, CancellationToken ct) =>
