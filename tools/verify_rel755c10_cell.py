@@ -39,6 +39,28 @@ def inspect_sink(row, pid, mode):
                           queueMs=b-a if delivery == "queued" else None)
 
 
+def queued_worker_gaps(reports, pid):
+    queued = sorted((r for r in reports if r["delivery"] == "queued"),
+                    key=lambda r: (r["sinkStartMs"], r["sinkEndMs"], r["sequence"]))
+    gaps = []
+    if len({r["sinkThread"] for r in queued}) > 1:
+        gaps.append("queuedWorkerMultiplicity:" + str(pid))
+    if any(a["sinkEndMs"] > b["sinkStartMs"] for a, b in zip(queued, queued[1:])):
+        gaps.append("queuedSinkOverlap:" + str(pid))
+    return gaps
+
+
+def original_inventory(relay):
+    return collections.Counter((r["childPid"], r["id"], r["route"], r["kind"], r["phase"], r["sequence"])
+                               for r in relay if r["kind"] in KINDS)
+
+
+def c9_original_inventory(requests):
+    return collections.Counter((r["childPid"], p["id"], p["route"], r["kind"], r["phase"], r["sequence"])
+                               for p in requests for r in p["relay"]
+                               if r["role"] == "api" and r["kind"] in KINDS)
+
+
 def compare_capture(relay, rows, pid, mode):
     expected, observed = collections.Counter(), collections.Counter()
     by_key = collections.defaultdict(list)
@@ -64,6 +86,7 @@ def compare_capture(relay, rows, pid, mode):
         candidates = by_key.get(identity, [])
         report["parentRelay"] = candidates[0] if len(candidates) == 1 else None
         reports.append(report)
+    gaps.extend(queued_worker_gaps(reports, pid))
     if sequences and (min(sequences) != 1 or max(sequences) != len(sequences)):
         gaps.append("sinkSequenceGap:" + str(pid))
     for identity, count in (expected-observed).items():
@@ -88,7 +111,8 @@ def verify(root, expected, sink_mode, iteration):
     result = dict(schema="REL755C10_VERIFICATION_V1", **expected, sinkMode=sink_mode, iteration=iteration,
                   relayMode="buffered", officialEligible=False, c9Status=c9["status"],
                   scenarioOutcome=cell["scenarioOutcome"], bootstrapOutcome=cell["bootstrapOutcome"],
-                  correlation="REQUIRES_INDEPENDENT_RAW_LOG_REVIEW")
+                  correlation="REQUIRES_INDEPENDENT_RAW_LOG_REVIEW",
+                  apiDrainProof="NOT_OBSERVED")
     if cell["bootstrapOutcome"] != "success":
         return dict(result, status="BOOTSTRAP_NOT_READY")
     if "fixtureRunId" not in c9:
@@ -98,6 +122,7 @@ def verify(root, expected, sink_mode, iteration):
     folder = Path("TestResults/app02d2") / nonce
     gaps, reports, captures, expected_count = [], [], [], 0
     seen_pids = set()
+    raw_inventory = collections.Counter()
     c9_requests = {r["id"]: r for r in c9["requests"]}
     require(len(c9_requests) == len(c9["requests"]), "requestIdentity")
     for cap in c9["captures"]:
@@ -116,6 +141,7 @@ def verify(root, expected, sink_mode, iteration):
         rows = read_records(root, stem.with_name(stem.name+"-sink.ndjson"), cap["sinkCount"])
         local, local_gaps, count = compare_capture(relay, rows, pid, sink_mode)
         expected_count += count
+        raw_inventory.update(original_inventory(relay))
         for report in local:
             request = c9_requests.get(report["id"])
             if request is None or request["route"] != report["route"]:
@@ -123,12 +149,13 @@ def verify(root, expected, sink_mode, iteration):
             reports.append(report)
         gaps.extend(local_gaps)
         captures.append(dict(captureId=cid, apiPid=pid, parentPid=cap["parentPid"],
-                             originalLines=count, sinkRows=len(rows), dropped=cap["sinkDropped"]))
+                             originalLines=count, sinkRows=len(rows), dropped=cap["sinkDropped"],
+                             parentEof=cap["eof"], parentDrained=cap["drained"],
+                             apiDrainProof="NOT_OBSERVED"))
     # C9 F210-01 already checks original caller-side operations against relay
     # counts. Reconcile the C10 original inventory against C9 independently.
-    c9_count = sum(1 for request in c9_requests.values() for row in request["relay"]
-                   if row["role"] == "api" and row["kind"] in KINDS)
-    if not captures or not reports or expected_count != c9_count:
+    c9_inventory = c9_original_inventory(c9_requests.values())
+    if not captures or not reports or raw_inventory != c9_inventory:
         gaps.append("c9OriginalInventoryMismatch")
     result.update(fixtureRunId=nonce, originalLines=expected_count, sinkRows=len(reports),
                   captures=captures, gaps=gaps, records=reports)

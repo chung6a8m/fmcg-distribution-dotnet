@@ -2,7 +2,8 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify_rel755c10_cell import compare_capture, inspect_sink
+from verify_rel755c10_cell import (compare_capture, inspect_sink, queued_worker_gaps,
+                                  original_inventory, c9_original_inventory)
 
 def rows(mode="queued"):
     identity = dict(id="a"*32, route="C1_SESSION", kind="D2_PEER_HTTP", phase="start", lineHash="b"*64)
@@ -50,9 +51,24 @@ class SinkEvidenceTests(unittest.TestCase):
     def test_duplicate_lines_do_not_invent_a_pair(self):
         relay, sink = rows()
         reports, gaps, n = compare_capture([relay,relay | {"sequence":18}],
-            [sink,sink | {"sequence":2}],42,"queued")
+            [sink,sink | {"sequence":2,"dispatchMs":9,"sinkStartMs":9,"sinkEndMs":11}],42,"queued")
         self.assertEqual(([],2), (gaps,n))
         self.assertTrue(all(x["parentRelay"] is None for x in reports))
+
+    def test_single_queued_worker_nonoverlap(self):
+        first = dict(delivery="queued", sinkThread=6, sequence=1, sinkStartMs=10, sinkEndMs=12)
+        second = first | {"sequence": 2, "sinkStartMs": 12, "sinkEndMs": 14}
+        self.assertEqual([], queued_worker_gaps([second, first], 42))
+        self.assertIn("queuedWorkerMultiplicity:42", queued_worker_gaps([first, second | {"sinkThread": 7}], 42))
+        self.assertIn("queuedSinkOverlap:42", queued_worker_gaps([first, second | {"sinkStartMs": 11}], 42))
+
+    def test_per_correlation_inventory_rejects_equal_total(self):
+        row = dict(childPid=42, id="a"*32, route="C1_SESSION", kind="D2_PEER_HTTP", phase="start", sequence=1)
+        request = dict(id=row["id"], route=row["route"], relay=[row | {"role": "api"}])
+        self.assertEqual(original_inventory([row]), c9_original_inventory([request]))
+        for changes in ({"id": "b"*32}, {"childPid": 43}, {"phase": "end"}, {"sequence": 2}):
+            self.assertNotEqual(original_inventory([row | changes]), c9_original_inventory([request]))
+        self.assertNotEqual(original_inventory([]), c9_original_inventory([request]))
 
 if __name__ == "__main__":
     unittest.main()
