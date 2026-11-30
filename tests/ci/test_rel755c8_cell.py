@@ -1,8 +1,10 @@
 import sys
 import unittest
+import tempfile
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"tools"))
-from verify_rel755c8_cell import attribution_gaps, inspect_sql
+from verify_rel755c8_cell import attribution_gaps, inspect_sql, read_sql_capture_records
+from verify_dev_http_evidence import read_owned
 
 def row(phase, time, **kwargs):
     return dict(phase=phase,elapsedMs=time,utc="2026-11-30T00:00:00Z",connectionId=None,queueMs=None,
@@ -12,6 +14,27 @@ def trace(rows):
     return dict(attribution=rows,attributionDropped=0,unboundStream=0,outcome="RESPONSE_PARSED",route="C2_CONFIRM")
 
 class AttributionTests(unittest.TestCase):
+    def test_empty_capture_only_for_explicit_zero_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = Path("capture.ndjson")
+            (root/path).write_bytes(b"")
+            self.assertEqual([], read_sql_capture_records(root, path, 0))
+            with self.assertRaises(ValueError):
+                read_owned(root, path)
+            with self.assertRaises(ValueError):
+                read_sql_capture_records(root, path, 1)
+            with self.assertRaises(ValueError):
+                read_sql_capture_records(root, path, False)
+            (root/path).write_bytes(b'{"id":"sample"}\n')
+            self.assertEqual([{"id":"sample"}], read_sql_capture_records(root, path, 1))
+            with self.assertRaises(ValueError):
+                read_sql_capture_records(root, path, 0)
+            with self.assertRaises(ValueError):
+                read_sql_capture_records(root, path, 2)
+            (root/path).unlink()
+            with self.assertRaises(OSError):
+                read_sql_capture_records(root, path, 0)
     def test_phases(self):
         self.assertEqual([],attribution_gaps(trace([row("event-RequestHeadersStart",1,connectionId=2)]),"phases"))
     def test_unbound_and_missing_scheduler(self):

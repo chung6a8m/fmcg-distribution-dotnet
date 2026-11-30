@@ -163,13 +163,24 @@ def inspect_sql(row, p):
         if p["route"]!="D2_LOOKUP" and not {"commit-complete","replay-commit-complete"}.intersection(stages): gaps.append("sqlCommitMarkerMissing")
     return gaps
 
+def read_sql_capture_records(root, path, count):
+    # An API process can exit without handling any allowlisted request. Only
+    # its validated zero-count EOF receipt authorizes a genuinely empty file.
+    require(type(count) is int and 0 <= count <= 2048, "sqlCaptureCount")
+    data = read_owned(root, path, limit=17*1024*1024, allow_empty=count==0)
+    if count == 0:
+        require(data == b"", "sqlCaptureCount")
+        return []
+    records = [load_json(line) for line in data.decode("utf-8-sig").splitlines()]
+    require(len(records)==count, "sqlCaptureCount")
+    return records
+
+
 def verify(root, expected):
     def raw(p, limit=2*1024*1024):
         return read_owned(root, Path(p), limit=limit)
     def read(p):
         return load_json(raw(p).decode("utf-8-sig"))
-    def stream(p, limit=2*1024*1024):
-        return [load_json(x) for x in raw(p, limit).decode("utf-8-sig").splitlines()]
     cell = read("TestResults/rel755c8-cell.json")
     require(cell["schema"] == "REL755C8_CELL_V1" and cell["scope"] == "NONOFFICIAL_DIAGNOSTIC_ONLY" and
             all(cell.get(k) == v for k, v in expected.items()), "cell")
@@ -253,8 +264,7 @@ def verify(root, expected):
         require(capture["schema"]=="REL755C8_API_CAPTURE_V1" and capture["source"]==source and capture["runId"]==run_id and
             NONCE.fullmatch(cid) and path.name==f"rel755c8-api-{cid}-capture.json" and capture["eof"] is True and
             type(capture["apiPid"]) is int and capture["apiPid"]>0 and type(capture["dropped"]) is int and capture["dropped"]>=0,"sqlCapture")
-        records=stream(rel/f"rel755c8-api-{cid}.ndjson",limit=17*1024*1024)
-        require(capture["count"]==len(records)<=2048,"sqlCaptureCount")
+        records=read_sql_capture_records(root, rel/f"rel755c8-api-{cid}.ndjson", capture["count"])
         sql_captures.append(capture)
         if capture["dropped"]: gaps.append("sqlCaptureDropped:"+cid)
         for row in records:
