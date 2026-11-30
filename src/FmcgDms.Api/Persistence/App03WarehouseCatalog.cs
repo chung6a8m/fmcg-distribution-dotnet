@@ -15,7 +15,8 @@ internal sealed partial class App02c1Service
         CAST(CASE WHEN l.IsActive=0 AND EXISTS (
             SELECT 1 FROM dbo.C1Command c WHERE c.TenantId=l.TenantId
                 AND c.Kind='WAREHOUSE_SAVE' AND c.HttpStatus=200 AND c.ResultId=l.Id
-        ) THEN 1 ELSE 0 END AS bit) AS CanEdit
+        ) AND NOT EXISTS (SELECT 1 FROM dbo.App03ReceiptReadiness r WHERE r.TenantId=l.TenantId AND r.LocationId=l.Id)
+        THEN 1 ELSE 0 END AS bit) AS CanEdit
         """;
 
     public Task<IReadOnlyList<App03Warehouse>> Warehouses(ClaimsPrincipal principal, CancellationToken ct) =>

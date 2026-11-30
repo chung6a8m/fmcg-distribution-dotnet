@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button, Field } from '../ui/controls'
+import { ReceiptReadiness } from './ReceiptReadiness'
 import { forgetPending, pendingJson, rememberPending, requestSalesApi, type Identity } from '../sales/customer-api'
 
 const api = '/api/synthetic/app03/goods-receipts'
 type Pair = { warehouseId: string; warehouseCode: string; skuId: string; skuCode: string; skuName: string
-  baseUom: string; step: string; quantity: string; value: string; allocated: string }
+  baseUom: string; step: string; quantity: string; value: string; allocated: string; receiveOnly: boolean }
 type Catalog = { businessDate: string; asOf: string; pairs: Pair[] }
 type Line = { skuId: string; quantity: string; lotCode: string; expiry: string; unitCost: string }
 type Fields = { warehouseId: string; sourceNumber: string; note: string; confirmed: boolean; lines: Line[] }
@@ -21,7 +22,7 @@ const empty = (): Fields => ({ warehouseId: '', sourceNumber: '', note: '', conf
 const messages: Record<string, string> = {
   RECEIPT_FIELDS_INVALID: 'Kiểm tra mã nguồn, kho và xác nhận thực nhận.',
   SOURCE_ALREADY_USED: 'Mã chứng từ nguồn đã được dùng trong tenant này.',
-  RECEIPT_PAIR_NOT_READY: 'Cặp kho và SKU không đủ điều kiện nhập hàng 01A.',
+  RECEIPT_PAIR_NOT_READY: 'Cặp kho và SKU chưa sẵn sàng nhận hàng.',
   RECEIPT_LINE_INVALID: 'Kiểm tra số lượng, bước đơn vị, lô, hạn dùng và đơn giá vốn.',
   RECEIPT_VALUE_INVALID: 'Thành tiền phải là số VND nguyên dương trong giới hạn.',
   LOT_EXPIRY_CONFLICT: 'Lô đã tồn tại với hạn dùng khác.',
@@ -163,10 +164,12 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
   return <>
     <section className="panel panel-content" aria-labelledby="goods-receipt-title">
       <h2 id="goods-receipt-title">Nhập hàng</h2>
-      <p>DEV · Chỉ kho và SKU đang hoạt động, có tồn đầu, pool và profile lô. Giá vốn VND, không phải giá bán hoặc VAT.</p>
+      <p>DEV · Cặp kho/SKU đang hoạt động hoặc đã chuẩn bị riêng để nhận hàng. Giá vốn VND, không phải giá bán hoặc VAT.</p>
       {catalog && !offline && <p>Ngày nghiệp vụ: {catalog.businessDate.slice(0, 10)}</p>}
       {offline && <p role="status">Đang ngoại tuyến. Không gửi yêu cầu hoặc đọc tồn.</p>}
       {loadError && <p role="alert">{loadError}</p>}
+      <ReceiptReadiness token={token} identity={identity} offline={offline} disabled={busy || pending !== null}
+        readyPairs={catalog?.pairs ?? []} refresh={refresh} onPrepared={reload} />
       <form className="panel-content" onSubmit={submit}>
         <Field label="Mã chứng từ nguồn" required maxLength={80} disabled={disabled} value={fields.sourceNumber}
           onChange={e => patch({ sourceNumber: e.currentTarget.value })} />
@@ -189,7 +192,7 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
                 <td data-label="SKU"><select aria-label={'SKU dòng ' + (i + 1)} required disabled={disabled} value={l.skuId}
                   onChange={e => updateLine(i, { skuId: e.currentTarget.value })}>
                   <option value="">Chọn SKU</option>
-                  {pairs.map(v => <option key={v.skuId} value={v.skuId}>{v.skuCode} · {v.skuName}</option>)}
+                  {pairs.map(v => <option key={v.skuId} value={v.skuId}>{v.skuCode} · {v.skuName}{v.receiveOnly ? ' · Chỉ nhận hàng' : ''}</option>)}
                 </select></td>
                 <td data-label="ĐVT / bước">{p ? p.baseUom + ' / ' + p.step : '—'}</td>
                 <td data-label="Số lượng"><input aria-label={'Số lượng dòng ' + (i + 1)} required inputMode="decimal" maxLength={19}
@@ -231,10 +234,11 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
         <h2 id="receipt-stock">Tồn kho đủ điều kiện nhập</h2>
         <p>As of (UTC nghiệp vụ): {catalog.asOf}</p>
         <div className="app03-table-scroll"><table className="app03-handoff-table" aria-label="Tồn kho">
-          <thead><tr><th>Kho</th><th>SKU</th><th>Tồn vật lý</th><th>Giá trị VND</th><th>Đã phân bổ</th></tr></thead>
+          <thead><tr><th>Kho</th><th>SKU</th><th>Tồn vật lý</th><th>Giá trị VND</th><th>Đã phân bổ</th><th>Phạm vi</th></tr></thead>
           <tbody>{catalog.pairs.map(p => <tr key={p.warehouseId + p.skuId}><td data-label="Kho">{p.warehouseCode}</td>
             <td data-label="SKU">{p.skuCode}</td><td data-label="Tồn vật lý">{p.quantity} {p.baseUom}</td>
-            <td data-label="Giá trị VND">{p.value}</td><td data-label="Đã phân bổ">{p.allocated}</td></tr>)}</tbody>
+            <td data-label="Giá trị VND">{p.value}</td><td data-label="Đã phân bổ">{p.receiveOnly ? "Không áp dụng" : p.allocated}</td>
+            <td data-label="Phạm vi">{p.receiveOnly ? "Sẵn sàng nhập / Chưa mở bán" : "Kho/SKU hoạt động"}</td></tr>)}</tbody>
         </table></div>
       </section>
       <section className="panel panel-content" aria-labelledby="receipt-history">
