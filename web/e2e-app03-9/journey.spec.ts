@@ -87,7 +87,15 @@ test('day-one hands A and B across roles and recovers cash in the same tab after
   const trip = catalog.trips.find(row => row.label === 'DEV-20261123-A')!.id
   const pendingTrip = catalog.trips.find(row => row.label === 'DEV-20261123-B')!.id
   const customer = catalog.customers.find(row => row.label.startsWith('C2-FIXTURE'))!.id
-  const sales = await open(context, 'SOURCE', 'orders')
+  const sales = await open(context, 'SOURCE', 'skus')
+  await sales.getByLabel('Mã hàng', { exact: true }).fill('SKU-REOPEN-01')
+  await sales.getByLabel('Tên hàng', { exact: true }).fill('Hàng hóa kiểm chứng mở lại')
+  await sales.getByLabel('Đơn vị tính cơ sở', { exact: true }).fill('Hộp')
+  const skuCreated = await clickCommand(sales, app + '/skus/create', 'Lưu hàng hóa')
+  expect(skuCreated.id).toBeTruthy()
+  await expect(sales.getByText('Đã lưu hàng hóa vào cơ sở dữ liệu.')).toBeVisible()
+  const skuTable = sales.getByRole('table', { name: 'Danh sách hàng hóa' })
+  await expect(skuTable.getByRole('row').filter({ hasText: 'SKU-REOPEN-01' })).toContainText('Hộp')
   const order = await draft(sales, catalog, trip, 2)
   const pendingOrder = await draft(sales, catalog, pendingTrip, 5)
 
@@ -189,6 +197,22 @@ test('day-one hands A and B across roles and recovers cash in the same tab after
   const oldCashier = auth('CASHIER')
   await sqlCheckpoint('restart', 60_000)
   await refreshCredentials()
+  // The existing restart barrier has stopped both hosts and opened the same
+  // nonce-owned databases. A fresh page signs in with the new credential.
+  const skuPage = await open(context, 'SOURCE', 'skus')
+  await skuPage.getByLabel('Tìm hàng hóa').fill('sku-reopen-01')
+  const reopened = skuPage.getByRole('table', { name: 'Danh sách hàng hóa' })
+    .getByRole('row').filter({ hasText: 'SKU-REOPEN-01' })
+  await expect(reopened).toHaveCount(1)
+  await expect(reopened).toContainText('Hàng hóa kiểm chứng mở lại')
+  await expect(reopened).toContainText('Hộp')
+  await expect(reopened).toContainText('Chưa kích hoạt')
+  const reopenedSku = (await read<{ id: string; code: string; name: string; baseUom: string; isActive: boolean }[]>(
+    request, app + '/skus')).filter(row => row.code === 'SKU-REOPEN-01')
+  expect(reopenedSku).toEqual([{ id: skuCreated.id, code: 'SKU-REOPEN-01',
+    name: 'Hàng hóa kiểm chứng mở lại', baseUom: 'Hộp', isActive: false }])
+  await skuPage.screenshot({ path: info.outputPath('sku-after-resume.png') })
+  await skuPage.close()
   await cashier.reload()
   await expect(cashier.getByLabel('Mã truy cập DEV')).toBeVisible()
   await signIn(cashier, 'CASHIER')

@@ -95,6 +95,7 @@ internal sealed partial class App02c1Service(TenantConnections connections)
 
     public Task<C1Outcome?> Outcome(ClaimsPrincipal principal, Guid commandId, CancellationToken ct) =>
         InSession(principal, async s => await s.Outcome(commandId) is { Kind: not VisitCommand } old
+            && old.Kind != SkuCreateKind
             && !old.Kind.StartsWith(AdvancePrefix, StringComparison.Ordinal) ? old.ToOutcome() : null, ct);
 
     public Task<C1Identity> Identity(ClaimsPrincipal principal, CancellationToken ct) =>
