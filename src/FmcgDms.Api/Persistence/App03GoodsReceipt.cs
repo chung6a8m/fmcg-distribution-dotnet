@@ -97,8 +97,13 @@ internal sealed partial class App02c1Service
         WHERE r.TenantId=@Tenant AND l.Kind='WAREHOUSE' AND l.IsActive=0 AND k.IsActive=0
             AND CONVERT(varbinary(48),k.BaseUom)=CONVERT(varbinary(48),r.BaseUom)
             AND o.BaseQuantity=0 AND o.CostAmount=0
+            AND o.SnapshotCode='GR-READY:'+REPLACE(LOWER(CONVERT(varchar(36),r.Id)),'-','')
+            AND CONVERT(varchar(16),CONVERT(binary(8),l.RowVersion),2)=r.WarehouseVersion
             AND NOT EXISTS(SELECT 1 FROM dbo.StockPool p WHERE p.TenantId=r.TenantId
                 AND p.StockLocationId=r.LocationId AND p.SkuId=r.SkuId)
+            AND NOT EXISTS(SELECT 1 FROM dbo.StockRight z WHERE z.TenantId=r.TenantId
+                AND z.StockLocationId=r.LocationId AND z.SkuId=r.SkuId)
+            AND NOT EXISTS(SELECT 1 FROM dbo.F03Unit u WHERE u.TenantId=r.TenantId AND u.SkuId=r.SkuId)
         ) pairs WHERE 1=1
         """;
 

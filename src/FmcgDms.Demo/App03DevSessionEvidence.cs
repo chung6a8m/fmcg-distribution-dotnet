@@ -27,7 +27,7 @@ internal static class App03DevSessionEvidence
         "ReceivableOpenItem", "PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
         "C2CommercialPolicy", "F04PricePlan", "F04DeliveryPricing", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "C1Command", "App02ActorRoleGrant", "F03LotOpening", "F03LotIssue", "F04PriceLine",
-        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot"
+        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot", "App03ReceiptReadiness"
     ];
 
     internal static async Task Run(string root, string source)
@@ -203,7 +203,8 @@ internal static class App03DevSessionEvidence
                         WHERE c.TenantId=l.TenantId AND c.ActorId=@Actor AND c.Kind='WAREHOUSE_SAVE'
                             AND c.CommandId IN (@Create,@Edit) AND c.ResultId=l.Id
                             AND c.Code='APPLIED' AND c.HttpStatus=200
-                    )=2 THEN 1 ELSE 0 END AS bit) AS CanEdit
+                    )=2 AND NOT EXISTS (SELECT 1 FROM dbo.App03ReceiptReadiness r WHERE r.TenantId=l.TenantId
+                        AND r.LocationId=l.Id) THEN 1 ELSE 0 END AS bit) AS CanEdit
                 FROM dbo.StockLocation l WHERE l.TenantId=@Tenant AND l.Id=@Id AND l.Kind='WAREHOUSE'
                 """;
             var warehouseScope = new { Tenant, Id = warehouseId, Actor = DevF05Evidence.Receiver,
@@ -621,6 +622,23 @@ internal static class App03DevSessionEvidence
                 vehicleStock = new { vehicleStock.Quantity, vehicleStock.Cost }, ownerStock, peerAfterLoad
             });
 
+            // Verify the 01B preparation rejects invalid, stale, foreign and unauthorized requests
+            // before the browser makes the first valid preparation.
+            var prepareInput = new App03PrepareReceipt(Guid.NewGuid(), warehouseId, expectedWarehouse.Version,
+                expectedSku.Id, expectedSku.BaseUom, "0.5", true);
+            string[] readinessTables = [.. receiptTables, "App03ReceiptReadiness", "F03Unit", "BQuota"];
+            var beforeReadiness = await DevF01Evidence.Capture(run, readinessTables);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.Forbidden, prepareInput, active.FinanceToken);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.NotFound,
+                prepareInput with { CommandId = Guid.NewGuid() }, active.PeerToken);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.BadRequest,
+                prepareInput with { CommandId = Guid.NewGuid(), ConfirmedEmpty = false }, active.ReceiverToken);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.Conflict,
+                prepareInput with { CommandId = Guid.NewGuid(), WarehouseVersion = initialWarehouse.Version }, active.ReceiverToken);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.NotFound,
+                prepareInput with { CommandId = Guid.NewGuid(), WarehouseId = warehouse.Id }, active.ReceiverToken);
+            var afterReadinessDenials = await DevF01Evidence.Capture(run, readinessTables);
+            Ensure(beforeReadiness.SequenceEqual(afterReadinessDenials), "Denied readiness changed stock or commercial facts.");
             // Browser submits once through the real Vite/API/SQL path, drops only
             // the committed response, then recovers by payload hash after reload.
             var browserFolder = Directory.CreateDirectory(Path.Combine(root, "TestResults", "app03-2", run.Id, "goods-receipt-browser")).FullName;
@@ -665,6 +683,79 @@ internal static class App03DevSessionEvidence
             {
                 browserProof, expected = new DayBalance(3, 12, 148800, 64000, 3), actual = afterBrowser
             });
+            var readyBrowser = JsonSerializer.Deserialize<JsonElement>(
+                await File.ReadAllTextAsync(Path.Combine(browserFolder, "receipt-readiness-browser.json"), ct));
+            Guid readyId = readyBrowser.GetProperty("readyId").GetGuid();
+            Guid firstSelfSource = readyBrowser.GetProperty("sourceId").GetGuid();
+            var readyCommand = readyBrowser.GetProperty("original").Deserialize<App03PrepareReceipt>(
+                new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            Ensure(readyCommand.WarehouseId == warehouseId && readyCommand.SkuId == expectedSku.Id &&
+                readyBrowser.GetProperty("preparePosts").GetInt32() == 2, "Browser readiness did not use the original catalog identities.");
+            var readyScope = new { Tenant, Location = warehouseId, Sku = expectedSku.Id };
+            const string readySql = """
+                SELECT r.Id,r.ActorId,r.CommandId,o.SnapshotCode,o.BaseQuantity AS OpeningQuantity,o.CostAmount AS OpeningValue,
+                    r.BaseStep,b.OnHandBaseQuantity AS Quantity,b.OnHandCostAmount AS Value,
+                    w.IsActive AS WarehouseActive,k.IsActive AS SkuActive,
+                    (SELECT COUNT(*) FROM dbo.StockPool WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku) AS Pools,
+                    (SELECT COUNT(*) FROM dbo.StockRight WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku) AS Rights,
+                    (SELECT COUNT(*) FROM dbo.F03Unit WHERE TenantId=@Tenant AND SkuId=@Sku) AS SaleUnits,
+                    (SELECT COUNT(*) FROM dbo.C1Command c WHERE c.TenantId=r.TenantId AND c.ActorId=r.ActorId
+                        AND c.CommandId=r.CommandId AND c.Kind='GR_RECEIVE_READY' AND c.Code='APPLIED' AND c.ResultId=r.Id) AS Commands,
+                    (SELECT COUNT(*) FROM dbo.LedgerEffect WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
+                        AND LedgerKind='PHYSICAL_STOCK' AND EffectKey='RECEIPT-IN') AS Effects,
+                    (SELECT COALESCE(SUM(x.Quantity),0) FROM dbo.App03LotReceiptBasis x JOIN dbo.F03Lot l ON l.TenantId=x.TenantId AND l.Id=x.LotId
+                        WHERE x.TenantId=@Tenant AND x.LocationId=@Location AND l.SkuId=@Sku AND l.Code='GR-SELF-LOT') AS LotQuantity
+                FROM dbo.App03ReceiptReadiness r
+                JOIN dbo.PhysicalStockOpening o ON o.TenantId=r.TenantId AND o.StockLocationId=r.LocationId AND o.SkuId=r.SkuId
+                JOIN dbo.PhysicalStockBalance b ON b.TenantId=r.TenantId AND b.StockLocationId=r.LocationId AND b.SkuId=r.SkuId
+                JOIN dbo.Sku k ON k.TenantId=r.TenantId AND k.Id=r.SkuId
+                JOIN dbo.StockLocation w ON w.TenantId=r.TenantId AND w.Id=r.LocationId
+                WHERE r.TenantId=@Tenant AND r.LocationId=@Location AND r.SkuId=@Sku
+                """;
+            var firstReady = await db.QuerySingleAsync<ReceiveOnlyProof>(readySql, readyScope);
+            Ensure(firstReady == new ReceiveOnlyProof(readyId, DevF05Evidence.Receiver, readyCommand.CommandId,
+                "GR-READY:" + readyId.ToString("N"), 0, 0, 0.5m, 2.5m, 30000m, false, false, 0, 0, 0, 1, 1, 2.5m),
+                "01B first receipt, opening, audit, or sale fence differs from independent expected values.");
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.Conflict,
+                readyCommand with { Step = "1" }, active.ReceiverToken);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.Conflict,
+                readyCommand with { CommandId = Guid.NewGuid() }, active.ReceiverToken);
+            await ExpectWarehouseRejected(active, HttpStatusCode.Conflict, "WAREHOUSE_READ_ONLY",
+                warehouseEdit with { CommandId = Guid.NewGuid(), Version = expectedWarehouse.Version }, active.ReceiverToken);
+            var afterPrepareReplay = await db.QuerySingleAsync<ReceiveOnlyProof>(readySql, readyScope);
+            Ensure(afterPrepareReplay == firstReady, "Duplicate preparation or edit changed the original opening.");
+            var selfReceipt = new App03ReceiptInput(Guid.NewGuid(), warehouseId, "GR-SELF-CATALOG-02", "", true,
+                [new(expectedSku.Id, "1.5", "GR-SELF-LOT", "2026-11-30", "16000")]);
+            await Expect(active, receiptApi + "/post", HttpStatusCode.UnprocessableEntity,
+                selfReceipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-SELF-INVALID", Lines = [selfReceipt.Lines![0]! with { Quantity = "1.25" }] },
+                active.ReceiverToken);
+            var selfApplied = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", selfReceipt, active.ReceiverToken);
+            var selfReplay = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", selfReceipt, active.ReceiverToken);
+            Ensure(selfApplied.Code == "APPLIED" && selfApplied.Id.HasValue && !selfApplied.Replayed &&
+                selfReplay.Replayed && selfReplay.Id == selfApplied.Id, "01B second receipt lost its source identity.");
+            var secondReady = await db.QuerySingleAsync<ReceiveOnlyProof>(readySql, readyScope);
+            Ensure(secondReady == (firstReady with { Quantity = 4m, Value = 54000m, Effects = 2, LotQuantity = 4m }),
+                "Second receipt created a new opening, commercial rights, or incorrect Q/V/lot.");
+            var salesAfterReadiness = await Read<C2Catalog>(active, C2 + "/catalog");
+            Ensure(!salesAfterReadiness.Skus.Any(s => s.Id == expectedSku.Id) &&
+                !salesAfterReadiness.Warehouses.Any(w => w.Id == warehouseId), "Receive-only masters leaked into Sales catalog.");
+            using (var deniedSale = await Send(active, C2 + "/drafts",
+                new C2DraftInput(Guid.NewGuid(), customer.Id, next.Id, await SelectShipTo(), [new(expectedSku.Id, 1)]), ct))
+            {
+                var result = await deniedSale.Content.ReadFromJsonAsync<BusinessCommandOutcome>(cancellationToken: ct);
+                Ensure(deniedSale.StatusCode == HttpStatusCode.UnprocessableEntity && result?.ReasonCode == "C2_SKU_INVALID",
+                    "Direct Sales draft did not reject receive-only SKU.");
+            }
+            await Expect(active, receiptApi + $"/{firstSelfSource}", HttpStatusCode.NotFound, token: active.PeerToken);
+            var peerReady = await Read<App03ReceiptCatalog>(active, receiptApi + "/catalog", token: active.PeerToken);
+            Ensure(!peerReady.Pairs.Any(p => p.SkuId == expectedSku.Id || p.WarehouseId == warehouseId), "Peer catalog leaked readiness.");
+            var afterReadiness = await DevF01Evidence.Capture(run, readinessTables);
+            Ensure(beforeReadiness.Where(row => row.Tenant != Tenant || row.Table is "StockPool" or "StockRight" or "F03Unit" or "BQuota"
+                    or "F03LotOpening" or "ReceivableOpenItem" or "SaleDelivery")
+                .SequenceEqual(afterReadiness.Where(row => row.Tenant != Tenant || row.Table is "StockPool" or "StockRight" or "F03Unit" or "BQuota"
+                    or "F03LotOpening" or "ReceivableOpenItem" or "SaleDelivery")), "01B changed peer or allocation/sales facts.");
+            await SaveReceiptCheckpoint("08-receive-only", new { readyBrowser, firstReady, secondReady, selfApplied, selfReplay,
+                expected = new { quantity = 4m, value = 54000m, openings = 1, pools = 0, rights = 0 }, beforeReadiness, afterReadiness });
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -696,6 +787,8 @@ internal static class App03DevSessionEvidence
             await Expect(active, WarehouseCatalog, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, warehouseOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, warehouseSave, HttpStatusCode.Forbidden, warehouseCommand, active.ReceiverToken);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            await Expect(active, receiptApi + "/readiness", HttpStatusCode.Forbidden, readyCommand, active.ReceiverToken);
             await Expect(active, receiptApi + "/catalog", HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, receiptApi + "/post", HttpStatusCode.Forbidden, receipt, active.ReceiverToken);
             await Expect(active, receiptOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
@@ -706,9 +799,14 @@ internal static class App03DevSessionEvidence
                 receipt.CommandId, original = appliedReceipt, recovered = receiptAfterResume,
                 deniedReceiverStatus = 403
             });
+            var selfAfterResume = await Read<App03ReceiptDetail>(active, receiptApi + $"/{selfApplied.Id}");
+            Ensure(selfAfterResume.Lines.Single().CurrentQuantity == 4m && selfAfterResume.Lines.Single().CurrentValue == 54000m &&
+                await db.QuerySingleAsync<ReceiveOnlyProof>(readySql, readyScope) == secondReady,
+                "Receive-only stock/source changed on Stop/Resume.");
+            await SaveReceiptCheckpoint("09-receive-only-resume", new { selfAfterResume, secondReady, readyId, runId = run.Id });
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
-                warehouseScope, cancellationToken: ct)) == expectedWarehouse,
-                "Denied warehouse command changed the master.");
+                warehouseScope, cancellationToken: ct)) == (expectedWarehouse with { CanEdit = false }),
+                "Denied warehouse command changed the master or reopened editing.");
             await Expect(active, outcomeUrl, HttpStatusCode.Forbidden);
             await Expect(active, C4 + "/deliver", HttpStatusCode.Forbidden, delivery);
             await Expect(active, C1 + "/customers/save", HttpStatusCode.Forbidden,
@@ -771,6 +869,7 @@ internal static class App03DevSessionEvidence
                         afterLoad, loadedPool = new { loadedPool.OnHand, loadedPool.Allocated },
                         vehicleStock = new { vehicleStock.Quantity, vehicleStock.Cost }, ownerStock },
                     browser = new { proof = browserProof, actual = afterBrowser } },
+                receiveOnly = new { readyBrowser, firstReady, secondReady, selfApplied, selfReplay, selfAfterResume },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
                 verified = new[] { "Stop and Resume at the same browser origin", "startup failure preserves rows", "old credential rejected",
@@ -877,6 +976,10 @@ internal static class App03DevSessionEvidence
             Ensure(response.StatusCode == status, $"{path} expected {(int)status}, actual {(int)response.StatusCode}.");
         }
     }
+
+    private sealed record ReceiveOnlyProof(Guid Id, string ActorId, Guid CommandId, string SnapshotCode,
+        decimal OpeningQuantity, decimal OpeningValue, decimal BaseStep, decimal Quantity, decimal Value,
+        bool WarehouseActive, bool SkuActive, int Pools, int Rights, int SaleUnits, int Commands, int Effects, decimal LotQuantity);
 
     // The interrupted NextDay exercise deliberately toggles a peer VEHICLE,
     // advancing its RowVersion. Snapshot the complete WAREHOUSE subset instead

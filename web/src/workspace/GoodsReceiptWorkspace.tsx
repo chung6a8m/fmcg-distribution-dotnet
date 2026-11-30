@@ -75,6 +75,7 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [readinessBlocked, setReadinessBlocked] = useState(false)
   const inFlight = useRef(false)
 
   useEffect(() => {
@@ -149,12 +150,12 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
   }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (offline || !navigator.onLine || pending || inFlight.current || !catalog || !fields.confirmed) return
+    if (offline || !navigator.onLine || pending || inFlight.current || readinessBlocked || !catalog || !fields.confirmed) return
     const command = { ...fields, commandId: crypto.randomUUID() }
     rememberPending(key, command); setPending(command)
     void resolve(command, false)
   }
-  const disabled = offline || busy || pending !== null || !catalog
+  const disabled = offline || busy || pending !== null || !catalog || readinessBlocked
   const pairs = catalog?.pairs.filter(p => p.warehouseId === fields.warehouseId) ?? []
   const warehouses = [...new Map((catalog?.pairs ?? []).map(p => [p.warehouseId, p.warehouseCode])).entries()]
   const amounts = fields.lines.map(amount)
@@ -169,7 +170,7 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
       {offline && <p role="status">Đang ngoại tuyến. Không gửi yêu cầu hoặc đọc tồn.</p>}
       {loadError && <p role="alert">{loadError}</p>}
       <ReceiptReadiness token={token} identity={identity} offline={offline} disabled={busy || pending !== null}
-        readyPairs={catalog?.pairs ?? []} refresh={refresh} onPrepared={reload} />
+        readyPairs={catalog?.pairs ?? []} refresh={refresh} onPrepared={reload} onPendingChange={setReadinessBlocked} />
       <form className="panel-content" onSubmit={submit}>
         <Field label="Mã chứng từ nguồn" required maxLength={80} disabled={disabled} value={fields.sourceNumber}
           onChange={e => patch({ sourceNumber: e.currentTarget.value })} />

@@ -29,8 +29,8 @@ function restore(key: string): Pending | null {
   } catch { return null }
 }
 
-export function ReceiptReadiness({ token, identity, offline, disabled, readyPairs, refresh, onPrepared }:
-  { token: string; identity: Identity; offline: boolean; disabled: boolean; readyPairs: Pair[]; refresh: number; onPrepared: () => void }) {
+export function ReceiptReadiness({ token, identity, offline, disabled, readyPairs, refresh, onPrepared, onPendingChange }:
+  { token: string; identity: Identity; offline: boolean; disabled: boolean; readyPairs: Pair[]; refresh: number; onPrepared: () => void; onPendingChange: (blocked: boolean) => void }) {
   const key = 'app03.receipt-readiness.pending.v1.' + JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])
   const [pending, setPending] = useState(() => restore(key))
   const [catalog, setCatalog] = useState<Catalog | null>(null)
@@ -42,6 +42,7 @@ export function ReceiptReadiness({ token, identity, offline, disabled, readyPair
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const inFlight = useRef(false)
+  useEffect(() => { onPendingChange(busy || pending !== null) }, [busy, pending, onPendingChange])
   useEffect(() => {
     let active = true
     setCatalog(null)
@@ -69,7 +70,10 @@ export function ReceiptReadiness({ token, identity, offline, disabled, readyPair
       if (![200, 400, 404, 409].includes(response.status)) throw new Error('Unknown result')
       const o = await response.json() as { httpStatus: number; code: string; id: string | null }
       const applied = o.httpStatus === 200 && o.code === 'APPLIED' && typeof o.id === 'string' && uuid.test(o.id)
-      const rejected = [400, 404, 409].includes(o.httpStatus) && Object.hasOwn(messages, o.code)
+      const rejected = o.httpStatus === 400 && ['READINESS_FIELDS_INVALID', 'COMMAND_ID_INVALID'].includes(o.code)
+        || o.httpStatus === 404 && o.code === 'READINESS_MASTER_NOT_FOUND'
+        || o.httpStatus === 409 && ['STALE_VERSION', 'RECEIPT_PAIR_ALREADY_READY', 'READINESS_STEP_CONFLICT',
+          'READINESS_NOT_EMPTY', 'COMMAND_PAYLOAD_CONFLICT'].includes(o.code)
       if (response.status !== o.httpStatus || (!applied && !rejected)) throw new Error('Unknown outcome')
       forgetPending(key, command.commandId); setPending(null); setConfirmed(false)
       if (applied) { setMessage('Đã chuẩn bị tồn đầu 0/0. Cặp này chỉ được nhận hàng, chưa mở bán.'); setWarehouseId(''); setSkuId(''); setStep('') }

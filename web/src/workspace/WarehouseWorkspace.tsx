@@ -14,7 +14,7 @@ const messages: Record<string, string> = {
   WAREHOUSE_FIELDS_INVALID: 'Kiểm tra mã kho.',
   WAREHOUSE_CODE_IN_USE: 'Mã đã được sử dụng cho một vị trí hàng trong tenant này.',
   WAREHOUSE_NOT_FOUND: 'Không tìm thấy kho trong tenant này.',
-  WAREHOUSE_READ_ONLY: 'Kho hiện hữu hoặc đang hoạt động không được đổi mã trong increment này.',
+  WAREHOUSE_READ_ONLY: 'Kho hiện hữu, đang hoạt động hoặc đã chuẩn bị nhận hàng không được đổi mã.',
   STALE_VERSION: 'Kho đã thay đổi. Chọn lại kho từ danh sách mới trước khi sửa tiếp.',
   COMMAND_ID_INVALID: 'Mã yêu cầu không hợp lệ.',
   COMMAND_PAYLOAD_CONFLICT: 'Mã yêu cầu đã được sử dụng cho nội dung khác. Nội dung đang nhập chưa được lưu.',
@@ -139,7 +139,7 @@ export function WarehouseWorkspace({ token, identity, offline }: { token: string
   return <>
     <section className="panel panel-content" aria-labelledby="warehouse-save">
       <h2 id="warehouse-save">{fields.id ? 'Sửa kho' : 'Thêm kho'}</h2>
-      <p>Kho mới chưa kích hoạt. Chỉ đổi mã kho mới tạo, chưa kích hoạt; không ghi tồn, nhập hàng hoặc giao dịch.</p>
+      <p>Kho mới chưa kích hoạt. Chỉ đổi mã kho mới tạo, chưa chuẩn bị nhận hàng; dùng màn Nhập hàng để mở tồn 0/0.</p>
       <form className="panel-content" aria-labelledby="warehouse-save" onSubmit={submit}>
         <Field ref={codeField} label="Mã kho" name="code" maxLength={32} required disabled={disabled}
           value={fields.code} onChange={event => { const code = event.currentTarget.value; setFields(previous => ({ ...previous, code })); setError(''); setFeedback('') }}
