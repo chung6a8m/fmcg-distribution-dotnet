@@ -1074,6 +1074,11 @@ jobs:
       - name: APP-03.2 DEV day rollover, restart, lost ACK and isolated removal
         shell: pwsh
         run: ./scripts/Run-App03Dev.ps1 -Action Verify
+      - name: GR-07 actual 01A predecessor binary session upgrade
+        shell: pwsh
+        env:
+          APP03_GR_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./tests/ci/Test-ReceiptPredecessorUpgrade.ps1
       - name: APP-03.3 DEV workspace identity, navigation and recovery through Chromium and LocalDB
         shell: pwsh
         run: ./scripts/Run-App03Dev.ps1 -Action VerifyWorkspace

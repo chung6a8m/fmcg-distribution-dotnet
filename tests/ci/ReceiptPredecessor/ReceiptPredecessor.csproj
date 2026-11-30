@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="$(ReceiptRuntimeRoot)/src/FmcgDms.Demo/FmcgDms.Demo.csproj" />
+  </ItemGroup>
+  <Target Name="RequireReceiptRuntimeRoot" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(ReceiptRuntimeRoot)' == ''" Text="Supply the exact receipt runtime checkout." />
+  </Target>
+</Project>

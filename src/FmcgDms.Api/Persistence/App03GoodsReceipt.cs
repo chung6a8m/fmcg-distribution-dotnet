@@ -16,7 +16,8 @@ public sealed record App03ReceiptPair(Guid WarehouseId, string WarehouseCode, Gu
     string BaseUom, [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Step,
     [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Quantity,
     [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Value,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Allocated);
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Allocated,
+    bool ReceiveOnly);
 public sealed record App03ReceiptCatalog(DateTime BusinessDate, DateTime AsOf, IReadOnlyList<App03ReceiptPair> Pairs);
 public sealed record App03ReceiptHeader(Guid Id, string SourceNumber, string ActorId, Guid WarehouseId, string WarehouseCode,
     DateTime BusinessDate, string? Note, DateTime OccurredAtUtc,
@@ -70,8 +71,10 @@ internal sealed partial class App02c1Service
     }
 
     private string ReceiptPairsSql => $"""
+        SELECT * FROM (
         SELECT l.Id AS WarehouseId,l.Code AS WarehouseCode,k.Id AS SkuId,k.Code AS SkuCode,k.Name AS SkuName,
-            k.BaseUom,u.Step,b.OnHandBaseQuantity AS Quantity,b.OnHandCostAmount AS Value,p.AllocatedBaseQuantity AS Allocated
+            k.BaseUom,u.Step,b.OnHandBaseQuantity AS Quantity,b.OnHandCostAmount AS Value,p.AllocatedBaseQuantity AS Allocated,
+            CAST(0 AS bit) AS ReceiveOnly
         FROM dbo.PhysicalStockBalance b
         JOIN dbo.StockPool p ON p.TenantId=b.TenantId AND p.StockLocationId=b.StockLocationId AND p.SkuId=b.SkuId
         JOIN dbo.StockLocation l ON l.TenantId=b.TenantId AND l.Id=b.StockLocationId
@@ -83,13 +86,32 @@ internal sealed partial class App02c1Service
                 ON f.TenantId=o.TenantId AND f.Id=o.LotId
                 WHERE o.TenantId=b.TenantId AND o.LocationId=l.Id AND f.SkuId=k.Id)
             {(connections.UsesApp03Settlement ? " AND " + App03FieldB.NonGiftSku : "")}
+        UNION ALL
+        SELECT l.Id,l.Code,k.Id,k.Code,k.Name,r.BaseUom,r.BaseStep,b.OnHandBaseQuantity,b.OnHandCostAmount,
+            CONVERT(decimal(18,3),0),CAST(1 AS bit)
+        FROM dbo.App03ReceiptReadiness r
+        JOIN dbo.PhysicalStockOpening o ON o.TenantId=r.TenantId AND o.StockLocationId=r.LocationId AND o.SkuId=r.SkuId
+        JOIN dbo.PhysicalStockBalance b ON b.TenantId=r.TenantId AND b.StockLocationId=r.LocationId AND b.SkuId=r.SkuId
+        JOIN dbo.StockLocation l ON l.TenantId=r.TenantId AND l.Id=r.LocationId
+        JOIN dbo.Sku k ON k.TenantId=r.TenantId AND k.Id=r.SkuId
+        WHERE r.TenantId=@Tenant AND l.Kind='WAREHOUSE' AND l.IsActive=0 AND k.IsActive=0
+            AND CONVERT(varbinary(48),k.BaseUom)=CONVERT(varbinary(48),r.BaseUom)
+            AND o.BaseQuantity=0 AND o.CostAmount=0
+            AND o.SnapshotCode='GR-READY:'+REPLACE(LOWER(CONVERT(varchar(36),r.Id)),'-','')
+            AND CONVERT(varchar(16),CONVERT(binary(8),l.RowVersion),2)=r.WarehouseVersion
+            AND NOT EXISTS(SELECT 1 FROM dbo.StockPool p WHERE p.TenantId=r.TenantId
+                AND p.StockLocationId=r.LocationId AND p.SkuId=r.SkuId)
+            AND NOT EXISTS(SELECT 1 FROM dbo.StockRight z WHERE z.TenantId=r.TenantId
+                AND z.StockLocationId=r.LocationId AND z.SkuId=r.SkuId)
+            AND NOT EXISTS(SELECT 1 FROM dbo.F03Unit u WHERE u.TenantId=r.TenantId AND u.SkuId=r.SkuId)
+        ) pairs WHERE 1=1
         """;
 
     public Task<App03ReceiptCatalog> ReceiptCatalog(ClaimsPrincipal user, CancellationToken ct) =>
         InReceiptSession(user, async s => new App03ReceiptCatalog(
             await s.Db.QuerySingleAsync<DateTime>(s.Sql($"SELECT {App03FieldB.BusinessDate}", null)),
             await s.Db.QuerySingleAsync<DateTime>(s.Sql($"SELECT {App02c6Clock.SqlUtcNow}", null)),
-            (await s.Db.QueryAsync<App03ReceiptPair>(s.Sql(ReceiptPairsSql + " ORDER BY l.Code,k.Code", new { s.Tenant }))).AsList()), ct);
+            (await s.Db.QueryAsync<App03ReceiptPair>(s.Sql(ReceiptPairsSql + " ORDER BY WarehouseCode,SkuCode", new { s.Tenant }))).AsList()), ct);
 
     private const string ReceiptHeaders = """
         SELECT h.SourceId AS Id,s.SourceNumber,s.ActorId,h.LocationId AS WarehouseId,w.Code AS WarehouseCode,
@@ -225,7 +247,7 @@ internal sealed partial class App02c1Service
                     WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
                     """, args));
                 var pair = await s.Db.QuerySingleOrDefaultAsync<App03ReceiptPair>(s.Sql(
-                    ReceiptPairsSql + " AND l.Id=@Location AND k.Id=@Sku", args));
+                    ReceiptPairsSql + " AND WarehouseId=@Location AND SkuId=@Sku", args));
                 if (pair is null) return await Complete("RECEIPT_PAIR_NOT_READY");
                 pairs.Add(sku, pair);
             }
@@ -302,12 +324,14 @@ internal sealed partial class App02c1Service
                     UPDATE dbo.PhysicalStockBalance SET OnHandBaseQuantity=OnHandBaseQuantity+@Quantity,
                         OnHandCostAmount=OnHandCostAmount+@Amount
                     WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
-                    """, args)) != 1 ||
+                    """, args)) != 1)
+                    throw new InvalidOperationException("Receipt physical stock row disappeared.");
+                if (!pairs[group.Key].ReceiveOnly &&
                     await s.Db.ExecuteAsync(s.Sql("""
                     UPDATE dbo.StockPool SET OnHandBaseQuantity=OnHandBaseQuantity+@Quantity
                     WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
                     """, args)) != 1)
-                    throw new InvalidOperationException("Receipt stock rows disappeared.");
+                    throw new InvalidOperationException("Receipt allocation pool row disappeared.");
             }
             return await Complete("APPLIED", source);
         }, ct);
@@ -338,6 +362,13 @@ internal static class App03GoodsReceiptRoutes
         {
             context.HttpContext.Response.Headers.CacheControl = "no-store";
             return await next(context);
+        });
+        routes.MapGet("/readiness", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
+            Results.Ok(await service.ReceiptReadinessCatalog(user, ct)));
+        routes.MapPost("/readiness", async (App03PrepareReceipt input, ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
+        {
+            var result = await service.PrepareReceipt(user, input, ct);
+            return Results.Json(result, statusCode: result.HttpStatus);
         });
         routes.MapGet("/catalog", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
             Results.Ok(await service.ReceiptCatalog(user, ct)));

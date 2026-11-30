@@ -11,10 +11,11 @@ public sealed class App05ProfileTests
         var predecessor = App03A1Profile.MigrationSteps(true, true, true).ToArray();
         var readiness = App03A1Profile.MigrationSteps(true, true, true, closeReadiness: true).ToArray();
 
-        Assert.Equal(predecessor[..^1], readiness[..^2]);
-        Assert.Equal((App03A1Profile.CloseReadinessName, 202611250001L), readiness[^2]);
-        Assert.Equal((App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version), predecessor[^1]);
-        Assert.Equal(predecessor[^1], readiness[^1]);
+        Assert.Equal(predecessor[..^2], readiness[..^3]);
+        Assert.Equal((App03A1Profile.CloseReadinessName, 202611250001L), readiness[^3]);
+        Assert.Equal((App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version), predecessor[^2]);
+        Assert.Equal(predecessor[^2..], readiness[^2..]);
+        Assert.Equal((App03ReceiptReadinessSchema.Profile, App03ReceiptReadinessSchema.Version), predecessor[^1]);
     }
 
     [Fact]
@@ -48,13 +49,20 @@ public sealed class App05ProfileTests
             App03A1Profile.RequireSchema(state, complete, field: true, settlement: true, finance: true,
                 closeReadiness: true, tripClosure: true, successor: true);
 
-        Assert.Equal(receipt, baseSteps[^1]);
-        Assert.Equal(receipt, finance[^1]);
-        Assert.Equal(receipt, successor[^1]);
+        var readiness = App03ReceiptReadinessSchema.Version;
+        Assert.Equal(receipt, baseSteps[^2]);
+        Assert.Equal(receipt, finance[^2]);
+        Assert.Equal(receipt, successor[^2]);
+        Assert.Equal(readiness, baseSteps[^1]);
+        Assert.Equal(readiness, finance[^1]);
+        Assert.Equal(readiness, successor[^1]);
         Require(State(baseSteps), false);
         Require(State(finance), false);
-        Require(State(finance.Where(v => v != receipt)), false);
-        Require(State(successor.Where(v => v != receipt)), false);
+        Require(State(finance.Where(v => v != receipt && v != readiness)), false);
+        Require(State(successor.Where(v => v != receipt && v != readiness)), false);
+        Require(State(successor.Where(v => v != readiness)), false);
+        Assert.Throws<InvalidOperationException>(() => Require(State(successor.Where(v => v != readiness)), true));
+        Assert.Throws<InvalidOperationException>(() => Require(State(successor.Where(v => v != receipt)), false));
         Require(State(successor), true);
         Assert.Throws<InvalidOperationException>(() => Require(State(successor.Where(v => v != receipt)), true));
         Assert.Throws<InvalidOperationException>(() => Require(State(baseSteps.Where(v => v != App03A1Profile.Features[0].Version)), false));
@@ -69,10 +77,10 @@ public sealed class App05ProfileTests
     {
         var readiness = App03A1Profile.MigrationSteps(true, true, true, closeReadiness: true).ToArray();
         var closure = App03A1Profile.MigrationSteps(true, true, true, closeReadiness: true, tripClosure: true).ToArray();
-        Assert.Equal(readiness[..^1], closure[..^2]);
-        Assert.Equal((App03A1Profile.TripClosureName, 202611250002L), closure[^2]);
-        Assert.Equal((App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version), readiness[^1]);
-        Assert.Equal(readiness[^1], closure[^1]);
+        Assert.Equal(readiness[..^2], closure[..^3]);
+        Assert.Equal((App03A1Profile.TripClosureName, 202611250002L), closure[^3]);
+        Assert.Equal((App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version), readiness[^2]);
+        Assert.Equal(readiness[^2..], closure[^2..]);
 
         var predecessor = new App03A1Profile.SchemaState(true, true, string.Join(',', readiness.Select(step => step.Version)), true, true);
         var upgraded = predecessor with { FeatureVersions = string.Join(',', closure.Select(step => step.Version)) };
