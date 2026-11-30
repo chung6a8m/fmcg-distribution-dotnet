@@ -9,6 +9,7 @@ internal static class App03WorkspaceRoutes
     {
         var routes = app.MapGroup("/api/synthetic/app03");
         App03SkuRoutes.Map(routes);
+        App03WarehouseRoutes.Map(routes);
         if (finance)
             routes.MapGet("/owner-overview", async (HttpContext context, Tenancy.TenantConnections connections, CancellationToken ct) =>
             {

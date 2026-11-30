@@ -18,6 +18,7 @@ internal static class App03DevSessionEvidence
     private const string C4 = "/api/synthetic/app02c4";
     private const string Tenant = "tenant-a";
     private const string SkuCatalog = "/api/synthetic/app03/skus";
+    private const string WarehouseCatalog = "/api/synthetic/app03/warehouses";
     private static readonly string[] Tables =
     [
         "AOrder", "AOrderLine", "AConfirmedLineSnapshot", "TripManifestLine", "SaleDelivery",
@@ -107,6 +108,60 @@ internal static class App03DevSessionEvidence
             var customerEffectsAfter = await DevF01Evidence.Capture(run, customerEffectTables);
             Ensure(customerEffectsBefore.SequenceEqual(customerEffectsAfter), "Master changes created business effects.");
 
+            // StockLocation is the sole master, with no opening or allocation side effects.
+            string[] warehouseEffectTables = ["StockPool", "StockRight", "PhysicalStockOpening", "PhysicalStockBalance",
+                "PhysicalStockMovement", "AOrder", "BusinessCommand", "BusinessSource", "LedgerEffect", "ReceivableOpenItem"];
+            var warehouseEffectsBefore = await DevF01Evidence.Capture(run, warehouseEffectTables);
+            const string warehouseSave = WarehouseCatalog + "/save";
+            var initialWarehouses = await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.ReceiverToken);
+            var operational = initialWarehouses.Single(row => row.Id == warehouse.Id);
+            Ensure(operational.IsActive && !operational.CanEdit, "Operational warehouse must be read-only.");
+            Ensure(!initialWarehouses.Any(row => row.Code is "DEV-TRUCK-A" or "DEV-TRUCK-B" or "F05-QA"),
+                "Non-warehouse location leaked into the warehouse catalog.");
+            var warehouseCommand = new App03WarehouseSave(Guid.NewGuid(), null, null, " wh-lifecycle-01 ");
+            var createdWarehouse = await Read<C1Outcome>(active, warehouseSave, warehouseCommand, active.ReceiverToken);
+            Ensure(createdWarehouse.Code == "APPLIED" && createdWarehouse.Id is Guid && !createdWarehouse.Replayed,
+                "Warehouse create did not apply.");
+            Guid warehouseId = createdWarehouse.Id!.Value;
+            var initialWarehouse = (await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.ReceiverToken))
+                .Single(row => row.Id == warehouseId);
+            Ensure(initialWarehouse.Code == "WH-LIFECYCLE-01" && !initialWarehouse.IsActive && initialWarehouse.CanEdit,
+                "Warehouse normalization or inactive state differs.");
+            var warehouseEdit = new App03WarehouseSave(Guid.NewGuid(), warehouseId, initialWarehouse.Version, "WH-LIFECYCLE-02");
+            var editedWarehouse = await Read<C1Outcome>(active, warehouseSave, warehouseEdit, active.ReceiverToken);
+            var expectedWarehouse = (await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.ReceiverToken))
+                .Single(row => row.Id == warehouseId);
+            Ensure(editedWarehouse.Code == "APPLIED" && editedWarehouse.Id == warehouseId && !editedWarehouse.Replayed
+                && expectedWarehouse.Code == "WH-LIFECYCLE-02" && !expectedWarehouse.IsActive && expectedWarehouse.CanEdit
+                && expectedWarehouse.Version != initialWarehouse.Version, "Warehouse edit did not preserve identity or advance version.");
+            await Expect(active, warehouseSave, HttpStatusCode.Conflict, warehouseEdit with { CommandId = Guid.NewGuid() }, active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.Conflict, warehouseCommand with
+                { CommandId = Guid.NewGuid(), Code = "wh-lifecycle-02" }, active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.Conflict, warehouseCommand with
+                { CommandId = Guid.NewGuid(), Code = "DEV-TRUCK-A" }, active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.Conflict, warehouseCommand with
+                { CommandId = Guid.NewGuid(), Code = "C2-MAIN" }, active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.BadRequest, warehouseCommand with
+                { CommandId = Guid.NewGuid(), Code = " " }, active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.Conflict, warehouseCommand with { Code = "OTHER" }, active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.Conflict,
+                new App03WarehouseSave(Guid.NewGuid(), operational.Id, operational.Version, "MAIN-RENAMED"), active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.NotFound,
+                warehouseEdit with { CommandId = Guid.NewGuid(), Id = trip.Id }, active.ReceiverToken);
+            await Expect(active, WarehouseCatalog, HttpStatusCode.Forbidden, token: active.FinanceToken);
+            await Expect(active, warehouseSave, HttpStatusCode.Forbidden, warehouseCommand, active.FinanceToken);
+            var warehouseOutcomeUrl = WarehouseCatalog + $"/commands/{warehouseCommand.CommandId}";
+            await Expect(active, warehouseOutcomeUrl, HttpStatusCode.NotFound, token: active.SourceToken);
+            await Expect(active, warehouseOutcomeUrl, HttpStatusCode.NotFound, token: active.PeerToken);
+            await Expect(active, warehouseSave, HttpStatusCode.NotFound,
+                warehouseEdit with { CommandId = Guid.NewGuid(), Version = expectedWarehouse.Version }, active.PeerToken);
+            Ensure(!(await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.PeerToken))
+                .Any(row => row.Id == warehouseId || row.Code == expectedWarehouse.Code), "Warehouse leaked to peer tenant.");
+            Ensure(!(await Read<C2Catalog>(active, C2 + "/catalog")).Warehouses.Any(row => row.Id == warehouseId),
+                "An unactivated warehouse is offered for stock operations.");
+            var warehouseEffectsAfter = await DevF01Evidence.Capture(run, warehouseEffectTables);
+            Ensure(warehouseEffectsBefore.SequenceEqual(warehouseEffectsAfter), "Warehouse changes created business effects.");
+
             var (orderId, delivery) = await LoadOrder(trip.Id);
 
             // The transport observes completion, then discards the response before the caller learns the source ID.
@@ -135,6 +190,25 @@ internal static class App03DevSessionEvidence
                     SELECT COUNT(*) FROM dbo.Customer WHERE Code=@Code OR Id=@Id
                     """, new { expectedCustomer.Code, expectedCustomer.Id }, cancellationToken: ct)) == 0,
                     "Peer SQL contains the new customer.");
+            const string warehouseSql = """
+                SELECT Id,Code,IsActive,CONVERT(varchar(16),CONVERT(binary(8),RowVersion),2) AS Version,
+                    CAST(1 AS bit) AS CanEdit
+                FROM dbo.StockLocation WHERE TenantId=@Tenant AND Id=@Id AND Kind='WAREHOUSE'
+                """;
+            var persistedWarehouse = await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
+                new { Tenant, Id = warehouseId }, cancellationToken: ct));
+            Ensure(persistedWarehouse == expectedWarehouse, "Independent StockLocation SQL row differs from the API result.");
+            var nonWarehouse = await db.QuerySingleAsync<(Guid Id, string Version)>(new CommandDefinition("""
+                SELECT Id,CONVERT(varchar(16),CONVERT(binary(8),RowVersion),2) AS Version
+                FROM dbo.StockLocation WHERE TenantId=@Tenant AND Code='DEV-TRUCK-A'
+                """, new { Tenant }, cancellationToken: ct));
+            await Expect(active, warehouseSave, HttpStatusCode.NotFound,
+                new App03WarehouseSave(Guid.NewGuid(), nonWarehouse.Id, nonWarehouse.Version, "VEHICLE-RENAMED"), active.ReceiverToken);
+            await using (var peerWarehouseDb = new SqlConnection(run.Connection("tenant-b")))
+                Ensure(await peerWarehouseDb.ExecuteScalarAsync<int>(new CommandDefinition("""
+                    SELECT COUNT(*) FROM dbo.StockLocation WHERE Code=@Code OR Id=@Id
+                    """, new { expectedWarehouse.Code, expectedWarehouse.Id }, cancellationToken: ct)) == 0,
+                    "Peer SQL contains the new warehouse.");
             var before = await ReadDelivery(db);
             Ensure(before.OrderId == orderId && before.Outstanding == expectedAr && before.Cost == expectedCost
                 && before.Quantity == 2 && before.Lot == "RET-ORIGIN", "Unexpected original sale/AR/lot.");
@@ -193,6 +267,18 @@ internal static class App03DevSessionEvidence
             Ensure(await db.QuerySingleAsync<C1Customer>(new CommandDefinition(customerSql,
                 new { Tenant, expectedCustomer.Code }, cancellationToken: ct)) == expectedCustomer,
                 "Customer replay changed the row or its version.");
+            var warehouseAfterResume = (await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.ReceiverToken))
+                .Single(row => row.Id == warehouseId);
+            var warehouseRecovered = await Read<C1Outcome>(active, warehouseOutcomeUrl, token: active.ReceiverToken);
+            var warehouseReplayed = await Read<C1Outcome>(active, warehouseSave, warehouseCommand, active.ReceiverToken);
+            var warehouseEditReplayed = await Read<C1Outcome>(active, warehouseSave, warehouseEdit, active.ReceiverToken);
+            Ensure(warehouseAfterResume == expectedWarehouse && warehouseRecovered.Id == warehouseId && warehouseRecovered.Replayed
+                && warehouseReplayed.Id == warehouseId && warehouseReplayed.Replayed
+                && warehouseEditReplayed.Id == warehouseId && warehouseEditReplayed.Replayed,
+                "Warehouse or its original commands changed after Stop/Resume.");
+            Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
+                new { Tenant, Id = warehouseId }, cancellationToken: ct)) == expectedWarehouse,
+                "Warehouse replay changed the row or its version.");
             var outcomeUrl = C4 + $"/trips/{trip.Id}/commands/{delivery.CommandId}";
             var recovered = await Read<JsonElement>(active, outcomeUrl);
             var replayed = await Post(C4 + "/deliver", delivery);
@@ -280,6 +366,10 @@ internal static class App03DevSessionEvidence
                 UPDATE dbo.App02ActorRoleGrant SET IsActive=0,ChangedBy=N'app03-1b-verifier'
                 WHERE TenantId=N'tenant-a' AND ActorId=N'c1-dev-sales' AND RoleCode=N'sales' AND IsActive=1
                 """) == 1, "Expected one active Sales grant.");
+            Ensure(await db.ExecuteAsync("""
+                UPDATE dbo.App02ActorRoleGrant SET IsActive=0,ChangedBy=N'app03-1b-verifier'
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode=N'warehouse' AND IsActive=1
+                """, new { Tenant, Actor = DevF05Evidence.Receiver }) == 1, "Expected one active warehouse grant.");
             var revokedSnapshot = await DevF01Evidence.Capture(run, Tables);
             active = await Open("Resume");
             await Expect(active, C1 + "/customers", HttpStatusCode.Forbidden);
@@ -289,6 +379,12 @@ internal static class App03DevSessionEvidence
             await Expect(active, SkuCatalog, HttpStatusCode.Forbidden);
             await Expect(active, skuOutcomeUrl, HttpStatusCode.Forbidden);
             await Expect(active, SkuCatalog + "/create", HttpStatusCode.Forbidden, skuCommand);
+            await Expect(active, WarehouseCatalog, HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            await Expect(active, warehouseOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            await Expect(active, warehouseSave, HttpStatusCode.Forbidden, warehouseCommand, active.ReceiverToken);
+            Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
+                new { Tenant, Id = warehouseId }, cancellationToken: ct)) == expectedWarehouse,
+                "Denied warehouse command changed the master.");
             await Expect(active, outcomeUrl, HttpStatusCode.Forbidden);
             await Expect(active, C4 + "/deliver", HttpStatusCode.Forbidden, delivery);
             await Expect(active, C1 + "/customers/save", HttpStatusCode.Forbidden,
@@ -334,6 +430,10 @@ internal static class App03DevSessionEvidence
                 customerCatalog = new { expected = expectedCustomer, sql = persistedCustomer, afterResume = customerAfterResume,
                     commandId = customerCommand.CommandId, editCommandId = editCustomer.CommandId, recovered = customerRecovered,
                     replayed = customerReplayed, editReplayed, peerRows = 0, customerEffectsBefore, customerEffectsAfter },
+                warehouseCatalog = new { expected = expectedWarehouse, sql = persistedWarehouse, afterResume = warehouseAfterResume,
+                    commandId = warehouseCommand.CommandId, editCommandId = warehouseEdit.CommandId, recovered = warehouseRecovered,
+                    replayed = warehouseReplayed, editReplayed = warehouseEditReplayed, peerRows = 0,
+                    warehouseEffectsBefore, warehouseEffectsAfter },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
                 verified = new[] { "Stop and Resume at the same browser origin", "startup failure preserves rows", "old credential rejected",
