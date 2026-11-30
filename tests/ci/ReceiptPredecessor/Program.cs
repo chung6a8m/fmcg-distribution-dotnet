@@ -130,8 +130,8 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                 new Uri(Property<string>(host, "WebUrl")).Port == priorManifest.GetProperty("WebPort").GetInt32(),
                 "Resume changed the predecessor web origin.");
             var afterVersions = await Versions();
-            Require(beforeVersions.Zip(afterVersions).All(pair => pair.First.Append(202611300002L).Order().SequenceEqual(pair.Second)),
-                "Upgrade did not add exactly 01B in both tenants.");
+            Require(beforeVersions.Zip(afterVersions).All(pair => pair.First.Append(202611300002L).Append(202611300003L).Order().SequenceEqual(pair.Second)),
+                "Upgrade did not add exactly 01B and the A stock readiness sidecar in both tenants.");
             Require(JsonElement.DeepEquals(oldDigest, await Capture()), "Resume changed historical rows or reseeded masters.");
             foreach (var (path, command, result, warehouse) in new[]
             {

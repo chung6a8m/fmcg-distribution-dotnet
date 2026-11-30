@@ -29,12 +29,15 @@ public static class App03SalesReadinessRules
     }
 }
 
+public sealed record App03PromoteSalesStock(Guid CommandId, Guid ReadinessId, Guid WarehouseId, Guid SkuId,
+    string? WarehouseVersion, string? ExpectedQuantity, string? ExpectedValue, bool Confirmed) : IC1Command;
+
 public sealed record App03SalesReadinessItem(Guid ReadinessId, Guid WarehouseId, string WarehouseCode,
     Guid SkuId, string SkuCode, string SkuName, string BaseUom,
     [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Step,
     [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal? Quantity,
     [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal? Value,
-    int ReceiptLines, string Status, IReadOnlyList<string> Reasons);
+    int ReceiptLines, string Status, IReadOnlyList<string> Reasons, string WarehouseVersion, Guid? TransitionId);
 public sealed record App03SalesReadinessCatalog(DateTime BusinessDate, DateTime AsOf,
     IReadOnlyList<App03SalesReadinessItem> Pairs);
 
@@ -62,6 +65,8 @@ internal sealed partial class App02c1Service
         public bool IsolatedPair { get; set; }
         public bool ProfileMatches { get; set; }
         public bool LedgerMatches { get; set; }
+        public string WarehouseVersion { get; set; } = "";
+        public Guid? TransitionId { get; set; }
 
         public App03SalesReadinessItem ToView()
         {
@@ -69,7 +74,8 @@ internal sealed partial class App02c1Service
                 IsolatedPair, ReceiptLines, Quantity, Value, ReceiptQuantity, ReceiptValue, LotQuantity,
                 ExpiredLots, ProfileMatches, LedgerMatches));
             return new(ReadinessId, WarehouseId, WarehouseCode, SkuId, SkuCode, SkuName, BaseUom,
-                Step, Quantity, Value, ReceiptLines, reasons.Length == 0 ? "PRECHECK_PASSED" : "BLOCKED", reasons);
+                Step, Quantity, Value, ReceiptLines, TransitionId.HasValue ? "A_STOCK_READY" : reasons.Length == 0 ? "PRECHECK_PASSED" : "BLOCKED",
+                TransitionId.HasValue ? [] : reasons, WarehouseVersion, TransitionId);
         }
     }
 
@@ -79,9 +85,15 @@ internal sealed partial class App02c1Service
             // Same guarded read transaction and current role as the receipt catalog.
             var date = await s.Db.QuerySingleAsync<DateTime>(s.Sql($"SELECT {App03FieldB.BusinessDate}", null));
             var at = await s.Db.QuerySingleAsync<DateTime>(s.Sql($"SELECT {App02c6Clock.SqlUtcNow}", null));
-            var rows = await s.Db.QueryAsync<SalesReadinessRow>(s.Sql($"""
+            var rows = await ReadSalesReadiness(s, date, null);
+            return new App03SalesReadinessCatalog(date, at, rows.Select(row => row.ToView()).ToArray());
+        }, ct);
+
+    private Task<IEnumerable<SalesReadinessRow>> ReadSalesReadiness(Session s, DateTime date, Guid? id) =>
+        s.Db.QueryAsync<SalesReadinessRow>(s.Sql($"""
                 SELECT r.Id AS ReadinessId, r.LocationId AS WarehouseId, w.Code AS WarehouseCode,
                     r.SkuId, k.Code AS SkuCode, k.Name AS SkuName, r.BaseUom, r.BaseStep AS Step,
+                    r.WarehouseVersion, transition.Id AS TransitionId,
                     bal.OnHandBaseQuantity AS Quantity, bal.OnHandCostAmount AS Value,
                     receipts.ReceiptLines, receipts.ReceiptQuantity, receipts.ReceiptValue,
                     lots.LotQuantity, lots.ExpiredLots,
@@ -131,6 +143,7 @@ internal sealed partial class App02c1Service
                 FROM dbo.App03ReceiptReadiness r
                 JOIN dbo.Sku k ON k.TenantId=r.TenantId AND k.Id=r.SkuId
                 JOIN dbo.StockLocation w ON w.TenantId=r.TenantId AND w.Id=r.LocationId
+                LEFT JOIN dbo.App03SalesStockReady transition ON transition.TenantId=r.TenantId AND transition.ReadinessId=r.Id
                 LEFT JOIN dbo.PhysicalStockBalance bal ON bal.TenantId=r.TenantId
                     AND bal.StockLocationId=r.LocationId AND bal.SkuId=r.SkuId
                 LEFT JOIN ({ReceiptPairsSql}) eligible ON eligible.WarehouseId=r.LocationId
@@ -149,8 +162,57 @@ internal sealed partial class App02c1Service
                     JOIN dbo.F03Lot l ON l.TenantId=b.TenantId AND l.Id=b.LotId
                     WHERE b.TenantId=r.TenantId AND b.LocationId=r.LocationId AND l.SkuId=r.SkuId
                 ) lots
-                WHERE r.TenantId=@Tenant ORDER BY w.Code,k.Code,r.Id
-                """, new { s.Tenant, BusinessDate = date }));
-            return new App03SalesReadinessCatalog(date, at, rows.Select(row => row.ToView()).ToArray());
-        }, ct);
+                WHERE r.TenantId=@Tenant AND (@Id IS NULL OR r.Id=@Id) ORDER BY w.Code,k.Code,r.Id
+                """, new { s.Tenant, BusinessDate = date, Id = id }));
+
+    public Task<C1Outcome> PromoteSalesStock(ClaimsPrincipal user, App03PromoteSalesStock input, CancellationToken ct)
+    {
+        if (!connections.UsesApp03BusinessDay) throw new UnauthorizedAccessException("APP-03 business day required.");
+        return Run(user, input, "GR_A_STOCK_READY", async s =>
+        {
+            if (!input.Confirmed || input.ReadinessId == Guid.Empty || input.WarehouseId == Guid.Empty ||
+                input.SkuId == Guid.Empty || input.WarehouseVersion is null ||
+                !C1Validation.RowVersion().IsMatch(input.WarehouseVersion) ||
+                !TryReceiptDecimal(input.ExpectedQuantity, 3, ReceiptMaxQuantity, out var quantity) ||
+                input.ExpectedValue is null || !System.Text.RegularExpressions.Regex.IsMatch(input.ExpectedValue, @"\A[0-9]{1,15}(\.[0-9]{1,4})?\z") ||
+                !decimal.TryParse(input.ExpectedValue, System.Globalization.NumberStyles.AllowDecimalPoint,
+                    System.Globalization.CultureInfo.InvariantCulture, out var value) || value <= 0 || value > ReceiptMaxValue)
+                return Reject(400, "SALES_READY_FIELDS_INVALID");
+
+            await App02a3Sql.Lock(s.Db, s.Tx, "APP03:GR:WRITE:" + s.Tenant, s.Ct);
+            await App01a2CommandService.LockStockAllocation(s.Db, s.Tx, s.Tenant, input.WarehouseId, input.SkuId, s.Ct);
+            await App02a3Sql.Lock(s.Db, s.Tx, $"DEVF03:RESERVE:{input.SkuId:N}:{input.WarehouseId:N}", s.Ct);
+            var date = await s.Db.QuerySingleAsync<DateTime>(s.Sql($"SELECT {App03FieldB.BusinessDate}", null));
+            var row = (await ReadSalesReadiness(s, date, input.ReadinessId)).SingleOrDefault();
+            if (row is null || row.WarehouseId != input.WarehouseId || row.SkuId != input.SkuId)
+                return Reject(404, "SALES_READY_NOT_FOUND");
+            if (row.TransitionId.HasValue) return Reject(409, "SALES_READY_ALREADY_APPLIED");
+            if (!string.Equals(row.WarehouseVersion, input.WarehouseVersion, StringComparison.OrdinalIgnoreCase) ||
+                row.Quantity != quantity || row.Value != value)
+                return Reject(409, "SALES_READY_STALE");
+            if (row.ToView().Status != "PRECHECK_PASSED") return Reject(409, "SALES_READY_BLOCKED");
+
+            Guid id = Guid.NewGuid();
+            return Applied(id, async () =>
+            {
+                var args = new { s.Tenant, s.Actor, input.CommandId, Id = id, row.ReadinessId,
+                    Location = row.WarehouseId, Sku = row.SkuId, row.BaseUom, row.Step, row.WarehouseVersion,
+                    Quantity = quantity, Value = value, Date = date };
+                await s.Db.ExecuteAsync(s.Sql($"""
+                    INSERT dbo.App03SalesStockReady(TenantId,Id,ReadinessId,LocationId,SkuId,ActorId,CommandId,
+                        WarehouseVersion,BaseUom,BaseStep,Quantity,CostAmount,BusinessDate,PreparedAtUtc)
+                    VALUES(@Tenant,@Id,@ReadinessId,@Location,@Sku,@Actor,@CommandId,@WarehouseVersion,@BaseUom,@Step,
+                        @Quantity,@Value,@Date,{App02c6Clock.SqlUtcNow});
+                    INSERT dbo.F03Unit(TenantId,SkuId,UomCode,Factor,Step) VALUES(@Tenant,@Sku,@BaseUom,1,@Step);
+                    INSERT dbo.StockPool(TenantId,StockLocationId,SkuId,OnHandBaseQuantity,AllocatedBaseQuantity)
+                        VALUES(@Tenant,@Location,@Sku,@Quantity,0);
+                    UPDATE dbo.Sku SET IsActive=1 WHERE TenantId=@Tenant AND Id=@Sku AND IsActive=0;
+                    IF @@ROWCOUNT<>1 THROW 51295, 'Sales readiness SKU changed.', 1;
+                    UPDATE dbo.StockLocation SET IsActive=1 WHERE TenantId=@Tenant AND Id=@Location AND Kind='WAREHOUSE'
+                        AND IsActive=0 AND CONVERT(varchar(16),CONVERT(binary(8),RowVersion),2)=@WarehouseVersion;
+                    IF @@ROWCOUNT<>1 THROW 51295, 'Sales readiness warehouse changed.', 1;
+                    """, args));
+            });
+        }, ct, role: "warehouse");
+    }
 }

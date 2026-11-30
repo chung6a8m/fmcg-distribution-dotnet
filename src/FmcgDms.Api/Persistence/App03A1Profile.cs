@@ -84,7 +84,8 @@ public static class App03A1Profile
                 SELECT CONVERT(bit,CASE WHEN OBJECT_ID(N'dbo.App03GoodsReceipt',N'U') IS NOT NULL
                     AND OBJECT_ID(N'dbo.App03GoodsReceiptLine',N'U') IS NOT NULL
                     AND OBJECT_ID(N'dbo.App03LotReceiptBasis',N'V') IS NOT NULL
-                    AND OBJECT_ID(N'dbo.App03ReceiptReadiness',N'U') IS NOT NULL THEN 1 ELSE 0 END);
+                    AND OBJECT_ID(N'dbo.App03ReceiptReadiness',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.App03SalesStockReady',N'U') IS NOT NULL THEN 1 ELSE 0 END);
                 """, cancellationToken: ct)))
                 throw new InvalidOperationException("APP-03 requires the complete goods receipt schema in both tenants.");
             if (connections.UsesApp03Settlement) await VerifySettlementSchema(db, ct);
@@ -197,6 +198,7 @@ public static class App03A1Profile
         }
         yield return (App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version);
         yield return (App03ReceiptReadinessSchema.Profile, App03ReceiptReadinessSchema.Version);
+        yield return (App03SalesStockReadySchema.Profile, App03SalesStockReadySchema.Version);
     }
 
     internal static Task<SchemaState> ReadSchema(SqlConnection db, string nonce, CancellationToken ct = default) =>
@@ -233,10 +235,12 @@ public static class App03A1Profile
         // already have it when it upgrades to Field/Finance/Successor.
         bool receiptInstalled = installed.Remove(App03GoodsReceiptSchema.Version);
         bool readinessInstalled = installed.Remove(App03ReceiptReadinessSchema.Version);
+        bool salesReadyInstalled = installed.Remove(App03SalesStockReadySchema.Version);
         var predecessor = versions.Where(v => v.Version != App03GoodsReceiptSchema.Version &&
-            v.Version != App03ReceiptReadinessSchema.Version).ToArray();
+            v.Version != App03ReceiptReadinessSchema.Version && v.Version != App03SalesStockReadySchema.Version).ToArray();
         if (!state.Owned || !state.HasBase || (field && !state.HasD1D2) ||
-            (complete && (!state.HasFeatureTables || !receiptInstalled || !readinessInstalled)) ||
+            (complete && (!state.HasFeatureTables || !receiptInstalled || !readinessInstalled || !salesReadyInstalled)) ||
+            (salesReadyInstalled && !readinessInstalled) ||
             (readinessInstalled && !receiptInstalled) ||
             (receiptInstalled && !Features.All(f => installed.Contains(f.Version))) ||
             !installed.SetEquals((complete ? predecessor : predecessor.Take(installed.Count)).Select(f => f.Version)))

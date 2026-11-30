@@ -82,9 +82,14 @@ internal sealed partial class App02c1Service
         JOIN dbo.F03Unit u ON u.TenantId=k.TenantId AND u.SkuId=k.Id AND u.UomCode=k.BaseUom COLLATE Latin1_General_100_BIN2 AND u.Factor=1
         WHERE b.TenantId=@Tenant AND l.Kind='WAREHOUSE' AND l.IsActive=1 AND k.IsActive=1
             AND p.OnHandBaseQuantity=b.OnHandBaseQuantity
-            AND EXISTS (SELECT 1 FROM dbo.F03LotOpening o JOIN dbo.F03Lot f
+            AND (EXISTS (SELECT 1 FROM dbo.F03LotOpening o JOIN dbo.F03Lot f
                 ON f.TenantId=o.TenantId AND f.Id=o.LotId
                 WHERE o.TenantId=b.TenantId AND o.LocationId=l.Id AND f.SkuId=k.Id)
+                OR EXISTS (SELECT 1 FROM dbo.App03SalesStockReady sr
+                    JOIN dbo.App03ReceiptReadiness rr ON rr.TenantId=sr.TenantId AND rr.Id=sr.ReadinessId
+                        AND rr.LocationId=sr.LocationId AND rr.SkuId=sr.SkuId
+                    WHERE sr.TenantId=b.TenantId AND sr.LocationId=l.Id AND sr.SkuId=k.Id
+                        AND sr.BaseUom=u.UomCode AND sr.BaseStep=u.Step))
             {(connections.UsesApp03Settlement ? " AND " + App03FieldB.NonGiftSku : "")}
         UNION ALL
         SELECT l.Id,l.Code,k.Id,k.Code,k.Name,r.BaseUom,r.BaseStep,b.OnHandBaseQuantity,b.OnHandCostAmount,
@@ -372,6 +377,12 @@ internal static class App03GoodsReceiptRoutes
         });
         routes.MapGet("/sales-readiness", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
             Results.Ok(await service.SalesReadinessCatalog(user, ct)));
+        routes.MapPost("/sales-readiness", async (App03PromoteSalesStock input, ClaimsPrincipal user,
+            App02c1Service service, CancellationToken ct) =>
+        {
+            var outcome = await service.PromoteSalesStock(user, input, ct);
+            return Results.Json(outcome, statusCode: outcome.HttpStatus);
+        });
         routes.MapGet("/catalog", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
             Results.Ok(await service.ReceiptCatalog(user, ct)));
         routes.MapGet("", async (ClaimsPrincipal user, App02c1Service service, CancellationToken ct) =>
