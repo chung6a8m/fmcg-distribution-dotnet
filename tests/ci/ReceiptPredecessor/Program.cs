@@ -202,7 +202,24 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
         var parameters = method.GetParameters();
         object?[] values = parameters.Select(p => p.DefaultValue).ToArray();
         values[0] = action; values[1] = root; values[2] = source; values[3] = runId;
-        values[4] = Delegate.CreateDelegate(parameters[4].ParameterType, this, nameof(Observe));
+        // The host record is internal to each separately built Demo assembly.
+        // Construct the exact closed Func<App03DevHost, Task>, rather than relying
+        // on name-based delegate binding to Observe(object).
+        Type observerType = parameters[4].ParameterType;
+        Require(observerType.IsGenericType && observerType.GetGenericTypeDefinition() == typeof(Func<,>) &&
+            observerType.GenericTypeArguments[0] == demo.GetType("FmcgDms.Demo.App03DevHost", throwOnError: true) &&
+            observerType.GenericTypeArguments[1] == typeof(Task), "Unexpected Demo observation seam.");
+        var factory = typeof(ReceiptUpgradeHarness).GetMethod(nameof(TypedObserver),
+            BindingFlags.Static | BindingFlags.NonPublic)!.MakeGenericMethod(observerType.GenericTypeArguments[0]);
+        // Exercise the adapter with a harmless null sentinel before opening any
+        // session; the probe never reaches the real observer or touches SQL.
+        bool invoked = false;
+        Func<object, Task> probe = _ => { invoked = true; return Task.CompletedTask; };
+        var probeDelegate = (Delegate)factory.Invoke(null, [probe])!;
+        Require(probeDelegate.GetType() == observerType, "Observer adapter type differs.");
+        await (Task)probeDelegate.DynamicInvoke(new object?[] { null })!;
+        Require(invoked, "Observer adapter did not dispatch.");
+        values[4] = factory.Invoke(null, [new Func<object, Task>(Observe)]);
         foreach (string name in new[] { "settlement", "finance" })
             values[Array.FindIndex(parameters, p => p.Name == name)] = true;
         var task = (Task)method.Invoke(null, values)!;
@@ -217,6 +234,9 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
             throw;
         }
     }
+
+    private static Func<T, Task> TypedObserver<T>(Func<object, Task> callback) where T : class =>
+        host => callback(host);
 
     // The only test bridge: invoke the actual unmodified Demo Start/Resume with
     // its existing observation seam. No token is logged or stored in evidence.
