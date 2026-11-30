@@ -40,7 +40,20 @@ public sealed partial class App01a2CommandService
         return new(producer, id, source);
     }
 
-    private string C2SaleSkuFilter => connections.UsesApp03Settlement ? "AND " + App03FieldB.NonGiftSku : "";
+    private string C2SaleSkuFilter =>
+        (connections.UsesApp03Settlement ? "AND " + App03FieldB.NonGiftSku : "") +
+        (connections.UsesApp03BusinessDay ? """
+             AND (NOT EXISTS (SELECT 1 FROM dbo.App03ReceiptReadiness rr
+                 WHERE rr.TenantId=k.TenantId AND rr.SkuId=k.Id)
+                OR EXISTS (SELECT 1 FROM dbo.App03SalesStockReady sr
+                    JOIN dbo.StockLocation w ON w.TenantId=sr.TenantId AND w.Id=sr.LocationId
+                    JOIN dbo.F03Unit u ON u.TenantId=sr.TenantId AND u.SkuId=sr.SkuId
+                        AND u.Factor=1 AND u.Step=sr.BaseStep
+                        AND CONVERT(varbinary(48),u.UomCode)=CONVERT(varbinary(48),sr.BaseUom)
+                    JOIN dbo.StockPool p ON p.TenantId=sr.TenantId AND p.StockLocationId=sr.LocationId AND p.SkuId=sr.SkuId
+                    WHERE sr.TenantId=k.TenantId AND sr.SkuId=k.Id AND w.Kind='WAREHOUSE' AND w.IsActive=1
+                        AND CONVERT(varbinary(48),k.BaseUom)=CONVERT(varbinary(48),sr.BaseUom)))
+            """ : "");
 
     public Task<BusinessCommandOutcome> DraftC2(ClaimsPrincipal principal, C2DraftInput input, CancellationToken ct) =>
         ExecuteAsync(principal, C2Key(principal, input.CommandId), "C2_DRAFT",

@@ -974,6 +974,105 @@ internal static class App03DevSessionEvidence
                 "SR missing vehicle opening did not fence Load.");
             await SaveReceiptCheckpoint("13-sales-readiness-eligible-A", new { srCustomer, srPolicy, srPlan,
                 srApprovedOrder, srReserveOutcome, srRight, srReserved, srLoadDenied });
+
+            // Two additional isolated pairs: true lost ACK through UI, and simultaneous
+            // receipt/promotion without assuming which HTTP request commits first.
+            async Task<(App03PromoteSalesStock Command, App03ReceiptInput Receipt)> NewSalesPair(string suffix)
+            {
+                var id = (await Read<C1Outcome>(active, SkuCatalog + "/create",
+                    new App03SkuCreate(Guid.NewGuid(), "SR-" + suffix + "-SKU", "Kiểm chứng " + suffix, "EA"))).Id!.Value;
+                var location = (await Read<C1Outcome>(active, warehouseSave,
+                    new App03WarehouseSave(Guid.NewGuid(), null, null, "SR-" + suffix + "-WH"), active.ReceiverToken)).Id!.Value;
+                var version = (await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.ReceiverToken))
+                    .Single(x => x.Id == location).Version;
+                var ready = (await Read<C1Outcome>(active, receiptApi + "/readiness",
+                    new App03PrepareReceipt(Guid.NewGuid(), location, version, id, "EA", "1", true), active.ReceiverToken)).Id!.Value;
+                var inbound = new App03ReceiptInput(Guid.NewGuid(), location, "SR-" + suffix + "-IN", "", true,
+                    [new(id, "2", "SR-" + suffix + "-LOT", "2026-11-30", "10000")]);
+                var posted = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", inbound, active.ReceiverToken);
+                Ensure(posted.Code == "APPLIED", "SR fixture inbound failed.");
+                return (new App03PromoteSalesStock(Guid.NewGuid(), ready, location, id, version, "2", "20000", true), inbound);
+            }
+            var srBrowserPair = await NewSalesPair("BROWSER");
+            var srBrowserFolder = Directory.CreateDirectory(Path.Combine(root, "TestResults", "app03-2", run.Id, "sales-readiness-browser")).FullName;
+            var srBrowserStart = new ProcessStartInfo("node")
+            {
+                WorkingDirectory = Path.Combine(root, "web"), UseShellExecute = false, CreateNoWindow = true
+            };
+            foreach (string arg in new[] { "node_modules/@playwright/test/cli.js", "test", "--config", "playwright.app03-sales-readiness.config.ts" })
+                srBrowserStart.ArgumentList.Add(arg);
+            srBrowserStart.Environment["APP02C1_WEB_URL"] = active.WebUrl;
+            srBrowserStart.Environment["APP02C1_RUN_ID"] = run.Id;
+            srBrowserStart.Environment["APP03_RECEIVER_TOKEN"] = active.ReceiverToken;
+            srBrowserStart.Environment["APP03_EVIDENCE_DIR"] = srBrowserFolder;
+            srBrowserStart.Environment["APP03_SR_READINESS_ID"] = srBrowserPair.Command.ReadinessId.ToString("D");
+            using (var browser = Process.Start(srBrowserStart) ?? throw new InvalidOperationException("Cannot start SR browser verification."))
+            {
+                try
+                {
+                    await browser.WaitForExitAsync(ct);
+                    Ensure(browser.ExitCode == 0, $"SR browser verification exited {browser.ExitCode}.");
+                }
+                finally
+                {
+                    if (!browser.HasExited)
+                    {
+                        browser.Kill(entireProcessTree: true);
+                        await browser.WaitForExitAsync(CancellationToken.None);
+                    }
+                }
+            }
+            var srBrowserProof = JsonSerializer.Deserialize<JsonElement>(
+                await File.ReadAllTextAsync(Path.Combine(srBrowserFolder, "sales-readiness-browser.json"), ct));
+            var srBrowserId = srBrowserProof.GetProperty("id").GetGuid();
+            var srBrowserCommand = srBrowserProof.GetProperty("original").Deserialize<App03PromoteSalesStock>(
+                new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            Ensure(srBrowserCommand.ReadinessId == srBrowserPair.Command.ReadinessId &&
+                srBrowserProof.GetProperty("posts").GetInt32() == 2, "SR browser did not recover its original payload.");
+            var srBrowserSql = await db.QuerySingleAsync<SalesStockProof>(srSql, new
+            {
+                Tenant, Location = srBrowserPair.Command.WarehouseId, Sku = srBrowserPair.Command.SkuId, Id = srBrowserId
+            });
+            Ensure(srBrowserSql == new SalesStockProof(2, 20000, 2, 0, 0, 0, true, true, 1, 1, 2, 20000, 0, 0),
+                "SR lost ACK changed custody or allocated stock twice.");
+            await SaveReceiptCheckpoint("14-sales-readiness-browser", new { srBrowserProof, srBrowserSql });
+
+            var srRacePair = await NewSalesPair("RACE");
+            var srRaceReceipt = srRacePair.Receipt with { CommandId = Guid.NewGuid(), SourceNumber = "SR-RACE-IN-02",
+                Lines = [new(srRacePair.Command.SkuId, "1", "SR-RACE-LOT", "2026-11-30", "16000")] };
+            var srRacePromotionTask = SubmitPromotion(srRacePair.Command, active.ReceiverToken);
+            var srRaceReceiptTask = Read<App03ReceiptOutcome>(active, receiptApi + "/post", srRaceReceipt);
+            await Task.WhenAll(srRacePromotionTask, srRaceReceiptTask);
+            var srRacePromotion = await srRacePromotionTask;
+            var srRaceReceived = await srRaceReceiptTask;
+            Ensure(srRaceReceived.Code == "APPLIED" && srRacePromotion.Code is "APPLIED" or "SALES_READY_STALE",
+                "SR paired receipt/promotion produced an invalid outcome.");
+            var srRaceWinner = srRacePromotion;
+            // A stale result is a terminal rejection, not a retry. A new explicit request
+            // with the newly observed exact stock is only used in the receipt-first branch.
+            if (srRacePromotion.Code == "SALES_READY_STALE")
+            {
+                var row = (await Read<App03SalesReadinessCatalog>(active, salesReadyApi, token: active.ReceiverToken))
+                    .Pairs.Single(x => x.ReadinessId == srRacePair.Command.ReadinessId);
+                Ensure(row.Status == "PRECHECK_PASSED" && row.Quantity == 3m && row.Value == 36000m, "SR race stale snapshot mismatch.");
+                srRaceWinner = await Read<C1Outcome>(active, salesReadyApi, srRacePair.Command with
+                {
+                    CommandId = Guid.NewGuid(), ExpectedQuantity = "3", ExpectedValue = "36000"
+                }, active.ReceiverToken);
+            }
+            Ensure(srRaceWinner.Code == "APPLIED" && srRaceWinner.Id.HasValue, "SR race transition missing.");
+            var srRaceSql = await db.QuerySingleAsync<SalesStockProof>(srSql, new
+            {
+                Tenant, Location = srRacePair.Command.WarehouseId, Sku = srRacePair.Command.SkuId, Id = srRaceWinner.Id
+            });
+            var expectedRace = new SalesStockProof(3, 36000, 3, 0, 0, 0, true, true, 1, 1,
+                srRacePromotion.Code == "APPLIED" ? 2 : 3, srRacePromotion.Code == "APPLIED" ? 20000 : 36000, 0, 0);
+            Ensure(srRaceSql == expectedRace, "SR receipt/promotion race lost or duplicated quantity/value.");
+            await SaveReceiptCheckpoint("15-sales-readiness-receipt-race", new
+            {
+                srRacePair.Command, srRaceReceipt.CommandId, srRacePromotion, srRaceReceived, srRaceWinner,
+                expected = expectedRace, actual = srRaceSql
+            });
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
