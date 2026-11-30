@@ -289,7 +289,13 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
             return result;
         }
         catch (Exception ex) { diagnosticFailure = ex; throw; }
-        finally { diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct); }
+        finally
+        {
+            diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct);
+            if (diagnostic is { IsEarlySeed: true } && ticket is { Route: "C2_CONFIRM" } &&
+                payload is C2ConfirmInput confirm && (diagnosticFailure is not null || diagnosticStatus != 200))
+                await diagnostic.CaptureConfirmFailure(run, ticket, Actor(s.Tenant, role), confirm);
+        }
     }
 
     private static void Expect<T>(T actual,T expected,string label)

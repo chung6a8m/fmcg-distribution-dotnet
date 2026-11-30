@@ -279,7 +279,9 @@ internal sealed partial class App02c1Service(TenantConnections connections)
             throw new UnauthorizedAccessException("Current synthetic role required.");
         return InBoundSession(principal, async s =>
         {
+            Rel755c4SqlTrace.Mark("role-check-start");
             await App02a3Sql.RequireRole(s.Db, s.Tx, s.Tenant, s.Actor, role, ct);
+            Rel755c4SqlTrace.Mark("role-check-complete");
             return await work(s);
         }, ct);
     }
@@ -289,9 +291,15 @@ internal sealed partial class App02c1Service(TenantConnections connections)
         string tenant = App02a3Sql.Tenant(principal);
         string actor = App02a3Sql.Actor(principal);
         await using var db = await connections.OpenApp02c1Async(principal, ct);
+        Rel755c4SqlTrace.Mark("transaction-start");
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        Rel755c4SqlTrace.Mark("transaction-ready");
+        Rel755c4SqlTrace.Mark("session-work-start");
         var result = await work(new Session(db, tx, tenant, actor, ct));
+        Rel755c4SqlTrace.Mark("session-work-complete");
+        Rel755c4SqlTrace.Mark("commit-start");
         await tx.CommitAsync(ct);
+        Rel755c4SqlTrace.Mark("commit-complete");
         return result;
     }
 

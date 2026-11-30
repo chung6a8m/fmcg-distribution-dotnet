@@ -80,7 +80,7 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
         Directory.CreateDirectory(Checkpoints);
         foreach (var tenant in DemoRun.Tenants)
         {
-            var scene = await d1.SeedD2(tenant, "D2-UPGRADE", bindD2: false);
+            var scene = await SeedEarly(tenant, "pre-upgrade", () => d1.SeedD2(tenant, "D2-UPGRADE", bindD2: false));
             long beforeVersion = await Version(tenant);
             string before = await d1.D2History(tenant);
             ScratchMigrator.MigrateBeforeD3(run.Connection(tenant), tenant, run.Id, LogLevel.Warning);
@@ -119,7 +119,7 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
     private async Task AddBrowser(string tenant, string id, decimal cash, bool withOutlet = false,
         bool bank = false, bool reserve = false)
     {
-        var scene = await d1.SeedD2(tenant, id, withOutlet);
+        var scene = await SeedEarly(tenant, "pre-browser-" + id, () => d1.SeedD2(tenant, id, withOutlet));
         Guid? reservation = null;
         if (reserve)
         {
@@ -133,6 +133,18 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
             CustomerCreditReservationId = reservation
         };
         browserScenes.Add((tenant, id), new(scene, request, await D2Sql.Read(run, scene)));
+    }
+
+    // One original SeedD2 invocation, distinct bounded observer scope for each fixture.
+    private async Task<D2Scene> SeedEarly(string tenant, string phase, Func<Task<D2Scene>> seed)
+    {
+        if (!D2PeerWitness.EarlyEnabled || witnessPids is null) return await seed();
+        string scope = phase + "-" + Slot(tenant);
+        await using var witness = await D2PeerWitness.TryStart(root, source, run, "app02d2", scope, witnessPids, ct);
+        witness?.SelectPhase("seed");
+        d1.D2PeerDiagnostic = witness;
+        try { return await seed(); }
+        finally { d1.D2PeerDiagnostic = null; }
     }
 
     internal void ConfigureBrowser(ProcessStartInfo browser)
