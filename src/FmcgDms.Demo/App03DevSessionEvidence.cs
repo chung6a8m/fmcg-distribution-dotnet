@@ -368,6 +368,18 @@ internal static class App03DevSessionEvidence
             // Keep the three original delivery oracles unchanged. New independent
             // receipt cases begin only after their final Q/V and AR comparisons.
             const string receiptApi = "/api/synthetic/app03/goods-receipts";
+            string receiptEvidence = Directory.CreateDirectory(Path.Combine(root, "TestResults", "app03-2", run.Id, "goods-receipt-sql")).FullName;
+            // Emit bounded, individually named checkpoints before later stages can fail.
+            // The complete session-review receipt remains the only lifecycle PASS.
+            Task SaveReceiptCheckpoint(string stage, object proof) => File.WriteAllTextAsync(
+                Path.Combine(receiptEvidence, stage + ".json"), JsonSerializer.Serialize(new
+                {
+                    schema = "APP03_GOODS_RECEIPT_CHECKPOINT_V1", stage, status = "CHECKPOINT_VERIFIED",
+                    source, runId = run.Id, tenant = Tenant,
+                    workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+                    workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                    proof
+                }, new JsonSerializerOptions { WriteIndented = true }), ct);
             var receiptCatalog = await Read<App03ReceiptCatalog>(active, receiptApi + "/catalog", token: active.ReceiverToken);
             Ensure(receiptCatalog.Pairs.Any(p => p.WarehouseId == warehouse.Id && p.SkuId == sku.Id),
                 "Ready original warehouse/SKU pair missing.");
@@ -427,6 +439,12 @@ internal static class App03DevSessionEvidence
             Ensure(beforeReceipt.Where(row => row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")
                 .SequenceEqual(afterReceipt.Where(row => row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")),
                 "Receipt changed opening, rights, AR or delivery evidence.");
+            await SaveReceiptCheckpoint("01-receipt", new
+            {
+                input = receipt, appliedReceipt, receiptRecovered, receiptReplay, receiptDetail,
+                expected = new DayBalance(3, 5, 60000, 64000, 3), actual = receiptActual,
+                beforeReceipt, afterInvalidReceipt, afterDeniedReceipt, afterReceipt
+            });
             // A real transaction fault on line two, after line one has written its
             // source and ledger effect. The trigger is verifier-only in this nonce-owned DB.
             await run.Verify(Tenant, app03Session: true);
@@ -459,6 +477,11 @@ internal static class App03DevSessionEvidence
                 "The same command must apply once after the transaction was rolled back.");
             var faultReplay = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", faultReceipt);
             Ensure(faultReplay.Replayed && faultReplay.Id == afterFaultRetry.Id, "Rollback retry duplicated the source.");
+            await SaveReceiptCheckpoint("02-rollback", new
+            {
+                commandId = faultReceipt.CommandId, injectedSqlError = 51291,
+                beforeFault, afterFault, afterFaultRetry, faultReplay
+            });
 
             // Two independent HTTP submissions for the same existing lot and resource.
             var concurrentA = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-CONCURRENT-A",
@@ -483,6 +506,11 @@ internal static class App03DevSessionEvidence
             Ensure(afterReceipt.Where(row => row.Tenant != Tenant || row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")
                 .SequenceEqual(afterConcurrent.Where(row => row.Tenant != Tenant || row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")),
                 "Rollback retry or concurrent receipts changed peer or unrelated business facts.");
+            await SaveReceiptCheckpoint("03-concurrent-receipt", new
+            {
+                commandIds = new[] { concurrentA.CommandId, concurrentB.CommandId }, concurrentResults,
+                expected = new DayBalance(3, 10, 124000, 64000, 3), actual = concurrentActual, afterConcurrent
+            });
             // Reserve and Load consume the newly received stock. Equal incremental
             // unit cost (12,400) makes the Q/V oracle independent of commit order.
             // Submit two independent HTTP requests per pair; no automatic retry.
@@ -516,6 +544,16 @@ internal static class App03DevSessionEvidence
                 WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
                 """, new { Tenant, Location = warehouse.Id, Sku = sku.Id });
             Ensure(reservedPool == (12m, 2m), "Receipt/Reserve pool or allocation differs.");
+            Ensure(inboundRight.Lots is { Count: 1 } && inboundRight.Lots[0].Code == "GR-EARLY"
+                && inboundRight.Lots[0].Quantity == 2m && inboundRight.EligibleWarehouseHeld == 2m,
+                "C3 rights wire projection differs from independent SQL.");
+            await SaveReceiptCheckpoint("04-reserve", new
+            {
+                reserveInput, receiptCommandId = reserveReceipt.CommandId, reserveReceiptResult, reserveResult, inboundRight,
+                heldLots = heldLots.Select(lot => new { lot.Code, lot.Quantity }).ToArray(),
+                expected = new DayBalance(3, 12, 148800, 64000, 3), actual = afterReserve,
+                pool = new { reservedPool.OnHand, reservedPool.Allocated }
+            });
 
             var loadInput = new C3LoadInput(Guid.NewGuid(), next.Id, [new(inboundRight.Id, 2, 2)]);
             var loadReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-WITH-LOAD",
@@ -574,6 +612,14 @@ internal static class App03DevSessionEvidence
             var peerAfterLoad = await DevF01Evidence.Capture(run, receiptTables);
             Ensure(beforeReceipt.Where(row => row.Tenant != Tenant).SequenceEqual(peerAfterLoad.Where(row => row.Tenant != Tenant)),
                 "Receipt/Reserve/Load changed peer effects.");
+            await SaveReceiptCheckpoint("05-load-owner", new
+            {
+                loadInput, receiptCommandId = loadReceipt.CommandId, loadReceiptResult, loadResult,
+                loaded = loaded.Select(lot => new { lot.Code, lot.Quantity, lot.Cost }).ToArray(),
+                expected = new DayBalance(3, 11, 136400, 64000, 3), actual = afterLoad,
+                pool = new { loadedPool.OnHand, loadedPool.Allocated },
+                vehicleStock = new { vehicleStock.Quantity, vehicleStock.Cost }, ownerStock, peerAfterLoad
+            });
 
             // Browser submits once through the real Vite/API/SQL path, drops only
             // the committed response, then recovers by payload hash after reload.
@@ -615,6 +661,10 @@ internal static class App03DevSessionEvidence
                 """, new { Tenant, Source = browserSource }) == 1, "Browser recovery did not prove exactly one source-bound effect.");
             var afterBrowser = await ReadBalances(db);
             Ensure(afterBrowser == new DayBalance(3, 12, 148800, 64000, 3), "Browser lost-ACK recovery duplicated or lost receipt Q/V.");
+            await SaveReceiptCheckpoint("06-browser", new
+            {
+                browserProof, expected = new DayBalance(3, 12, 148800, 64000, 3), actual = afterBrowser
+            });
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -651,6 +701,11 @@ internal static class App03DevSessionEvidence
             await Expect(active, receiptOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             var receiptAfterResume = await Read<App03ReceiptOutcome>(active, receiptOutcomeUrl);
             Ensure(receiptAfterResume.Replayed && receiptAfterResume.Id == appliedReceipt.Id, "Receipt did not survive Stop/Resume.");
+            await SaveReceiptCheckpoint("07-resume", new
+            {
+                receipt.CommandId, original = appliedReceipt, recovered = receiptAfterResume,
+                deniedReceiverStatus = 403
+            });
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
                 warehouseScope, cancellationToken: ct)) == expectedWarehouse,
                 "Denied warehouse command changed the master.");

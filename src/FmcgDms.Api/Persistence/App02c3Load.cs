@@ -23,7 +23,7 @@ public sealed record C3RightView(Guid Id, Guid? OrderId, Guid WarehouseId, strin
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<F03LotView>? Lots { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonNumberHandling(JsonNumberHandling.WriteAsString)]
+    [JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)]
     public decimal? EligibleWarehouseHeld { get; init; }
 }
 

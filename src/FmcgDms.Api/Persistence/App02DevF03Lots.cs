@@ -6,7 +6,7 @@ namespace FmcgDms.Api.Persistence;
 
 public sealed record F03UnitView(Guid SkuId, string UomCode, decimal Factor, decimal Step);
 public sealed record F03LotView(string Code, DateTime ExpiresOn,
-    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString)] decimal Quantity);
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal Quantity);
 
 public sealed partial class App01a2CommandService
 {

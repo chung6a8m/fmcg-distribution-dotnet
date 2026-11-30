@@ -54,13 +54,17 @@ test('receipt recovers a real committed lost ACK and rejects an inconsistent loo
   const lookup = page.getByRole('button', { name: 'Tra cứu kết quả' })
   // Actual API returns the payload-bound APPLIED. Inject only an inconsistent
   // transport status and require the UI to retain pending, not report success.
-  await page.route('**' + receipt + '/commands/*?*', async route => {
+  let injectedLookup = false
+  await page.route(url => url.pathname === receipt + '/commands/' + commandId && url.searchParams.has('hash'), async route => {
     const committed = await route.fetch({ maxRetries: 0 })
     expect(committed.status()).toBe(200)
+    injectedLookup = true
     await route.fulfill({ response: committed, status: 409 })
   }, { times: 1 })
   await lookup.click()
   await expect(page.getByText('Chưa rõ kết quả ghi phiếu.', { exact: false })).toBeVisible()
+  expect(injectedLookup).toBe(true)
+  await expect(lookup).toBeEnabled()
   await expect(pending).toContainText(commandId)
   await expect(page.getByText('Đã ghi phiếu nhập hàng vào cơ sở dữ liệu.')).toHaveCount(0)
   await lookup.click()
