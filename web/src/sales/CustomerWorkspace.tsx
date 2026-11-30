@@ -16,6 +16,11 @@ type Editor =
 
 type Feedback = { tone: 'success' | 'warning' | 'danger'; text: string }
 
+// Search the current server list, including Vietnamese names without accents.
+function searchText(value: string) {
+  return value.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('vi-VN').replace(/đ/g, 'd').trim()
+}
+
 function AddressFields({ address }: { address?: Address }) {
   const country = useId()
   const region = useId()
@@ -89,6 +94,7 @@ function EditorForm({ editor, detail, disabled, saving, onSave, onCancel }: {
 
   return <form className="panel panel-content" aria-labelledby={title} onSubmit={submit}>
     <h2 id={title} ref={titleRef} tabIndex={-1}>{heading}</h2>
+    {editor.kind === 'customer' && <p className="section-detail">Khách hàng là bên chịu công nợ. Điểm bán và địa chỉ giao được quản lý riêng; lưu danh mục không ghi nhận giao dịch hoặc thiết lập chính sách bán.</p>}
     <fieldset className="c1-fields" disabled={saving}>
       {editor.kind === 'customer' && <>
         <Field name="code" label="Mã khách hàng" required maxLength={32} defaultValue={editor.record?.code} />
@@ -186,6 +192,7 @@ export function CustomerWorkspace({ workspaceToken, startCustomer, onCustomerCha
 }) {
   const [session, setSession] = useState<{ token: string; identity: Identity } | null>(null)
   const [customers, setCustomers] = useState<Customer[]>([])
+  const [filter, setFilter] = useState('')
   const [detail, setDetail] = useState<Detail | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
   const [pending, setPending] = useState<Pending | null>(null)
@@ -308,6 +315,10 @@ export function CustomerWorkspace({ workspaceToken, startCustomer, onCustomerCha
       if (result.code === 'APPLIED') {
         setEditor(null)
         const id = command.path === '/customers/save' ? result.id ?? undefined : command.customerId
+        if (command.path === '/customers/save' && id) {
+          setFilter('')
+          onCustomerChange?.(id)
+        }
         await refresh(session.token, id)
       }
     } catch {
@@ -328,6 +339,8 @@ export function CustomerWorkspace({ workspaceToken, startCustomer, onCustomerCha
     void resolve(command, false)
   }
 
+  const query = searchText(filter)
+  const visibleCustomers = customers.filter(row => searchText(row.code).includes(query) || searchText(row.name).includes(query))
   const busy = loading || sending
   const selectionLocked = busy || editor !== null || pending !== null
   const unavailable = busy || offline || pending !== null || loadError !== ''
@@ -344,6 +357,7 @@ export function CustomerWorkspace({ workspaceToken, startCustomer, onCustomerCha
         {session && <Button disabled={busy} onClick={() => {
           setSession(null)
           setCustomers([])
+          setFilter('')
           setDetail(null)
           setEditor(null)
           setPending(null)
@@ -366,14 +380,23 @@ export function CustomerWorkspace({ workspaceToken, startCustomer, onCustomerCha
         <Button variant="primary" disabled={unavailable || editor !== null} onClick={() => updateEditor({ kind: 'customer' })}>
           Thêm khách hàng
         </Button>
-        {customers.length === 0 && <p>Chưa có khách hàng.</p>}
+        <Field label="Tìm khách hàng" placeholder="Mã hoặc tên khách hàng" value={filter}
+          disabled={offline || loading || pending !== null || editor !== null}
+          onChange={event => setFilter(event.currentTarget.value)} />
+        <Button disabled={selectionLocked || offline} onClick={() => void refresh(session.token, lastRequested.current)}>
+          Tải lại danh mục
+        </Button>
+        {!offline && !loadError && !loading && <p role="status">{visibleCustomers.length} / {customers.length} khách hàng</p>}
+        {(offline || loadError) && <p>Dữ liệu đang hiển thị là lần tải thành công gần nhất, không dùng để ghi mới.</p>}
+        {!offline && !loadError && !loading && customers.length === 0 && <p>Chưa có khách hàng.</p>}
+        {!offline && !loadError && !loading && customers.length > 0 && visibleCustomers.length === 0 && <p>Không tìm thấy khách hàng.</p>}
         <ul className="c1-customers">
-          {customers.map(row => <li key={row.id}><Button aria-current={detail?.customer.id === row.id ? 'true' : undefined}
-            disabled={selectionLocked || offline} onClick={() => {
+          {visibleCustomers.map(row => <li key={row.id}><Button aria-current={detail?.customer.id === row.id ? 'true' : undefined}
+            disabled={selectionLocked || offline || loadError !== ''} onClick={() => {
               setFeedback(null)
               onCustomerChange?.(row.id)
               void refresh(session.token, row.id)
-            }}><strong>{row.code}</strong><span>{row.name}</span></Button></li>)}
+            }}><strong>{row.code}</strong><span>{row.name}</span><span className="section-detail">{row.isActive ? 'Đang hoạt động' : 'Ngừng hoạt động'}</span></Button></li>)}
         </ul>
       </aside>
       <div className="c1-detail">
