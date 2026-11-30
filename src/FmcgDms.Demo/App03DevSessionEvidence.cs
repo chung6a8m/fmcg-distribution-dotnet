@@ -762,6 +762,45 @@ internal static class App03DevSessionEvidence
                     or "F03LotOpening" or "ReceivableOpenItem" or "SaleDelivery")), "01B changed peer or allocation/sales facts.");
             await SaveReceiptCheckpoint("08-receive-only", new { readyBrowser, firstReady, secondReady, selfApplied, selfReplay,
                 expected = new { quantity = 4m, value = 54000m, openings = 1, pools = 0, rights = 0 }, beforeReadiness, afterReadiness });
+            // Use a genuine confirmed order with an unreserved line and a current
+            // prepared trip. Target the receive-only warehouse, not an invalid
+            // order/line/actor, so the rejection reaches the stock/lot fence.
+            var fenceDraft = await Post(C2 + "/drafts", new C2DraftInput(Guid.NewGuid(), customer.Id, next.Id,
+                await SelectShipTo(), [new(sku.Id, 1)]));
+            Guid fenceOrder = fenceDraft.GetProperty("sourceId").GetGuid();
+            await Post(C2 + "/confirm", new C2ConfirmInput(Guid.NewGuid(), fenceOrder));
+            var fenceConfirmed = (await Read<C2OrderView[]>(active, C2 + "/orders")).Single(row => row.Id == fenceOrder);
+            var reserveDenied = new C2ReserveInput(Guid.NewGuid(), fenceOrder, fenceConfirmed.Lines.Single().LineId!.Value,
+                warehouseId, 1, fenceConfirmed.ConfirmSourceId!.Value);
+            Guid fieldSku = salesAfterReadiness.Skus.Single(s => s.Label.StartsWith("Z-FIELD-EA ·", StringComparison.Ordinal)).Id;
+            const string quotaPath = "/api/synthetic/app02d1/quota";
+            string quotaId = Guid.NewGuid().ToString("N");
+            string quotaWarehouseId = Guid.NewGuid().ToString("N");
+            var quotaDenied = new GrantBQuotaCommand("warehouse", quotaId, quotaId, next.Id, warehouseId, expectedSku.Id, 1);
+            var quotaWarehouseDenied = new GrantBQuotaCommand("warehouse", quotaWarehouseId, quotaWarehouseId,
+                next.Id, warehouseId, fieldSku, 1);
+            string[] fenceTables = [.. readinessTables, "AReservation", "F03LotHold"];
+            var beforeFence = await DevF01Evidence.Capture(run, fenceTables);
+            async Task<BusinessCommandOutcome> RequireFence(string path, object input, string reason)
+            {
+                using var response = await Send(active, path, input, ct, active.ReceiverToken);
+                var outcome = await response.Content.ReadFromJsonAsync<BusinessCommandOutcome>(cancellationToken: ct);
+                Ensure(response.StatusCode == HttpStatusCode.UnprocessableEntity && outcome?.ReasonCode == reason,
+                    $"Expected stock eligibility rejection {reason}, got {(int)response.StatusCode}/{outcome?.ReasonCode}.");
+                return outcome!;
+            }
+            var deniedReserveOutcome = await RequireFence(C2 + "/reserve", reserveDenied, "F03_LOT_STOCK_INSUFFICIENT");
+            var deniedQuotaOutcome = await RequireFence(quotaPath, quotaDenied, "APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
+            var deniedQuotaWarehouseOutcome = await RequireFence(quotaPath, quotaWarehouseDenied, "STOCK_LOCATION_OR_SKU_NOT_ELIGIBLE");
+            var afterFence = await DevF01Evidence.Capture(run, fenceTables);
+            Ensure(beforeFence.SequenceEqual(afterFence), "Direct Reserve/Quota denial changed stock, rights, source or peer facts.");
+            Ensure(await db.QuerySingleAsync<ReceiveOnlyProof>(readySql, readyScope) == secondReady,
+                "Direct allocation commands changed the receive-only opening or custody.");
+            await SaveReceiptCheckpoint("10-receive-only-allocation-fence", new
+            {
+                reserveDenied, deniedReserveOutcome, quotaDenied, deniedQuotaOutcome, quotaWarehouseDenied,
+                deniedQuotaWarehouseOutcome, beforeFence, afterFence
+            });
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
