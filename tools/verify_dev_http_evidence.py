@@ -27,7 +27,7 @@ def require(condition, code):
         raise ValueError(code)
 
 
-def read_owned(root, path, limit=2 * 1024 * 1024):
+def read_owned(root, path, limit=2 * 1024 * 1024, *, allow_empty=False):
     # Fixed relative paths under the checkout; reject symlinks and Windows junctions.
     current = root
     for part in path.parts:
@@ -37,9 +37,10 @@ def read_owned(root, path, limit=2 * 1024 * 1024):
         require(not stat.S_ISLNK(info.st_mode) and
                 not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)),
                 "reparsePath")
-    require(current.is_file() and 0 < current.stat().st_size <= limit, "invalidFile")
+    minimum = 0 if allow_empty else 1
+    require(current.is_file() and minimum <= current.stat().st_size <= limit, "invalidFile")
     data = current.read_bytes()
-    require(0 < len(data) <= limit, "invalidSize")
+    require(minimum <= len(data) <= limit, "invalidSize")
     return data
 
 

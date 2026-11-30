@@ -10,6 +10,10 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     private readonly string output, source, runId, direction;
     private readonly Func<(int ApiPid, int VitePid)> pids;
     private readonly DevSqlObserver?[] observers;
+    private readonly string? receiptMode;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Name, object Row)> deferred = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Name, object Row)> traces = new();
+    private int deferredCount, traceCount, dropped;
     private int ordinal;
     private string phase = "initial";
     private readonly AsyncLocal<string?> parentId = new();
@@ -22,6 +26,8 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     {
         this.output = output; this.source = source; runId = run.Id; this.pids = pids;
         direction = scope; this.observers = observers;
+        receiptMode = Rel755c7ClientTrace.Mode;
+        if (receiptMode is not null) Rel755c7ClientTrace.Warmup();
     }
 
     internal static async Task<D2PeerWitness?> TryStart(string root, string source, DemoRun run,
@@ -50,6 +56,21 @@ internal sealed class D2PeerWitness : IAsyncDisposable
         return witness;
     }
 
+    // C.8 adds only in-process receipts for the fixed early fixture scopes. No observer is started.
+    internal static D2PeerWitness? TryStartClientOnly(string root, string source, DemoRun run,
+        string code, string slot, Func<(int ApiPid, int VitePid)>? pids)
+    {
+        if (!Enabled || !Rel755c7ClientTrace.C8Enabled || pids is null || slot is not ("A" or "B") ||
+            code is not ("D2-UPGRADE" or "D2-02" or "D2-03" or "D2-04" or "D2-05" or "D2-06" or "D2-17")) return null;
+        var output = DevSqlObserver.EvidenceDirectory(root, run.Id, "app02d2", "initial", create: true);
+        if (output is null) return null;
+        string scope = "early-" + code + "-" + slot;
+        var witness = new D2PeerWitness(output, source, run, scope, pids, []);
+        witness.Write($"d2-peer-{scope}-startup.json", new { schema = "REL755C8_CLIENT_ONLY_V1",
+            source, runId = run.Id, direction = scope, externalObservers = 0 });
+        return witness;
+    }
+
     internal void SelectPhase(string value)
     {
         if (!DevSqlObserverProtocol.IsD2Phase(value)) return;
@@ -58,10 +79,11 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     }
 
     internal sealed record Ticket(string Id, string Tenant, string Route, string CasePhase, int Ordinal, int ApiPid, int VitePid, string? ParentId,
-        DateTimeOffset StartedUtc, long Stamp, double TimeoutMs);
+        DateTimeOffset StartedUtc, long Stamp, double TimeoutMs, Rel755c7ClientTrace? Trace = null);
 
     internal Ticket? Begin(string tenant, HttpRequestMessage request, TimeSpan timeout)
     {
+        long begin = receiptMode is null ? 0 : Stopwatch.GetTimestamp();
         try
         {
             // Includes the existing C/D HTTP requests while building both PeerCase fixtures.
@@ -90,10 +112,15 @@ internal sealed class D2PeerWitness : IAsyncDisposable
             if (!request.Headers.TryAddWithoutValidation("X-Fmcg-D2-Peer-Witness", id)) return null;
             int index = Interlocked.Increment(ref ordinal);
             var ticket = new Ticket(id, tenant, route, phase, index, pid.ApiPid, pid.VitePid, parentId.Value,
-                DateTimeOffset.UtcNow, Stopwatch.GetTimestamp(), timeout.TotalMilliseconds);
-            Write($"d2-peer-{direction}-{id}-start.json", new { schema = "D2_PEER_CLIENT_V1", phase = "start",
+                DateTimeOffset.UtcNow, Stopwatch.GetTimestamp(), timeout.TotalMilliseconds,
+                receiptMode is null ? null : new Rel755c7ClientTrace(begin));
+            ticket.Trace?.Mark("ticket-created");
+            ticket.Trace?.Mark("start-receipt-enter");
+            WriteClient($"d2-peer-{direction}-{id}-start.json", new { schema = "D2_PEER_CLIENT_V1", phase = "start",
                 source, runId, direction, id, tenant, route, casePhase = phase, ordinal = index, apiPid = pid.ApiPid,
                 vitePid = pid.VitePid, parentId = ticket.ParentId, startedUtc = ticket.StartedUtc, timeoutMs = ticket.TimeoutMs });
+            ticket.Trace?.Mark("start-receipt-exit");
+            ticket.Trace?.Mark("begin-return");
             return ticket;
         }
         catch { SafeNotice(); return null; }
@@ -102,6 +129,7 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     internal void End(Ticket? ticket, int? status, Exception? failure, CancellationToken caller)
     {
         if (ticket is null) return;
+        ticket.Trace?.Mark("end-enter");
         string outcome = failure switch
         {
             null => "RESPONSE_PARSED",
@@ -113,13 +141,29 @@ internal sealed class D2PeerWitness : IAsyncDisposable
             _ when status.HasValue => "RESPONSE_PROCESSING_FAILURE",
             _ => "UNEXPECTED_FAILURE"
         };
-        Write($"d2-peer-{direction}-{ticket.Id}-end.json", new { schema = "D2_PEER_CLIENT_V1", phase = "end",
+        ticket.Trace?.Mark("end-receipt-enter");
+        WriteClient($"d2-peer-{direction}-{ticket.Id}-end.json", new { schema = "D2_PEER_CLIENT_V1", phase = "end",
             source, runId, direction, id = ticket.Id, tenant = ticket.Tenant, route = ticket.Route,
             casePhase = ticket.CasePhase, ordinal = ticket.Ordinal, apiPid = ticket.ApiPid, vitePid = ticket.VitePid,
             parentId = ticket.ParentId,
             startedUtc = ticket.StartedUtc, endedUtc = DateTimeOffset.UtcNow,
             elapsedMs = Stopwatch.GetElapsedTime(ticket.Stamp).TotalMilliseconds,
             timeoutMs = ticket.TimeoutMs, status, outcome, callerCancelled = caller.IsCancellationRequested });
+        ticket.Trace?.Mark("end-receipt-exit");
+        if (ticket.Trace is { } trace)
+        {
+            trace.Mark("end-return");
+            try
+            {
+                Enqueue(traces, ref traceCount, 512, $"rel755c7-{direction}-{ticket.Id}.json",
+                    new { schema = "REL755C7_CLIENT_V1", source, runId, direction, id = ticket.Id,
+                        tenant = ticket.Tenant, route = ticket.Route, casePhase = ticket.CasePhase,
+                        ordinal = ticket.Ordinal, apiPid = ticket.ApiPid, vitePid = ticket.VitePid,
+                        clientPid = Environment.ProcessId, mode = receiptMode, outcome, status,
+                        trace = trace.Snapshot() });
+            }
+            catch { Interlocked.Increment(ref dropped); }
+        }
     }
 
     internal async Task ObserveAckProxy(HttpContext context, Func<Task> next)
@@ -152,7 +196,36 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     {
         // Each managed child has its own 4+2+2-second bounded reap. Unconfirmed
         // termination fences scratch removal, not merely a cancellation request.
-        await Task.WhenAll(observers.Where(x => x is not null).Select(x => x!.DisposeAsync().AsTask()));
+        try
+        {
+            await Task.WhenAll(observers.Where(x => x is not null).Select(x => x!.DisposeAsync().AsTask()));
+        }
+        finally
+        {
+            if (receiptMode is not null)
+            {
+                long stamp = Stopwatch.GetTimestamp();
+                foreach (var row in deferred) Write(row.Name, row.Row);
+                foreach (var row in traces) Write(row.Name, row.Row);
+                Write($"rel755c7-{direction}-flush.json", new { schema = "REL755C7_FLUSH_V1",
+                    source, runId, direction, mode = receiptMode, clientPid = Environment.ProcessId,
+                    deferredCount = deferred.Count, traceCount = traces.Count, dropped,
+                    flushMs = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds });
+            }
+        }
+    }
+
+    private void WriteClient(string filename, object row)
+    {
+        if (receiptMode == "deferred") Enqueue(deferred, ref deferredCount, 1024, filename, row);
+        else Write(filename, row);
+    }
+
+    private void Enqueue(System.Collections.Concurrent.ConcurrentQueue<(string Name, object Row)> queue,
+        ref int count, int limit, string filename, object row)
+    {
+        if (Interlocked.Increment(ref count) <= limit) queue.Enqueue((filename, row));
+        else Interlocked.Increment(ref dropped);
     }
 
     private void Write(string filename, object row)
