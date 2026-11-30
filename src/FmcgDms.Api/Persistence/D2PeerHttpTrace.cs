@@ -57,7 +57,14 @@ internal static class D2PeerHttpTrace
         Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "start",
             apiPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow });
         bool faulted = true;
+        using var sqlTrace = Rel755c4SqlTrace.Begin(id, route,
+            Environment.GetEnvironmentVariable("FMCG_REL755C4_WITNESS") == "1", write,
+            includeD2: OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+                Environment.GetEnvironmentVariable("RUNNER_OS") == "Windows" &&
+                Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" &&
+                Environment.GetEnvironmentVariable("FMCG_REL755C5_ARM") is ("lightweight" or "delay-only" or "observer"));
         try { await next(); faulted = false; }
+        catch (Exception ex) { Rel755c4SqlTrace.Fault(ex); throw; }
         finally
         {
             Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,

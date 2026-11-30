@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using FmcgDms.Api.Persistence;
 
 namespace FmcgDms.Demo;
 
@@ -17,6 +18,12 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     internal static bool Enabled => DevSqlObserver.Hosted &&
         Environment.GetEnvironmentVariable("FMCG_D2_PEER_WITNESS") == "1";
 
+    internal static bool EarlyEnabled => Enabled &&
+        Environment.GetEnvironmentVariable("FMCG_REL755C4_WITNESS") == "1";
+    internal bool IsEarlySeed => DevSqlObserverProtocol.IsEarlyD2Scope(direction);
+    internal Task CaptureConfirmFailure(DemoRun run, Ticket ticket, string actor, C2ConfirmInput input) =>
+        Rel755c4ConfirmFailure.Capture(output, source, run, ticket, actor, input);
+
     private D2PeerWitness(string output, string source, DemoRun run, string scope,
         Func<(int ApiPid, int VitePid)> pids, DevSqlObserver?[] observers)
     {
@@ -25,17 +32,20 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     }
 
     internal static async Task<D2PeerWitness?> TryStart(string root, string source, DemoRun run,
-        string profile, string scope, Func<(int ApiPid, int VitePid)>? pids, CancellationToken ct)
+        string profile, string scope, Func<(int ApiPid, int VitePid)>? pids, CancellationToken ct,
+        bool startObservers = true)
     {
         if (!Enabled || pids is null) return null;
         string? output = DevSqlObserver.EvidenceDirectory(root, run.Id, profile, scope, create: true);
         if (output is null) return null;
-        var observers = await Task.WhenAll(DemoRun.Tenants.Select(tenant =>
-            DevSqlObserver.Start(root, source, run.Id, profile, scope, tenant, ct)));
+        DevSqlObserver?[] observers = startObservers
+            ? await Task.WhenAll(DemoRun.Tenants.Select(tenant =>
+                DevSqlObserver.Start(root, source, run.Id, profile, scope, tenant, ct)))
+            : [null, null];
         var witness = new D2PeerWitness(output, source, run, scope, pids, observers);
         witness.Write($"d2-peer-{scope}-startup.json", new { schema = "D2_PEER_STARTUP_V1",
             source, runId = run.Id, direction = scope, profile, utc = DateTimeOffset.UtcNow,
-            tenantAStarted = observers[0] is not null, tenantBStarted = observers[1] is not null });
+            observersRequested = startObservers, tenantAStarted = observers[0] is not null, tenantBStarted = observers[1] is not null });
         if (profile == "app02c4" && scope == "browser")
         {
             try
@@ -85,6 +95,7 @@ internal sealed class D2PeerWitness : IAsyncDisposable
                     && path["/api/synthetic/app02d2/sales/".Length..].Split('/') is { Length: 2 } parts
                     && parts.All(p => p.Length != 0) ? "D2_LOOKUP" : null;
             if (route is null || tenant is not ("tenant-a" or "tenant-b")) return null;
+            if (IsEarlySeed && route != "C2_CONFIRM") return null;
             var pid = pids();
             string id = Guid.NewGuid().ToString("N");
             if (!request.Headers.TryAddWithoutValidation("X-Fmcg-D2-Peer-Witness", id)) return null;
