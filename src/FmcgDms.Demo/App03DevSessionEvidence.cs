@@ -24,7 +24,7 @@ internal static class App03DevSessionEvidence
         "ReceivableOpenItem", "PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
         "C2CommercialPolicy", "F04PricePlan", "F04DeliveryPricing", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "C1Command", "App02ActorRoleGrant", "F03LotOpening", "F03LotIssue", "F04PriceLine",
-        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku"
+        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer"
     ];
 
     internal static async Task Run(string root, string source)
@@ -73,6 +73,40 @@ internal static class App03DevSessionEvidence
                 "SKU leaked to peer tenant.");
             Ensure(!(await Read<C2Catalog>(active, C2 + "/catalog")).Skus.Any(row => row.Id == expectedSku.Id),
                 "An unactivated SKU is offered for sales.");
+            // Exercise the existing C1 master, not a second catalog or seeded expectation.
+            string[] customerEffectTables = ["LedgerEffect", "BusinessSource", "AOrder", "ReceivableOpenItem", "PhysicalStockBalance"];
+            var customerEffectsBefore = await DevF01Evidence.Capture(run, customerEffectTables);
+            var customerCommand = new C1CustomerInput(Guid.NewGuid(), null, null, " z-customer-lifecycle ", " Cửa hàng   mẫu ");
+            const string customerSave = C1 + "/customers/save";
+            var createdCustomer = await Read<C1Outcome>(active, customerSave, customerCommand);
+            Ensure(createdCustomer.Code == "APPLIED" && createdCustomer.Id is Guid && !createdCustomer.Replayed,
+                "Customer creation did not apply.");
+            var customerId = createdCustomer.Id!.Value;
+            var initialCustomer = (await Read<C1Detail>(active, C1 + $"/customers/{customerId}")).Customer;
+            Ensure(initialCustomer.Id == customerId && initialCustomer.Code == "Z-CUSTOMER-LIFECYCLE"
+                && initialCustomer.Name == "Cửa hàng mẫu" && initialCustomer.IsActive,
+                "Customer normalization or existing active-state contract changed.");
+            var editCustomer = new C1CustomerInput(Guid.NewGuid(), customerId, initialCustomer.Version,
+                initialCustomer.Code, "Cửa hàng mẫu đã sửa");
+            var edited = await Read<C1Outcome>(active, customerSave, editCustomer);
+            Ensure(edited.Code == "APPLIED" && edited.Id == customerId && !edited.Replayed, "Customer edit did not apply.");
+            var expectedCustomer = (await Read<C1Detail>(active, C1 + $"/customers/{customerId}")).Customer;
+            Ensure(expectedCustomer.Name == "Cửa hàng mẫu đã sửa" && expectedCustomer.Id == customerId
+                && expectedCustomer.Code == initialCustomer.Code && expectedCustomer.IsActive
+                && expectedCustomer.Version != initialCustomer.Version, "Customer edit did not advance rowversion.");
+            await Expect(active, customerSave, HttpStatusCode.Conflict, editCustomer with { CommandId = Guid.NewGuid() });
+            await Expect(active, customerSave, HttpStatusCode.Conflict, customerCommand with { CommandId = Guid.NewGuid() });
+            await Expect(active, customerSave, HttpStatusCode.BadRequest, customerCommand with { CommandId = Guid.NewGuid(), Name = " " });
+            await Expect(active, customerSave, HttpStatusCode.Conflict, customerCommand with { Name = "Different" });
+            await Expect(active, customerSave, HttpStatusCode.Forbidden, customerCommand, active.ReceiverToken);
+            var customerOutcomeUrl = C1 + $"/commands/{customerCommand.CommandId}";
+            await Expect(active, customerOutcomeUrl, HttpStatusCode.NotFound, token: active.PeerToken);
+            await Expect(active, C1 + $"/customers/{customerId}", HttpStatusCode.NotFound, token: active.PeerToken);
+            Ensure(!(await Read<C1Customer[]>(active, C1 + "/customers", token: active.PeerToken))
+                .Any(row => row.Id == customerId || row.Code == expectedCustomer.Code), "Customer leaked to peer tenant.");
+            var customerEffectsAfter = await DevF01Evidence.Capture(run, customerEffectTables);
+            Ensure(customerEffectsBefore.SequenceEqual(customerEffectsAfter), "Master changes created business effects.");
+
             var (orderId, delivery) = await LoadOrder(trip.Id);
 
             // The transport observes completion, then discards the response before the caller learns the source ID.
@@ -89,6 +123,18 @@ internal static class App03DevSessionEvidence
                     SELECT COUNT(*) FROM dbo.Sku WHERE Code=@Code OR Id=@Id
                     """, new { expectedSku.Code, expectedSku.Id }, cancellationToken: ct)) == 0,
                     "Peer SQL contains the new SKU.");
+            const string customerSql = """
+                SELECT Id,Code,Name,IsActive,CONVERT(varchar(16),CONVERT(binary(8),RowVersion),2) AS Version
+                FROM dbo.Customer WHERE TenantId=@Tenant AND Code=@Code
+                """;
+            var persistedCustomer = await db.QuerySingleAsync<C1Customer>(new CommandDefinition(customerSql,
+                new { Tenant, expectedCustomer.Code }, cancellationToken: ct));
+            Ensure(persistedCustomer == expectedCustomer, "Independent Customer SQL row differs from the API result.");
+            await using (var peerCustomerDb = new SqlConnection(run.Connection("tenant-b")))
+                Ensure(await peerCustomerDb.ExecuteScalarAsync<int>(new CommandDefinition("""
+                    SELECT COUNT(*) FROM dbo.Customer WHERE Code=@Code OR Id=@Id
+                    """, new { expectedCustomer.Code, expectedCustomer.Id }, cancellationToken: ct)) == 0,
+                    "Peer SQL contains the new customer.");
             var before = await ReadDelivery(db);
             Ensure(before.OrderId == orderId && before.Outstanding == expectedAr && before.Cost == expectedCost
                 && before.Quantity == 2 && before.Lot == "RET-ORIGIN", "Unexpected original sale/AR/lot.");
@@ -136,6 +182,17 @@ internal static class App03DevSessionEvidence
             Ensure(skuAfterResume == expectedSku && skuRecovered.Id == expectedSku.Id && skuRecovered.Replayed
                 && skuReplayed.Id == expectedSku.Id && skuReplayed.Replayed,
                 "SKU row or original command changed after Stop/Resume.");
+            var customerAfterResume = (await Read<C1Customer[]>(active, C1 + "/customers"))
+                .Single(row => row.Id == customerId);
+            var customerRecovered = await Read<C1Outcome>(active, customerOutcomeUrl);
+            var customerReplayed = await Read<C1Outcome>(active, customerSave, customerCommand);
+            var editReplayed = await Read<C1Outcome>(active, customerSave, editCustomer);
+            Ensure(customerAfterResume == expectedCustomer && customerRecovered.Id == customerId && customerRecovered.Replayed
+                && customerReplayed.Id == customerId && customerReplayed.Replayed && editReplayed.Id == customerId
+                && editReplayed.Replayed, "Customer or its original commands changed after Stop/Resume.");
+            Ensure(await db.QuerySingleAsync<C1Customer>(new CommandDefinition(customerSql,
+                new { Tenant, expectedCustomer.Code }, cancellationToken: ct)) == expectedCustomer,
+                "Customer replay changed the row or its version.");
             var outcomeUrl = C4 + $"/trips/{trip.Id}/commands/{delivery.CommandId}";
             var recovered = await Read<JsonElement>(active, outcomeUrl);
             var replayed = await Post(C4 + "/deliver", delivery);
@@ -226,6 +283,9 @@ internal static class App03DevSessionEvidence
             var revokedSnapshot = await DevF01Evidence.Capture(run, Tables);
             active = await Open("Resume");
             await Expect(active, C1 + "/customers", HttpStatusCode.Forbidden);
+            await Expect(active, C1 + $"/customers/{customerId}", HttpStatusCode.Forbidden);
+            await Expect(active, customerOutcomeUrl, HttpStatusCode.Forbidden);
+            await Expect(active, customerSave, HttpStatusCode.Forbidden, customerCommand);
             await Expect(active, SkuCatalog, HttpStatusCode.Forbidden);
             await Expect(active, skuOutcomeUrl, HttpStatusCode.Forbidden);
             await Expect(active, SkuCatalog + "/create", HttpStatusCode.Forbidden, skuCommand);
@@ -271,6 +331,9 @@ internal static class App03DevSessionEvidence
                 expectedAr, expectedCost, recovered, replayed, ar, orderStatus = order.Status,
                 sku = new { expected = expectedSku, sql = skuSql, afterResume = skuAfterResume,
                     commandId = skuCommand.CommandId, recovered = skuRecovered, replayed = skuReplayed, peerRows = 0 },
+                customerCatalog = new { expected = expectedCustomer, sql = persistedCustomer, afterResume = customerAfterResume,
+                    commandId = customerCommand.CommandId, editCommandId = editCustomer.CommandId, recovered = customerRecovered,
+                    replayed = customerReplayed, editReplayed, peerRows = 0, customerEffectsBefore, customerEffectsAfter },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
                 verified = new[] { "Stop and Resume at the same browser origin", "startup failure preserves rows", "old credential rejected",
