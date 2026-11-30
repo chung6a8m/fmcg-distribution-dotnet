@@ -7,6 +7,7 @@ import './workspace.css'
 
 const Customer = lazy(() => import('../sales/CustomerWorkspace').then(m => ({ default: m.CustomerWorkspace })))
 const Sku = lazy(() => import('./SkuWorkspace').then(m => ({ default: m.SkuWorkspace })))
+const GoodsReceipt = lazy(() => import('./GoodsReceiptWorkspace').then(m => ({ default: m.GoodsReceiptWorkspace })))
 const WarehouseCatalog = lazy(() => import('./WarehouseWorkspace').then(m => ({ default: m.WarehouseWorkspace })))
 const Order = lazy(() => import('../sales/OrderWorkspace').then(m => ({ default: m.OrderWorkspace })))
 const Load = lazy(() => import('../sales/LoadWorkspace').then(m => ({ default: m.LoadWorkspace })))
@@ -57,6 +58,7 @@ const routes = [
   { id: 'warehouses', label: 'Danh mục kho', group: 'Danh mục', show: (a: Access) => a.warehouse },
   { id: 'orders', label: 'Đơn A và giữ hàng', group: 'Bán hàng', show: (a: Access) => a.sales || a.warehouse },
   { id: 'ar', label: 'Báo cáo AR', group: 'Bán hàng', show: (a: Access) => a.sales },
+  { id: 'goods-receipts', label: 'Nhập hàng', group: 'Kho', show: (a: Access) => a.warehouse },
   { id: 'load', label: 'Nạp hàng lên xe', group: 'Kho', show: (a: Access) => a.warehouse },
   { id: 'b-stock', label: 'Quota và nạp hàng B', group: 'Kho', show: (a: Access) => !!a.fieldB && a.warehouse },
   { id: 'field', label: 'Chuyến và công việc', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
@@ -432,6 +434,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
         {current?.id === 'refunds' && access.refundRole && <Refunds offline={offline} integrated canOpenReturn={access.returnRole != null} linkedRefund={linkedId}
           session={{ token, identity: { ...access, role: access.refundRole } }} />}
         {current?.id === 'skus' && <Sku key={token} token={token} identity={access} offline={offline} />}
+        {current?.id === 'goods-receipts' && <GoodsReceipt key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'warehouses' && <WarehouseCatalog key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'customers' && <Customer key={token} workspaceToken={token} startCustomer={customer} onCustomerChange={saveCustomer} />}
         {current?.id === 'orders' && <Order workspaceToken={token} successorReserve={access.aSuccessorReserve === true} onOpenAr={openAr}

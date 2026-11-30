@@ -1,6 +1,6 @@
 # DEV-GOODS-RECEIPT-01 — Nhập hàng vào kho (thiết kế DEV)
 
-**Ngày:** 30/11/2026. **Trạng thái:** DESIGN_PROPOSED / SYNTHETIC_NONPRODUCTION / NOT_IMPLEMENTED. Owner yêu cầu merge #217, closeout danh mục kho và chuyển sang thiết kế nhập hàng, không thêm vòng kiểm chứng không cần thiết. Các lựa chọn kỹ thuật dưới đây là đề xuất để triển khai nhỏ, không phải thay đổi business baseline hay phê duyệt production. Baseline source: `5fdc6ddad2f8eb0e3f3d3f67c8f059ed06d24d60`.
+**Ngày:** 30/11/2026. **Trạng thái:** 01A SOURCE_CANDIDATE / SYNTHETIC_NONPRODUCTION / REVIEW_CI_PENDING; 01B NOT_STARTED. Owner yêu cầu merge #217, closeout danh mục kho và chuyển sang thiết kế nhập hàng, không thêm vòng kiểm chứng không cần thiết. Các lựa chọn kỹ thuật dưới đây là đề xuất để triển khai nhỏ, không phải thay đổi business baseline hay phê duyệt production. Baseline source: `5fdc6ddad2f8eb0e3f3d3f67c8f059ed06d24d60`.
 
 ## 1. Mục tiêu sử dụng
 
@@ -72,4 +72,10 @@ Dùng verifier scratch riêng, hai tenant, actual SQL độc lập + browser/API
 
 ## 7. Bàn giao
 
-Bước code tiếp theo đề xuất: **01A** một PR implementation API/SQL/UI + evidence, tiếp ngay 01B để dùng danh mục mới. Trước implementation đối chiếu main CI sau merge #217 (lượt tự động, không mở vòng kiểm chứng mới), đọc AGENTS, giữ business/ và business.lock.json nguyên byte. Cập nhật tài liệu này trong PR thực chất, không tạo chuỗi merge acknowledgement. Chưa có migration, code, test mới, approval threshold hoặc claim DEV_VERIFIED/production trong design.
+Bước code tiếp theo đề xuất: **01A** một PR implementation API/SQL/UI + evidence, tiếp ngay 01B để dùng danh mục mới. Trước implementation đối chiếu main CI sau merge #217 (lượt tự động, không mở vòng kiểm chứng mới), đọc AGENTS, giữ business/ và business.lock.json nguyên byte. Cập nhật tài liệu này trong PR thực chất, không tạo chuỗi merge acknowledgement. 01A candidate bổ sung migration, API, UI và ca lifecycle mới; không claim DEV_VERIFIED/production.
+
+## 8. 01A implementation candidate
+
+- Migration 202611300001; receipt metadata and inbound-lot basis append-only; no opening rewrites. Guarded APP-03 profiles only. Payload hash V1 encodes nullable UTF-8 fields separately and binds actor/tenant; recovery requires the original hash. Source number is unique across actors. Base-UoM strings and VND integers are validated server-side.
+- Lifecycle evidence runs after existing APP-03.2 day-two oracle, with two lines (old/new lot), independent stock and ledger reads, invalid second line, replay/conflict, inactive masters, actor/tenant denial, and Stop/Resume. Required suites remain intact.
+- Main baseline 6e4aa8d5: automatic run 46394067978 had distribution/D.1 failure; not reclassified or rerun. No local Windows/LocalDB/.NET build available in implementation environment; hosted CI and independent review required. Full GR-02 Reserve/Load and owner report, GR-04 injected failure, GR-05 concurrency, and real browser lost-ACK remain acceptance gaps until evidenced. Do not merge as complete while these are missing.

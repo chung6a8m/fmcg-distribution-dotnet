@@ -120,7 +120,8 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
         // Never persist a malformed producer/command identity: the scope cannot
         // be deduplicated reliably. All valid identities, including business
         // rejects, receive a durable outcome.
-        if (!ValidKey(request.ProducerId, 128) || !ValidKey(request.CommandId, 128)
+        if (!ValidKey(request.ProducerId, 128) || request.ProducerId.StartsWith("APP03.GR.", StringComparison.OrdinalIgnoreCase)
+            || !ValidKey(request.CommandId, 128)
             || !ValidKey(request.SourceNumber, 80))
             return BusinessCommandOutcome.Rejected("INVALID_COMMAND_IDENTITY");
 
@@ -512,7 +513,8 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 if (connections.UsesDevF03 && await IsLotTracked(db, tx, tenant, line.Id, byRight: false, token))
                 {
                     lotPicks = await PlanLotHold(db, tx, tenant, line.Id, line.SkuId,
-                        request.StockLocationId, request.BaseQuantity, connections.UsesDevF05, token, connections.UsesApp05Successor);
+                        request.StockLocationId, request.BaseQuantity, connections.UsesDevF05, token, connections.UsesApp05Successor,
+                        inbound: connections.UsesApp03BusinessDay);
                     if (lotPicks.Count == 0) return BusinessCommandOutcome.Rejected(LotUnavailable);
                 }
                 string? stockError = await AllocateStock(db, tx, tenant,

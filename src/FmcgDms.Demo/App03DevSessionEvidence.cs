@@ -27,7 +27,7 @@ internal static class App03DevSessionEvidence
         "ReceivableOpenItem", "PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
         "C2CommercialPolicy", "F04PricePlan", "F04DeliveryPricing", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "C1Command", "App02ActorRoleGrant", "F03LotOpening", "F03LotIssue", "F04PriceLine",
-        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer"
+        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot"
     ];
 
     internal static async Task Run(string root, string source)
@@ -364,6 +364,69 @@ internal static class App03DevSessionEvidence
             var tenantB = await ReadBalances(nextDayPeer);
             Ensure(tenantA == new DayBalance(3, 0, 0, 64000, 3)
                 && tenantB == new DayBalance(3, 6, 20001, 0, 0), "Incorrect shared MAIN balance or tenant isolation.");
+
+            // Keep the three original delivery oracles unchanged. New independent
+            // receipt cases begin only after their final Q/V and AR comparisons.
+            const string receiptApi = "/api/synthetic/app03/goods-receipts";
+            var receiptCatalog = await Read<App03ReceiptCatalog>(active, receiptApi + "/catalog", token: active.ReceiverToken);
+            Ensure(receiptCatalog.Pairs.Any(p => p.WarehouseId == warehouse.Id && p.SkuId == sku.Id),
+                "Ready original warehouse/SKU pair missing.");
+            Ensure(!receiptCatalog.Pairs.Any(p => p.WarehouseId == warehouseId || p.SkuId == expectedSku.Id),
+                "Inactive catalog master was offered for receipt.");
+            string[] receiptTables = ["PhysicalStockOpening", "F03LotOpening", "F03Lot", "PhysicalStockBalance", "StockPool",
+                "StockRight", "BusinessSource", "BusinessSourceLine", "LedgerEffect", "App03GoodsReceipt", "App03GoodsReceiptLine",
+                "ReceivableOpenItem", "SaleDelivery"];
+            var beforeReceipt = await DevF01Evidence.Capture(run, receiptTables);
+            var receipt = new App03ReceiptInput(Guid.NewGuid(), warehouse.Id, " gr-lifecycle-01 ", "Kiểm chứng nhập nhiều dòng", true,
+                [new(sku.Id, "3", "RET-ORIGIN", "2026-11-30", "10000"),
+                 new(sku.Id, "2", "GR-EARLY", "2026-11-29", "15000")]);
+            var invalidReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-INVALID",
+                Lines = [receipt.Lines![0], receipt.Lines[1]! with { Quantity = "0" }] };
+            await Expect(active, receiptApi + "/post", HttpStatusCode.UnprocessableEntity, invalidReceipt, active.ReceiverToken);
+            Ensure(beforeReceipt.SequenceEqual(await DevF01Evidence.Capture(run, receiptTables)),
+                "Invalid second line left business effects.");
+            await Expect(active, receiptApi + "/post", HttpStatusCode.Forbidden, receipt, active.FinanceToken);
+            await Expect(active, receiptApi + "/post", HttpStatusCode.UnprocessableEntity,
+                receipt with { CommandId = Guid.NewGuid(), WarehouseId = warehouseId }, active.ReceiverToken);
+            await Expect(active, receiptApi + "/post", HttpStatusCode.UnprocessableEntity,
+                receipt with { CommandId = Guid.NewGuid(), WarehouseId = warehouse.Id, Lines = [new(expectedSku.Id, "1", "GR-NOT-READY", "2026-11-30", "1000")] },
+                active.ReceiverToken);
+            Ensure(beforeReceipt.SequenceEqual(await DevF01Evidence.Capture(run, receiptTables)),
+                "Unauthorized or unready receipt left business effects.");
+            var appliedReceipt = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", receipt);
+            Ensure(appliedReceipt.Code == "APPLIED" && appliedReceipt.Id.HasValue && !appliedReceipt.Replayed, "Receipt was not applied.");
+            var receiptHash = Convert.ToHexString(App03ReceiptPayload.Hash(Tenant, "c1-dev-sales", receipt));
+            string receiptOutcomeUrl = receiptApi + $"/commands/{receipt.CommandId}?hash={receiptHash}";
+            var receiptRecovered = await Read<App03ReceiptOutcome>(active, receiptOutcomeUrl);
+            Ensure(receiptRecovered.Replayed && receiptRecovered.Id == appliedReceipt.Id, "Receipt lookup lost identity.");
+            await Expect(active, receiptOutcomeUrl, HttpStatusCode.NotFound, token: active.ReceiverToken);
+            await Expect(active, receiptApi + $"/{appliedReceipt.Id}", HttpStatusCode.NotFound, token: active.PeerToken);
+            await Expect(active, receiptOutcomeUrl, HttpStatusCode.NotFound, token: active.PeerToken);
+            await Expect(active, receiptApi + "/post", HttpStatusCode.Conflict, receipt with { Note = "Different payload" });
+            await Expect(active, receiptApi + $"/commands/{receipt.CommandId}?hash={Convert.ToHexString(App03ReceiptPayload.Hash(Tenant, "c1-dev-sales", receipt with { Note = "Different payload" }))}",
+                HttpStatusCode.Conflict);
+            await Expect(active, receiptApi + "/post", HttpStatusCode.Conflict, receipt with { CommandId = Guid.NewGuid() }, active.ReceiverToken);
+            var receiptReplay = await Read<App03ReceiptOutcome>(active, receiptApi + "/post", receipt);
+            Ensure(receiptReplay.Replayed && receiptReplay.Id == appliedReceipt.Id, "Receipt replay did not return the original source.");
+            var receiptDetail = await Read<App03ReceiptDetail>(active, receiptApi + $"/{appliedReceipt.Id}", token: active.ReceiverToken);
+            Ensure(receiptDetail.Header.SourceNumber == "GR-LIFECYCLE-01" && receiptDetail.Header.Value == 60000
+                && receiptDetail.Lines.Count == 2 && receiptDetail.Lines.All(l => l.CurrentQuantity == 5 && l.CurrentValue == 60000),
+                "Receipt detail does not agree with expected inbound.");
+            var receiptActual = await ReadBalances(db);
+            Ensure(receiptActual == new DayBalance(3, 5, 60000, 64000, 3), "Receipt Q/V or unrelated AR/delivery differs.");
+            Ensure(await db.QuerySingleAsync<decimal>("SELECT OnHandBaseQuantity FROM dbo.StockPool WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku",
+                new { Tenant, Location = warehouse.Id, Sku = sku.Id }) == 5, "Receipt pool quantity differs.");
+            Ensure(await db.QuerySingleAsync<int>("""
+                SELECT COUNT(*) FROM dbo.LedgerEffect e JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                WHERE l.TenantId=@Tenant AND l.BusinessSourceId=@Source AND e.LedgerKind='PHYSICAL_STOCK'
+                    AND e.EffectKey='RECEIPT-IN' AND e.StockLocationId=@Location AND e.QuantityDelta=l.BaseQuantity AND e.AmountDelta=l.Amount
+                """, new { Tenant, Source = appliedReceipt.Id, Location = warehouse.Id }) == 2, "Receipt ledger line proof differs.");
+            var afterReceipt = await DevF01Evidence.Capture(run, receiptTables);
+            Ensure(beforeReceipt.Where(row => row.Tenant != Tenant).SequenceEqual(afterReceipt.Where(row => row.Tenant != Tenant)),
+                "Receipt changed peer database effects.");
+            Ensure(beforeReceipt.Where(row => row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")
+                .SequenceEqual(afterReceipt.Where(row => row.Table is "PhysicalStockOpening" or "F03LotOpening" or "StockRight" or "ReceivableOpenItem" or "SaleDelivery")),
+                "Receipt changed opening, rights, AR or delivery evidence.");
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -395,6 +458,11 @@ internal static class App03DevSessionEvidence
             await Expect(active, WarehouseCatalog, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, warehouseOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, warehouseSave, HttpStatusCode.Forbidden, warehouseCommand, active.ReceiverToken);
+            await Expect(active, receiptApi + "/catalog", HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            await Expect(active, receiptApi + "/post", HttpStatusCode.Forbidden, receipt, active.ReceiverToken);
+            await Expect(active, receiptOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            var receiptAfterResume = await Read<App03ReceiptOutcome>(active, receiptOutcomeUrl);
+            Ensure(receiptAfterResume.Replayed && receiptAfterResume.Id == appliedReceipt.Id, "Receipt did not survive Stop/Resume.");
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
                 warehouseScope, cancellationToken: ct)) == expectedWarehouse,
                 "Denied warehouse command changed the master.");
@@ -447,6 +515,8 @@ internal static class App03DevSessionEvidence
                     commandId = warehouseCommand.CommandId, editCommandId = warehouseEdit.CommandId, recovered = warehouseRecovered,
                     replayed = warehouseReplayed, editReplayed = warehouseEditReplayed, peerRows = 0,
                     warehouseEffectsBefore, warehouseEffectsAfter },
+                goodsReceipt = new { input = receipt, expected = new { quantity = 5, value = 60000 }, actual = receiptActual,
+                    appliedReceipt, receiptRecovered, receiptReplay, receiptAfterResume, beforeReceipt, afterReceipt },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
                 verified = new[] { "Stop and Resume at the same browser origin", "startup failure preserves rows", "old credential rejected",

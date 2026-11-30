@@ -35,7 +35,7 @@ internal sealed class App03A1Evidence(DemoRun run, string root, string actor)
         var upgraded = await DevF01Evidence.Capture(run, PreservedTables);
         var versionsA = await Versions(a);
         var versionsB = await Versions(b);
-        var expectedVersions = predecessor.Append(202611230002L).Order().ToArray();
+        var expectedVersions = predecessor.Append(202611230002L).Append(App03GoodsReceiptSchema.Version).Order().ToArray();
         await Ready("upgrade");
 
         await WaitFor("delivered");

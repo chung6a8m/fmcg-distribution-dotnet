@@ -44,7 +44,7 @@ internal static partial class App03OwnerReport
             LEFT JOIN dbo.F05ReturnStage rel ON rel.TenantId=r.TenantId AND rel.CaseId=r.Id AND rel.Stage='RELEASE'
             WHERE r.TenantId=@Tenant
         ), LotDelta AS (
-            SELECT o.LocationId,o.LotId,o.Quantity FROM dbo.F03LotOpening o WHERE o.TenantId=@Tenant
+            SELECT o.LocationId,o.LotId,o.Quantity FROM dbo.App03LotReceiptBasis o WHERE o.TenantId=@Tenant
             UNION ALL
             SELECT x.LocationId,l.LotId,x.Quantity FROM dbo.F03LotLoad l
             JOIN dbo.TripManifestLine m ON m.TenantId=l.TenantId AND m.Id=l.ManifestLineId
