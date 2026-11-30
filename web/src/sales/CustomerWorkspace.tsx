@@ -383,7 +383,7 @@ export function CustomerWorkspace({ workspaceToken, startCustomer, onCustomerCha
         <Field label="Tìm khách hàng" placeholder="Mã hoặc tên khách hàng" value={filter}
           disabled={offline || loading || pending !== null || editor !== null}
           onChange={event => setFilter(event.currentTarget.value)} />
-        <Button disabled={selectionLocked || offline} onClick={() => void refresh(session.token, detail?.customer.id)}>
+        <Button disabled={selectionLocked || offline} onClick={() => void refresh(session.token, lastRequested.current)}>
           Tải lại danh mục
         </Button>
         {!offline && !loadError && !loading && <p role="status">{visibleCustomers.length} / {customers.length} khách hàng</p>}

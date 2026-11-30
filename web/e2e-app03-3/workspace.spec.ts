@@ -120,6 +120,21 @@ test('one session moves through real A workspaces and isolates a lost return ACK
   expect(peerCustomers.some(row => row.id === createdCustomer[0].id || row.code === 'Z-CUSTOMER-WORKSPACE')).toBe(false)
   expect((await request.get(c1 + '/customers/' + createdCustomer[0].id, { headers: headers(peer) })).status()).toBe(404)
   expect((await request.get(c1 + '/customers', { headers: headers(warehouse) })).status()).toBe(403)
+  // A failed detail read must not make the catalog reload switch back to the previous customer.
+  await page.getByLabel('Tìm khách hàng').fill(detail.customer.code)
+  const fixtureCustomer = customerList.getByRole('button').filter({
+    has: page.getByText(detail.customer.code, { exact: true }),
+  })
+  await page.route('**' + c1 + '/customers/' + customer.id, route =>
+    route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }), { times: 1 })
+  await fixtureCustomer.click()
+  await expect(page.getByText('Không tải được dữ liệu từ API.', { exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Điểm bán thử nghiệm đã sửa', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Tải lại danh mục' }).click()
+  await expect(page.getByRole('heading', { name: detail.customer.name, exact: true })).toBeVisible()
+  await expect(fixtureCustomer).toHaveAttribute('aria-current', 'true')
+  await expect(page.getByLabel('Tìm khách hàng')).toHaveValue(detail.customer.code)
+  await expect(page.getByText('Không tải được dữ liệu từ API.', { exact: true })).toHaveCount(0)
   await nav(page, 'Đơn A và giữ hàng').focus()
   await page.keyboard.press('Enter')
   await expect(page.getByRole('region', { name: 'Đơn A và giữ hàng' })).toBeFocused()
