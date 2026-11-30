@@ -432,6 +432,7 @@ internal static class App03DevSessionEvidence
             await run.Verify(Tenant, app03Session: true);
             string[] rollbackTables = [.. receiptTables, "BusinessCommand", "C2CommandScope"];
             var beforeFault = await DevF01Evidence.Capture(run, rollbackTables);
+            DevF01Evidence.TableState[] afterFault;
             var faultReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-ROLLBACK",
                 Lines = [new(sku.Id, "1", "GR-FAULT-FIRST", "2026-11-29", "12000"),
                          new(sku.Id, "1", "GR-FAULT-SECOND", "2026-11-29", "12000")] };
@@ -445,7 +446,7 @@ internal static class App03DevSessionEvidence
             try
             {
                 await Expect(active, receiptApi + "/post", HttpStatusCode.InternalServerError, faultReceipt);
-                var afterFault = await DevF01Evidence.Capture(run, rollbackTables);
+                afterFault = await DevF01Evidence.Capture(run, rollbackTables);
                 Ensure(beforeFault.SequenceEqual(afterFault),
                     "Injected second-line fault did not roll back command/source/lot/effect/stock/pool.");
             }
@@ -704,12 +705,16 @@ internal static class App03DevSessionEvidence
                     warehouseEffectsBefore, warehouseEffectsAfter },
                 goodsReceipt = new { input = receipt, expected = new { quantity = 5, value = 60000 }, actual = receiptActual,
                     appliedReceipt, receiptRecovered, receiptReplay, receiptAfterResume, beforeReceipt, afterReceipt,
-                    rollback = new { faultReceipt.CommandId, beforeFault, afterFaultRetry, faultReplay },
+                    rollback = new { faultReceipt.CommandId, beforeFault, afterFault, afterFaultRetry, faultReplay },
                     concurrency = new { commands = new[] { concurrentA.CommandId, concurrentB.CommandId }, concurrentResults,
                         expected = new { quantity = 10, value = 124000, earlyLot = 5 }, actual = concurrentActual, afterConcurrent },
                     reserveLoad = new { inboundOrder, right = inboundRight.Id, reserveInput.CommandId, reserveReceiptResult,
-                        reserveResult, heldLots, afterReserve, reservedPool, loadCommandId = loadInput.CommandId, loadResult,
-                        loadReceiptResult, loaded, afterLoad, loadedPool, vehicleStock, ownerStock },
+                        reserveResult, heldLots = heldLots.Select(lot => new { lot.Code, lot.Quantity }).ToArray(),
+                        afterReserve, reservedPool = new { reservedPool.OnHand, reservedPool.Allocated },
+                        loadCommandId = loadInput.CommandId, loadResult, loadReceiptResult,
+                        loaded = loaded.Select(lot => new { lot.Code, lot.Quantity, lot.Cost }).ToArray(),
+                        afterLoad, loadedPool = new { loadedPool.OnHand, loadedPool.Allocated },
+                        vehicleStock = new { vehicleStock.Quantity, vehicleStock.Cost }, ownerStock },
                     browser = new { proof = browserProof, actual = afterBrowser } },
                 expectedDays, businessDays, tenantA, tenantB, seedVersion = App03DayBootstrap.Version,
                 preservedRows = snapshot, revokedRows = revokedSnapshot,
