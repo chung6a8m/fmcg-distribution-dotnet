@@ -749,10 +749,16 @@ internal static class App03DevSessionEvidence
             await Expect(active, receiptApi + $"/{firstSelfSource}", HttpStatusCode.NotFound, token: active.PeerToken);
             var peerReady = await Read<App03ReceiptCatalog>(active, receiptApi + "/catalog", token: active.PeerToken);
             Ensure(!peerReady.Pairs.Any(p => p.SkuId == expectedSku.Id || p.WarehouseId == warehouseId), "Peer catalog leaked readiness.");
+            Ensure(await ReadBalances(db) == afterBrowser, "Receive-only flow changed original day balances.");
+            Ensure(await db.QuerySingleAsync<(decimal OnHand, decimal Allocated)>("""
+                SELECT OnHandBaseQuantity,AllocatedBaseQuantity FROM dbo.StockPool
+                WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
+                """, new { Tenant, Location = warehouse.Id, Sku = sku.Id }) == (12m, 0m),
+                "Original browser receipt pool or receive-only effect differs.");
             var afterReadiness = await DevF01Evidence.Capture(run, readinessTables);
-            Ensure(beforeReadiness.Where(row => row.Tenant != Tenant || row.Table is "StockPool" or "StockRight" or "F03Unit" or "BQuota"
+            Ensure(beforeReadiness.Where(row => row.Tenant != Tenant || row.Table is "StockRight" or "F03Unit" or "BQuota"
                     or "F03LotOpening" or "ReceivableOpenItem" or "SaleDelivery")
-                .SequenceEqual(afterReadiness.Where(row => row.Tenant != Tenant || row.Table is "StockPool" or "StockRight" or "F03Unit" or "BQuota"
+                .SequenceEqual(afterReadiness.Where(row => row.Tenant != Tenant || row.Table is "StockRight" or "F03Unit" or "BQuota"
                     or "F03LotOpening" or "ReceivableOpenItem" or "SaleDelivery")), "01B changed peer or allocation/sales facts.");
             await SaveReceiptCheckpoint("08-receive-only", new { readyBrowser, firstReady, secondReady, selfApplied, selfReplay,
                 expected = new { quantity = 4m, value = 54000m, openings = 1, pools = 0, rights = 0 }, beforeReadiness, afterReadiness });
