@@ -309,6 +309,36 @@ internal static class App03DevSessionEvidence
             var afterReplay = await CapturePreservedRows(run);
             Ensure(snapshot.SequenceEqual(afterReplay), "Resume or replay changed seeded or posted rows.");
 
+            // B01A independent peer fixture on day one. Promotion is the existing A stock
+            // readiness command; no B writes. The short-dated lot expires naturally at NextDay.
+            const string peerReceiptApi = "/api/synthetic/app03/goods-receipts";
+            const string peerBApi = C3 + "/b-readiness";
+            var peerBSku = (await Read<C1Outcome>(active, SkuCatalog + "/create",
+                new App03SkuCreate(Guid.NewGuid(), "B01A-PEER-SKU", "B01A peer expiry witness", "EA"), active.PeerToken)).Id!.Value;
+            var peerBWarehouse = (await Read<C1Outcome>(active, warehouseSave,
+                new App03WarehouseSave(Guid.NewGuid(), null, null, "B01A-PEER-WH"), active.PeerToken)).Id!.Value;
+            var peerBVersion = (await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.PeerToken))
+                .Single(x => x.Id == peerBWarehouse).Version;
+            var peerBReady = (await Read<C1Outcome>(active, peerReceiptApi + "/readiness",
+                new App03PrepareReceipt(Guid.NewGuid(), peerBWarehouse, peerBVersion, peerBSku, "EA", "1", true), active.PeerToken)).Id!.Value;
+            var peerBReceipt = await Read<App03ReceiptOutcome>(active, peerReceiptApi + "/post",
+                new App03ReceiptInput(Guid.NewGuid(), peerBWarehouse, "B01A-PEER-IN", "", true,
+                    [new(peerBSku, "2", "B01A-EXPIRES-TODAY", "2026-11-23", "10000"),
+                     new(peerBSku, "3", "B01A-LATER", "2026-11-30", "10000")]), active.PeerToken);
+            Ensure(peerBReceipt.Code == "APPLIED", "B01A peer receipt failed.");
+            var peerBPromotion = await Read<C1Outcome>(active, peerReceiptApi + "/sales-readiness",
+                new App03PromoteSalesStock(Guid.NewGuid(), peerBReady, peerBWarehouse, peerBSku, peerBVersion,
+                    "5", "50000", true), active.PeerToken);
+            Ensure(peerBPromotion.Code == "APPLIED" && peerBPromotion.Id.HasValue, "B01A peer promotion failed.");
+            string peerBUrl = peerBApi + $"?warehouseId={peerBWarehouse}";
+            var peerBDayOne = await Read<App03BReadinessCatalog>(active, peerBUrl, token: active.PeerToken);
+            var peerBDayOneItem = peerBDayOne.Pairs.Single(x => x.ReadinessId == peerBReady);
+            Ensure(!peerBDayOne.BWriteEnabled && peerBDayOne.BusinessDate.Date == new DateTime(2026, 11, 23)
+                && peerBDayOneItem.PoolFree == 5 && peerBDayOneItem.EligibleFree == 5
+                && peerBDayOneItem.Lots.Select(x => x.Code).SequenceEqual(["B01A-EXPIRES-TODAY", "B01A-LATER"]),
+                "B01A expiry-day inclusion or FEFO order mismatch.");
+            await Expect(active, peerBUrl, HttpStatusCode.NotFound, token: active.ReceiverToken);
+
             var date = new DateOnly(2026, 11, 24);
             await Reject(() => Advance(date), "in use");
             var (_, secondDelivery) = await LoadOrder(catalog.Trips.Single(t => t.Label == "DEV-20261123-B").Id);
@@ -385,6 +415,50 @@ internal static class App03DevSessionEvidence
                     workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     proof
                 }, new JsonSerializerOptions { WriteIndented = true }), ct);
+            // Query the peer's actual rows independently after natural business-day rollover.
+            var peerBStock = await nextDayPeer.QuerySingleAsync<PeerBStockProof>("""
+                SELECT b.OnHandBaseQuantity AS Quantity,b.OnHandCostAmount AS Value,
+                    p.OnHandBaseQuantity AS Pool,p.AllocatedBaseQuantity AS Allocated
+                FROM dbo.PhysicalStockBalance b JOIN dbo.StockPool p
+                    ON p.TenantId=b.TenantId AND p.StockLocationId=b.StockLocationId AND p.SkuId=b.SkuId
+                WHERE b.TenantId='tenant-b' AND b.StockLocationId=@Warehouse AND b.SkuId=@Sku
+                """, new { Warehouse = peerBWarehouse, Sku = peerBSku });
+            var peerBLots = (await nextDayPeer.QueryAsync<SalesLotProof>("""
+                SELECT l.Code,l.ExpiresOn,SUM(i.Quantity) AS Quantity
+                FROM dbo.App03GoodsReceiptLine i JOIN dbo.F03Lot l ON l.TenantId=i.TenantId AND l.Id=i.LotId
+                WHERE i.TenantId='tenant-b' AND i.LocationId=@Warehouse AND l.SkuId=@Sku
+                GROUP BY l.Code,l.ExpiresOn ORDER BY l.ExpiresOn,l.Code
+                """, new { Warehouse = peerBWarehouse, Sku = peerBSku })).ToArray();
+            Ensure(peerBStock == new PeerBStockProof(5, 50000, 5, 0)
+                && peerBLots.SequenceEqual([new SalesLotProof("B01A-EXPIRES-TODAY", new DateTime(2026, 11, 23), 2),
+                    new SalesLotProof("B01A-LATER", new DateTime(2026, 11, 30), 3)]),
+                "B01A independent peer stock/receipt lots mismatch.");
+            string[] peerBFence = ["C1Command", "BusinessCommand", "BusinessSource", "BusinessSourceLine",
+                "LedgerEffect", "StockPool", "StockRight", "BQuota", "F03LotHold", "F03LotLoad",
+                "F03LotIssue", "PhysicalStockBalance", "App03GoodsReceipt", "App03GoodsReceiptLine"];
+            var peerBBeforeRead = await DevF01Evidence.Capture(run, peerBFence);
+            var peerBDayTwo = await Read<App03BReadinessCatalog>(active, peerBUrl, token: active.PeerToken);
+            var peerBDayTwoItem = peerBDayTwo.Pairs.Single(x => x.ReadinessId == peerBReady);
+            Ensure(!peerBDayTwo.BWriteEnabled && peerBDayTwo.BusinessDate.Date == new DateTime(2026, 11, 24)
+                && peerBDayTwoItem.Quantity == 5 && peerBDayTwoItem.Value == 50000
+                && peerBDayTwoItem.PoolFree == 5 && peerBDayTwoItem.EligibleFree == 3
+                && peerBDayTwoItem.Lots[0].FreeQuantity == 2 && peerBDayTwoItem.Lots[0].EligibleQuantity == 0
+                && peerBDayTwoItem.Lots[1].EligibleQuantity == 3
+                && peerBDayTwoItem.Reasons.SequenceEqual(["TRIP_NOT_SELECTED"]),
+                "B01A expired physical lot must remain in pool but not FEFO eligibility.");
+            await Expect(active, peerBUrl, HttpStatusCode.NotFound, token: active.ReceiverToken);
+            Guid qaWarehouse = await nextDayPeer.QuerySingleAsync<Guid>("""
+                SELECT Id FROM dbo.StockLocation WHERE TenantId='tenant-b' AND Code='F05-QA' AND Kind='QUARANTINE'
+                """);
+            await Expect(active, peerBApi + $"?warehouseId={qaWarehouse}", HttpStatusCode.NotFound, token: active.PeerToken);
+            var peerBAfterRead = await DevF01Evidence.Capture(run, peerBFence);
+            Ensure(peerBBeforeRead.SequenceEqual(peerBAfterRead), "B01A peer expiry/QA read changed rows.");
+            await SaveReceiptCheckpoint("23-b01a-peer-expiry", new
+            {
+                peerTenant = "tenant-b", peerBReceipt, peerBPromotion, peerBDayOne, peerBDayTwo,
+                peerBStock, peerBLots, qaWarehouse, qaReadStatus = 404, peerBBeforeRead, peerBAfterRead
+            });
+
             var receiptCatalog = await Read<App03ReceiptCatalog>(active, receiptApi + "/catalog", token: active.ReceiverToken);
             Ensure(receiptCatalog.Pairs.Any(p => p.WarehouseId == warehouse.Id && p.SkuId == sku.Id),
                 "Ready original warehouse/SKU pair missing.");
@@ -2022,6 +2096,7 @@ internal static class App03DevSessionEvidence
     private sealed record JourneyPosting(Guid DeliveryId, Guid SourceId, decimal Quantity, decimal Payable, decimal Cost,
         decimal OriginalAr, decimal Outstanding, DateTime BusinessDate, DateTime DueDate, string Status, string Lot,
         decimal LotQuantity, long GrossAmount);
+    private sealed record PeerBStockProof(decimal Quantity, decimal Value, decimal Pool, decimal Allocated);
     private sealed record SalesLotProof(string Code, DateTime ExpiresOn, decimal Quantity);
     private sealed record SalesStockProof(decimal Quantity, decimal Value, decimal Pool, decimal Allocated,
         decimal OpeningQuantity, decimal OpeningValue, bool SkuActive, bool WarehouseActive, decimal Factor, decimal Step,
