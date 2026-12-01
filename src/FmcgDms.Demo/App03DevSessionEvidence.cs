@@ -1268,9 +1268,16 @@ internal static class App03DevSessionEvidence
                 "A_VEHICLE_CONFIRMATION_REQUIRED");
             var journeyWrongRight = await RequireFence(C3 + "/open-a-vehicle",
                 journeyOpening with { CommandId = Guid.NewGuid(), RightId = Guid.NewGuid() }, "C3_RESERVATION_NOT_ELIGIBLE");
-            await Expect(active, C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+            async Task<int> ExpectOpeningStatus(string path, HttpStatusCode expected, object? input, string token)
+            {
+                using var response = await Send(active, path, input, ct, token);
+                Ensure(response.StatusCode == expected,
+                    $"01C expected HTTP {(int)expected}, observed {(int)response.StatusCode}.");
+                return (int)response.StatusCode;
+            }
+            int journeyWrongRoleStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
                 journeyOpening with { CommandId = Guid.NewGuid() }, commercialChecker);
-            await Expect(active, C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+            int journeyPeerStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
                 journeyOpening with { CommandId = Guid.NewGuid() }, active.PeerToken);
             Ensure(await JourneyCustodyRead() == expectedBeforeOpen, "01C rejected requests changed custody.");
             string[] openingFences = ["PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
@@ -1313,7 +1320,10 @@ internal static class App03DevSessionEvidence
             var journeyOriginal = journeyBrowser.GetProperty("original").Deserialize<C3OpenAVehicleInput>(
                 new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
             Ensure(journeyOriginal.TripId == next.Id && journeyOriginal.RightId == journeyRight.Id && journeyOriginal.Confirmed
-                && journeyBrowser.GetProperty("posts").GetInt32() == 1, "01C browser command identity/ACK witness differs.");
+                && journeyBrowser.GetProperty("posts").GetInt32() == 1
+                && journeyBrowser.GetProperty("loadPosts").GetInt32() == 0
+                && journeyBrowser.GetProperty("recovered").GetBoolean()
+                && journeyBrowser.GetProperty("offlineBlocked").GetBoolean(), "01C browser command identity/ACK witness differs.");
             var journeyOpened = await Read<BusinessCommandOutcome>(active,
                 C3 + $"/trips/{next.Id}/commands/{journeyOriginal.CommandId}", token: active.ReceiverToken);
             var journeyOpenReplay = await Read<BusinessCommandOutcome>(active, C3 + "/open-a-vehicle", journeyOriginal, active.ReceiverToken);
@@ -1321,7 +1331,43 @@ internal static class App03DevSessionEvidence
                 && journeyOpenReplay.Replayed && journeyOpenReplay.OutcomeCode == journeyOpened.OutcomeCode
                 && journeyOpened.SourceId is null && journeyOpenReplay.SourceId is null,
                 "01C durable opening lookup/replay differs.");
-            await Expect(active, C3 + "/open-a-vehicle", HttpStatusCode.Conflict, journeyOriginal with { Confirmed = false }, active.ReceiverToken);
+            int journeyConflictStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Conflict,
+                journeyOriginal with { Confirmed = false }, active.ReceiverToken);
+            string journeyLookupPath = C3 + $"/trips/{next.Id}/commands/{journeyOriginal.CommandId}";
+            int journeyPeerLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.PeerToken);
+            int journeyWrongRoleLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, commercialChecker);
+
+            // Prove assignment authorization independently of the JWT and current SQL role.
+            // Only this verifier's nonce-owned scratch trip assignment is temporarily removed.
+            var assignmentScope = new { Tenant, Trip = next.Id, Actor = DevF05Evidence.Receiver };
+            int activeWarehouseRole = await db.ExecuteScalarAsync<int>("""
+                SELECT COUNT(*) FROM dbo.App02ActorRoleGrant
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='warehouse' AND IsActive=1
+                """, assignmentScope);
+            Ensure(activeWarehouseRole == 1, "01C assignment fence needs an independently active warehouse role.");
+            var assignmentFenceTables = new[] { "BusinessCommand", "C2CommandScope" }.Concat(openingFences).ToArray();
+            var assignmentBefore = await DevF01Evidence.Capture(run, assignmentFenceTables);
+            Ensure(await db.ExecuteAsync("""
+                DELETE dbo.C3TripWriter WHERE TenantId=@Tenant AND TripId=@Trip AND ActorId=@Actor
+                """, assignmentScope) == 1, "01C expected one current trip assignment.");
+            int unassignedNewStatus, unassignedReplayStatus, unassignedLookupStatus;
+            try
+            {
+                unassignedNewStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                    journeyOriginal with { CommandId = Guid.NewGuid() }, active.ReceiverToken);
+                unassignedReplayStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                    journeyOriginal, active.ReceiverToken);
+                unassignedLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.ReceiverToken);
+            }
+            finally
+            {
+                Ensure(await db.ExecuteAsync("""
+                    INSERT dbo.C3TripWriter(TenantId,TripId,ActorId) VALUES(@Tenant,@Trip,@Actor)
+                    """, assignmentScope) == 1, "01C could not restore the exact scratch trip assignment.");
+            }
+            var assignmentAfter = await DevF01Evidence.Capture(run, assignmentFenceTables);
+            Ensure(assignmentBefore.SequenceEqual(assignmentAfter),
+                "01C unassigned new/replay/lookup changed command or business rows.");
             var journeyDuplicate = await RequireFence(C3 + "/open-a-vehicle", journeyOriginal with { CommandId = Guid.NewGuid() },
                 "A_VEHICLE_OPENING_NOT_ELIGIBLE");
             var expectedOpened = expectedBeforeOpen with { VehicleQuantity = 0, VehicleValue = 0, OpeningQuantity = 0, OpeningValue = 0 };
@@ -1331,7 +1377,11 @@ internal static class App03DevSessionEvidence
             Ensure(journeyOpenBefore.Where(x => x.Tenant != Tenant || x.Table is not ("PhysicalStockOpening" or "PhysicalStockBalance"))
                 .SequenceEqual(journeyOpenAfter.Where(x => x.Tenant != Tenant || x.Table is not ("PhysicalStockOpening" or "PhysicalStockBalance"))),
                 "01C preparation posted or changed unrelated domain rows.");
-            var journeyOpeningRow = await db.QuerySingleAsync<JourneyOpeningRow>("""
+            foreach (string table in new[] { "PhysicalStockOpening", "PhysicalStockBalance" })
+                Ensure(journeyOpenAfter.Single(x => x.Tenant == Tenant && x.Table == table).Rows ==
+                    journeyOpenBefore.Single(x => x.Tenant == Tenant && x.Table == table).Rows + 1,
+                    $"01C preparation must add exactly one {table} row.");
+            Task<JourneyOpeningRow> JourneyOpeningRead() => db.QuerySingleAsync<JourneyOpeningRow>("""
                 SELECT o.SnapshotCode,o.BaseQuantity,o.CostAmount,c.Id AS CommandRowId,c.ActorId,c.Status,c.OutcomeCode,
                     s.LoadTripId AS TripId,s.RoleCode
                 FROM dbo.PhysicalStockOpening o
@@ -1341,6 +1391,7 @@ internal static class App03DevSessionEvidence
                 WHERE o.TenantId=@Tenant AND o.StockLocationId=@Vehicle AND o.SkuId=@Sku
                     AND c.CommandId=@CommandId AND s.LoadTripId=@Trip
                 """, new { Tenant, Vehicle = journeyVehicle, Sku = journeySku, CommandId = journeyOriginal.CommandId.ToString("N"), Trip = next.Id });
+            var journeyOpeningRow = await JourneyOpeningRead();
             Ensure(journeyOpeningRow.BaseQuantity == 0 && journeyOpeningRow.CostAmount == 0
                 && journeyOpeningRow.Status == "APPLIED" && journeyOpeningRow.OutcomeCode == "A_VEHICLE_OPENED"
                 && journeyOpeningRow.RoleCode == "warehouse" && journeyOpeningRow.ActorId == DevF05Evidence.Receiver,
@@ -1349,7 +1400,9 @@ internal static class App03DevSessionEvidence
                 journeyCustomer, journeyProposalInput, journeyPlan, journeyOrder, journeyConfirm, journeyReserved, journeyRight,
                 journeyBeforeOpen, expectedBeforeOpen, journeyMissingOpening, journeyUnconfirmed, journeyWrongRight,
                 journeyBrowser, journeyOriginal, journeyOpened, journeyOpenReplay, journeyDuplicate,
-                expectedOpened, journeyAfterOpen, journeyOpeningRow, journeyOpenBefore, journeyOpenAfter });
+                expectedOpened, journeyAfterOpen, journeyOpeningRow, journeyOpenBefore, journeyOpenAfter,
+                journeyWrongRoleStatus, journeyPeerStatus, journeyConflictStatus, journeyPeerLookupStatus, journeyWrongRoleLookupStatus,
+                activeWarehouseRole, unassignedNewStatus, unassignedReplayStatus, unassignedLookupStatus, assignmentBefore, assignmentAfter });
 
             var journeyLoadCommand = new C3LoadInput(Guid.NewGuid(), next.Id, [new(journeyRight.Id, 1, 1)]);
             var financialBeforeLoad = await DevF01Evidence.Capture(run, ["SaleDelivery", "ReceivableOpenItem", "BQuota"]);
@@ -1425,14 +1478,19 @@ internal static class App03DevSessionEvidence
                 journeyAr.DueBusinessDate == journeyPosting.DueDate, "01C public AR differs from raw SQL.");
             var journeyPeerAfter = (await DevF01Evidence.Capture(run, journeyTables)).Where(x => x.Tenant != Tenant).ToArray();
             Ensure(journeyPeerBefore.SequenceEqual(journeyPeerAfter), "01C changed peer tenant.");
+            // Attempt a new opening with the same actual right after delivery: never reset a used vehicle.
+            var journeyReopenAfterDelivery = await RequireFence(C3 + "/open-a-vehicle", journeyOriginal with { CommandId = Guid.NewGuid() },
+                "C3_RESERVATION_NOT_ELIGIBLE");
+            var journeyAfterReopenCustody = await JourneyCustodyRead();
+            var journeyAfterReopenPosting = await JourneyPostingRead();
+            var journeyAfterReopenOpening = await JourneyOpeningRead();
+            Ensure(journeyAfterReopenCustody == expectedDelivery && journeyAfterReopenPosting == journeyPosting
+                && journeyAfterReopenOpening == journeyOpeningRow && journeyReopenAfterDelivery.SourceId is null,
+                "01C reopening attempt changed delivered facts.");
             await SaveReceiptCheckpoint("21-01c-delivery", new { journeyDelivery, journeyDelivered, journeyDeliveryReplay,
                 expectedDelivery, journeyFinalCustody, journeyPosting, journeyAr, expectedDeliveryEffects, journeyDeliveryEffects,
-                journeyPeerBefore, journeyPeerAfter });
-            // Attempt a new opening with the same actual right after delivery: never reset a used vehicle.
-            await RequireFence(C3 + "/open-a-vehicle", journeyOriginal with { CommandId = Guid.NewGuid() },
-                "C3_RESERVATION_NOT_ELIGIBLE");
-            Ensure(await JourneyCustodyRead() == expectedDelivery && await JourneyPostingRead() == journeyPosting,
-                "01C reopening attempt changed delivered facts.");
+                journeyPeerBefore, journeyPeerAfter, journeyReopenAfterDelivery, journeyAfterReopenCustody, journeyAfterReopenPosting,
+                journeyAfterReopenOpening });
 
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
@@ -1503,14 +1561,20 @@ internal static class App03DevSessionEvidence
             await SaveReceiptCheckpoint("17-commercial-resume", new { commercialResumed, commercialRecovered, runId = run.Id });
             var journeyResumedCustody = await JourneyCustodyRead();
             var journeyResumedPosting = await JourneyPostingRead();
+            var journeyResumedOpening = await JourneyOpeningRead();
+            var journeyResumedLoadEffects = await JourneyEffects(journeyLoaded.SourceId);
+            var journeyResumedDeliveryEffects = await JourneyEffects(journeyDelivered.SourceId);
             Ensure(journeyResumedCustody == expectedDelivery && journeyResumedPosting == journeyPosting
-                && (await JourneyEffects(journeyDelivered.SourceId)).SequenceEqual(expectedDeliveryEffects),
-                "01C delivery/custody/AR changed after Stop/Resume.");
-            await Expect(active, C3 + "/open-a-vehicle", HttpStatusCode.Forbidden, journeyOriginal, active.ReceiverToken);
-            await Expect(active, C3 + $"/trips/{next.Id}/commands/{journeyOriginal.CommandId}",
-                HttpStatusCode.Forbidden, token: active.ReceiverToken);
-            await SaveReceiptCheckpoint("22-01c-resume", new { journeyResumedCustody, journeyResumedPosting,
-                openingReplayDeniedAfterRevocation = 403, openingLookupDeniedAfterRevocation = 403, runId = run.Id });
+                && journeyResumedOpening == journeyOpeningRow
+                && journeyResumedLoadEffects.SequenceEqual(expectedLoadEffects)
+                && journeyResumedDeliveryEffects.SequenceEqual(expectedDeliveryEffects),
+                "01C opening, delivery, custody, AR or ledger changed after Stop/Resume.");
+            int openingReplayDeniedAfterRevocation = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                journeyOriginal, active.ReceiverToken);
+            int openingLookupDeniedAfterRevocation = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.ReceiverToken);
+            await SaveReceiptCheckpoint("22-01c-resume", new { journeyResumedCustody, journeyResumedPosting, journeyResumedOpening,
+                journeyResumedLoadEffects, journeyResumedDeliveryEffects,
+                openingReplayDeniedAfterRevocation, openingLookupDeniedAfterRevocation, runId = run.Id });
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
                 warehouseScope, cancellationToken: ct)) == (expectedWarehouse with { CanEdit = false }),
                 "Denied warehouse command changed the master or reopened editing.");

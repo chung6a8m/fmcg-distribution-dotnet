@@ -24,3 +24,7 @@ The existing 01A and 01B checks are preserved, including the original reserved p
 | 22-01c-resume | Same raw custody, delivery, AR and ledger; revoked warehouse lookup/replay denied. |
 
 Hosted execution is required to verify these expectations, including real Chromium and raw receipt contents. The new browser case covers the new opening UI; prior suite covers general Load/Delivery UI, whereas new SKU Load/Delivery is driven via public HTTP. The full user-created journey is not yet a single UI-only acceptance; do not conflate this candidate with that evidence. No new migration, no scope or gate waiver.
+
+### Independent review follow-up
+
+F223-01 (verification gap): the original denial probes did not isolate current C3 trip assignment from warehouse role, and raw checkpoints omitted observed denial statuses, exact opening row-count deltas and post-Resume ledger rows. Strengthen the existing scratch verifier with assignment-only revocation/restoration (new command, replay and lookup must all be 403 while warehouse role remains active; command/domain digests unchanged), cross-role/peer lookup, exact +1 opening and balance rows, browser counters/flags, and actual reopen/Resume opening and ledger witnesses. No runtime or CI policy changes. Original candidate APP-03 run `46581279193/1` provided checkpoints 19–22 and browser JUnit; core SQL failed LocalDB bootstrap before SQL tests. These are historical partial results; final-HEAD Full CI and raw re-review remain mandatory.
