@@ -332,7 +332,8 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                     SELECT COUNT(*) FROM dbo.App03SalesStockReady sr
                     JOIN dbo.C1Command c ON c.TenantId=sr.TenantId AND c.ActorId=sr.ActorId AND c.CommandId=sr.CommandId
                         AND c.Kind='GR_A_STOCK_READY' AND c.HttpStatus=200 AND c.Code='APPLIED' AND c.ResultId=sr.Id
-                    JOIN dbo.F03Unit u ON u.TenantId=sr.TenantId AND u.SkuId=sr.SkuId AND u.UomCode=sr.BaseUom
+                    JOIN dbo.F03Unit u ON u.TenantId=sr.TenantId AND u.SkuId=sr.SkuId
+                        AND CONVERT(varbinary(48),u.UomCode)=CONVERT(varbinary(48),sr.BaseUom)
                     JOIN dbo.StockPool p ON p.TenantId=sr.TenantId AND p.StockLocationId=sr.LocationId AND p.SkuId=sr.SkuId
                     WHERE sr.TenantId='tenant-a' AND sr.Id=@Id AND sr.ReadinessId=@Ready
                         AND sr.Quantity=2.5 AND sr.CostAmount=30000 AND sr.BaseStep=0.5
