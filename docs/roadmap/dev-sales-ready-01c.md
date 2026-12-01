@@ -28,3 +28,7 @@ Hosted execution is required to verify these expectations, including real Chromi
 ### Independent review follow-up
 
 F223-01 (verification gap): the original denial probes did not isolate current C3 trip assignment from warehouse role, and raw checkpoints omitted observed denial statuses, exact opening row-count deltas and post-Resume ledger rows. Strengthen the existing scratch verifier with assignment-only revocation/restoration (new command, replay and lookup must all be 403 while warehouse role remains active; command/domain digests unchanged), cross-role/peer lookup, exact +1 opening and balance rows, browser counters/flags, and actual reopen/Resume opening and ledger witnesses. No runtime or CI policy changes. Original candidate APP-03 run `46581279193/1` provided checkpoints 19–22 and browser JUnit; core SQL failed LocalDB bootstrap before SQL tests. These are historical partial results; final-HEAD Full CI and raw re-review remain mandatory.
+
+## Proposed next DEV track — Module B
+
+See [DEV-B-SALES-READY-01](dev-b-sales-ready-01.md) for the proposed expansion of B on self-created stock and lot provenance. It is a separate contract/roadmap, not B admission by 01C or a change to the A acceptance scope.
