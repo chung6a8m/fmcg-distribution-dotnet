@@ -1207,6 +1207,291 @@ internal static class App03DevSessionEvidence
                 srRacePair.Command, srRaceReceipt.CommandId, srRacePromotion, srRaceReceived, srRaceWinner,
                 expected = expectedRace, actual = srRaceSql
             });
+            // 01C uses the separately created/promoted RACE pair; retain the original
+            // SR-01A/01B reserve, missing-opening and Resume observations unchanged.
+            Guid journeySku = srRacePair.Command.SkuId;
+            Guid journeyWarehouse = srRacePair.Command.WarehouseId;
+            Guid journeyVehicle = await db.QuerySingleAsync<Guid>("SELECT VehicleLocationId FROM dbo.Trip WHERE TenantId=@Tenant AND Id=@Trip",
+                new { Tenant, Trip = next.Id });
+            var journeyScope = new { Tenant, Warehouse = journeyWarehouse, Sku = journeySku, Vehicle = journeyVehicle };
+            const string journeyCustodySql = """
+                SELECT w.OnHandBaseQuantity AS WarehouseQuantity,w.OnHandCostAmount AS WarehouseValue,
+                    p.OnHandBaseQuantity AS Pool,p.AllocatedBaseQuantity AS Allocated,
+                    v.OnHandBaseQuantity AS VehicleQuantity,v.OnHandCostAmount AS VehicleValue,
+                    o.BaseQuantity AS OpeningQuantity,o.CostAmount AS OpeningValue,
+                    (SELECT COUNT(*) FROM dbo.F03LotOpening lo JOIN dbo.F03Lot l
+                        ON l.TenantId=lo.TenantId AND l.Id=lo.LotId WHERE l.TenantId=@Tenant AND l.SkuId=@Sku) AS LotOpenings
+                FROM dbo.PhysicalStockBalance w
+                JOIN dbo.StockPool p ON p.TenantId=w.TenantId AND p.StockLocationId=w.StockLocationId AND p.SkuId=w.SkuId
+                LEFT JOIN dbo.PhysicalStockBalance v ON v.TenantId=w.TenantId AND v.StockLocationId=@Vehicle AND v.SkuId=w.SkuId
+                LEFT JOIN dbo.PhysicalStockOpening o ON o.TenantId=w.TenantId AND o.StockLocationId=@Vehicle AND o.SkuId=w.SkuId
+                WHERE w.TenantId=@Tenant AND w.StockLocationId=@Warehouse AND w.SkuId=@Sku
+                """;
+            Task<JourneyCustody> JourneyCustodyRead() => db.QuerySingleAsync<JourneyCustody>(journeyCustodySql, journeyScope);
+            string[] journeyTables = [.. Tables, "AReservation", "StockRight", "C2CommandScope", "BQuota",
+                "F03LotHold", "F03LotLoad", "DeliveryStockIssue", "TripManifest"];
+            var journeyPeerBefore = (await DevF01Evidence.Capture(run, journeyTables)).Where(x => x.Tenant != Tenant).ToArray();
+            Guid journeyCustomer = (await Read<C1Outcome>(active, customerSave,
+                new C1CustomerInput(Guid.NewGuid(), null, null, "SR-01C-CUSTOMER", "Khách bán A tự tạo"))).Id!.Value;
+            var journeyCatalog = await Read<App03CommercialCatalog>(active, commercialApi);
+            var journeyFrom = new DateTimeOffset(journeyCatalog.AsOf, TimeSpan.Zero);
+            var journeyProposalInput = new App03CommercialProposalInput(Guid.NewGuid(), journeyCustomer, 0,
+                journeyFrom, journeyFrom.AddDays(7), "EXCLUSIVE", "0", 7, "100000", [new(journeySku, "20000", "0")], true);
+            var journeyProposal = await Read<C1Outcome>(active, commercialApi + "/propose", journeyProposalInput);
+            var journeyCheckerCatalog = await Read<App03CommercialCatalog>(active, commercialApi, token: commercialChecker);
+            var journeyProposalView = journeyCheckerCatalog.Proposals.Single(x => x.Id == journeyProposal.Id);
+            var journeyApproval = new App03CommercialApproveInput(Guid.NewGuid(), journeyProposalView.Id, journeyProposalView.Hash, true);
+            var journeyPlan = await Read<C1Outcome>(active, commercialApi + "/approve", journeyApproval, commercialChecker);
+            Ensure(journeyPlan.Code == "APPLIED" && journeyPlan.Id.HasValue, "01C explicit commercial approval missing.");
+            var journeySelection = await Read<C1Outcome>(active, C1 + "/ship-to-selections",
+                new C1SelectionInput(Guid.NewGuid(), journeyCustomer, null, null, null, registered.Address));
+            var journeyDraft = await Post(C2 + "/drafts", new C2DraftInput(Guid.NewGuid(), journeyCustomer,
+                next.Id, journeySelection.Id!.Value, [new(journeySku, 1)]));
+            Guid journeyOrder = journeyDraft.GetProperty("sourceId").GetGuid();
+            var journeyConfirm = await Post(C2 + "/confirm", new C2ConfirmInput(Guid.NewGuid(), journeyOrder));
+            var journeyConfirmed = (await Read<C2OrderView[]>(active, C2 + "/orders")).Single(x => x.Id == journeyOrder);
+            var journeyReserve = new C2ReserveInput(Guid.NewGuid(), journeyOrder, journeyConfirmed.Lines.Single().LineId!.Value,
+                journeyWarehouse, 1, journeyConfirmed.ConfirmSourceId!.Value);
+            var journeyReserved = await Read<BusinessCommandOutcome>(active, C2 + "/reserve", journeyReserve, active.ReceiverToken);
+            Ensure(journeyReserved.Status == "APPLIED" && journeyReserved.SourceId.HasValue, "01C Reserve missing.");
+            var journeyRight = (await Read<C3RightView[]>(active, C3 + $"/trips/{next.Id}/rights", token: active.ReceiverToken))
+                .Single(x => x.OrderId == journeyOrder);
+            Ensure(journeyRight.VehicleOpeningRequired == true && journeyRight.WarehouseHeld == 1,
+                "01C read must expose unopened promoted SKU only.");
+            var expectedBeforeOpen = new JourneyCustody(3, 36000, 3, 1, null, null, null, null, 0);
+            var journeyBeforeOpen = await JourneyCustodyRead();
+            Ensure(journeyBeforeOpen == expectedBeforeOpen, "01C initial physical/held balance mismatch.");
+            var journeyMissingOpening = await RequireFence(C3 + "/load",
+                new C3LoadInput(Guid.NewGuid(), next.Id, [new(journeyRight.Id, 1, 1)]), "PHYSICAL_OPENING_REQUIRED");
+            var journeyOpening = new C3OpenAVehicleInput(Guid.NewGuid(), next.Id, journeyRight.Id, true);
+            var journeyUnconfirmed = await RequireFence(C3 + "/open-a-vehicle", journeyOpening with { Confirmed = false },
+                "A_VEHICLE_CONFIRMATION_REQUIRED");
+            var journeyWrongRight = await RequireFence(C3 + "/open-a-vehicle",
+                journeyOpening with { CommandId = Guid.NewGuid(), RightId = Guid.NewGuid() }, "C3_RESERVATION_NOT_ELIGIBLE");
+            async Task<int> ExpectOpeningStatus(string path, HttpStatusCode expected, object? input, string token)
+            {
+                using var response = await Send(active, path, input, ct, token);
+                Ensure(response.StatusCode == expected,
+                    $"01C expected HTTP {(int)expected}, observed {(int)response.StatusCode}.");
+                return (int)response.StatusCode;
+            }
+            int journeyWrongRoleStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                journeyOpening with { CommandId = Guid.NewGuid() }, commercialChecker);
+            int journeyPeerStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                journeyOpening with { CommandId = Guid.NewGuid() }, active.PeerToken);
+            Ensure(await JourneyCustodyRead() == expectedBeforeOpen, "01C rejected requests changed custody.");
+            string[] openingFences = ["PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
+                "StockPool", "StockRight", "BQuota", "F03LotOpening", "F03LotHold", "F03LotLoad",
+                "LedgerEffect", "BusinessSource", "SaleDelivery", "ReceivableOpenItem"];
+            var journeyOpenBefore = await DevF01Evidence.Capture(run, openingFences);
+            string journeyBrowserFolder = Directory.CreateDirectory(Path.Combine(root, "TestResults", "app03-2", run.Id,
+                "sales-ready-01c-browser")).FullName;
+            var journeyBrowserStart = new ProcessStartInfo("node")
+            {
+                WorkingDirectory = Path.Combine(root, "web"), UseShellExecute = false, CreateNoWindow = true
+            };
+            foreach (string arg in new[] { "node_modules/@playwright/test/cli.js", "test", "--config", "playwright.app03-sales-delivery.config.ts" })
+                journeyBrowserStart.ArgumentList.Add(arg);
+            journeyBrowserStart.Environment["APP02C1_WEB_URL"] = active.WebUrl;
+            journeyBrowserStart.Environment["APP02C1_RUN_ID"] = run.Id;
+            journeyBrowserStart.Environment["APP03_RECEIVER_TOKEN"] = active.ReceiverToken;
+            journeyBrowserStart.Environment["APP03_EVIDENCE_DIR"] = journeyBrowserFolder;
+            journeyBrowserStart.Environment["APP03_01C_ORDER_ID"] = journeyOrder.ToString("D");
+            journeyBrowserStart.Environment["APP03_01C_TRIP_ID"] = next.Id.ToString("D");
+            journeyBrowserStart.Environment["APP03_01C_RIGHT_ID"] = journeyRight.Id.ToString("D");
+            using (var browser = Process.Start(journeyBrowserStart) ?? throw new InvalidOperationException("Cannot start 01C browser verification."))
+            {
+                try
+                {
+                    await browser.WaitForExitAsync(ct);
+                    Ensure(browser.ExitCode == 0, $"01C browser verification exited {browser.ExitCode}.");
+                }
+                finally
+                {
+                    if (!browser.HasExited)
+                    {
+                        browser.Kill(entireProcessTree: true);
+                        await browser.WaitForExitAsync(CancellationToken.None);
+                    }
+                }
+            }
+            var journeyBrowser = JsonSerializer.Deserialize<JsonElement>(
+                await File.ReadAllTextAsync(Path.Combine(journeyBrowserFolder, "vehicle-opening.json"), ct));
+            var journeyOriginal = journeyBrowser.GetProperty("original").Deserialize<C3OpenAVehicleInput>(
+                new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            Ensure(journeyOriginal.TripId == next.Id && journeyOriginal.RightId == journeyRight.Id && journeyOriginal.Confirmed
+                && journeyBrowser.GetProperty("posts").GetInt32() == 1
+                && journeyBrowser.GetProperty("loadPosts").GetInt32() == 0
+                && journeyBrowser.GetProperty("recovered").GetBoolean()
+                && journeyBrowser.GetProperty("offlineBlocked").GetBoolean(), "01C browser command identity/ACK witness differs.");
+            var journeyOpened = await Read<BusinessCommandOutcome>(active,
+                C3 + $"/trips/{next.Id}/commands/{journeyOriginal.CommandId}", token: active.ReceiverToken);
+            var journeyOpenReplay = await Read<BusinessCommandOutcome>(active, C3 + "/open-a-vehicle", journeyOriginal, active.ReceiverToken);
+            Ensure(journeyOpened.Status == "APPLIED" && journeyOpened.OutcomeCode == "A_VEHICLE_OPENED" && journeyOpened.Replayed
+                && journeyOpenReplay.Replayed && journeyOpenReplay.OutcomeCode == journeyOpened.OutcomeCode
+                && journeyOpened.SourceId is null && journeyOpenReplay.SourceId is null,
+                "01C durable opening lookup/replay differs.");
+            int journeyConflictStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Conflict,
+                journeyOriginal with { Confirmed = false }, active.ReceiverToken);
+            string journeyLookupPath = C3 + $"/trips/{next.Id}/commands/{journeyOriginal.CommandId}";
+            int journeyPeerLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.PeerToken);
+            int journeyWrongRoleLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, commercialChecker);
+
+            // Prove assignment authorization independently of the JWT and current SQL role.
+            // Only this verifier's nonce-owned scratch trip assignment is temporarily removed.
+            var assignmentScope = new { Tenant, Trip = next.Id, Actor = DevF05Evidence.Receiver };
+            int activeWarehouseRole = await db.ExecuteScalarAsync<int>("""
+                SELECT COUNT(*) FROM dbo.App02ActorRoleGrant
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='warehouse' AND IsActive=1
+                """, assignmentScope);
+            Ensure(activeWarehouseRole == 1, "01C assignment fence needs an independently active warehouse role.");
+            var assignmentFenceTables = new[] { "BusinessCommand", "C2CommandScope" }.Concat(openingFences).ToArray();
+            var assignmentBefore = await DevF01Evidence.Capture(run, assignmentFenceTables);
+            Ensure(await db.ExecuteAsync("""
+                DELETE dbo.C3TripWriter WHERE TenantId=@Tenant AND TripId=@Trip AND ActorId=@Actor
+                """, assignmentScope) == 1, "01C expected one current trip assignment.");
+            int unassignedNewStatus, unassignedReplayStatus, unassignedLookupStatus;
+            try
+            {
+                unassignedNewStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                    journeyOriginal with { CommandId = Guid.NewGuid() }, active.ReceiverToken);
+                unassignedReplayStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                    journeyOriginal, active.ReceiverToken);
+                unassignedLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.ReceiverToken);
+            }
+            finally
+            {
+                Ensure(await db.ExecuteAsync("""
+                    INSERT dbo.C3TripWriter(TenantId,TripId,ActorId) VALUES(@Tenant,@Trip,@Actor)
+                    """, assignmentScope) == 1, "01C could not restore the exact scratch trip assignment.");
+            }
+            var assignmentAfter = await DevF01Evidence.Capture(run, assignmentFenceTables);
+            Ensure(assignmentBefore.SequenceEqual(assignmentAfter),
+                "01C unassigned new/replay/lookup changed command or business rows.");
+            var journeyDuplicate = await RequireFence(C3 + "/open-a-vehicle", journeyOriginal with { CommandId = Guid.NewGuid() },
+                "A_VEHICLE_OPENING_NOT_ELIGIBLE");
+            var expectedOpened = expectedBeforeOpen with { VehicleQuantity = 0, VehicleValue = 0, OpeningQuantity = 0, OpeningValue = 0 };
+            var journeyAfterOpen = await JourneyCustodyRead();
+            Ensure(journeyAfterOpen == expectedOpened, "01C opening was not exactly 0/0.");
+            var journeyOpenAfter = await DevF01Evidence.Capture(run, openingFences);
+            Ensure(journeyOpenBefore.Where(x => x.Tenant != Tenant || x.Table is not ("PhysicalStockOpening" or "PhysicalStockBalance"))
+                .SequenceEqual(journeyOpenAfter.Where(x => x.Tenant != Tenant || x.Table is not ("PhysicalStockOpening" or "PhysicalStockBalance"))),
+                "01C preparation posted or changed unrelated domain rows.");
+            foreach (string table in new[] { "PhysicalStockOpening", "PhysicalStockBalance" })
+                Ensure(journeyOpenAfter.Single(x => x.Tenant == Tenant && x.Table == table).Rows ==
+                    journeyOpenBefore.Single(x => x.Tenant == Tenant && x.Table == table).Rows + 1,
+                    $"01C preparation must add exactly one {table} row.");
+            Task<JourneyOpeningRow> JourneyOpeningRead() => db.QuerySingleAsync<JourneyOpeningRow>("""
+                SELECT o.SnapshotCode,o.BaseQuantity,o.CostAmount,c.Id AS CommandRowId,c.ActorId,c.Status,c.OutcomeCode,
+                    s.LoadTripId AS TripId,s.RoleCode
+                FROM dbo.PhysicalStockOpening o
+                JOIN dbo.BusinessCommand c ON c.TenantId=o.TenantId
+                    AND o.SnapshotCode='APP03-A-VEHICLE-'+LOWER(REPLACE(CONVERT(varchar(36),c.Id),'-',''))
+                JOIN dbo.C2CommandScope s ON s.TenantId=c.TenantId AND s.CommandRowId=c.Id
+                WHERE o.TenantId=@Tenant AND o.StockLocationId=@Vehicle AND o.SkuId=@Sku
+                    AND c.CommandId=@CommandId AND s.LoadTripId=@Trip
+                """, new { Tenant, Vehicle = journeyVehicle, Sku = journeySku, CommandId = journeyOriginal.CommandId.ToString("N"), Trip = next.Id });
+            var journeyOpeningRow = await JourneyOpeningRead();
+            Ensure(journeyOpeningRow.BaseQuantity == 0 && journeyOpeningRow.CostAmount == 0
+                && journeyOpeningRow.Status == "APPLIED" && journeyOpeningRow.OutcomeCode == "A_VEHICLE_OPENED"
+                && journeyOpeningRow.RoleCode == "warehouse" && journeyOpeningRow.ActorId == DevF05Evidence.Receiver,
+                "01C immutable opening is not bound to original actor/command/scope.");
+            await SaveReceiptCheckpoint("19-01c-vehicle-opening", new { journeySku, journeyWarehouse, journeyVehicle,
+                journeyCustomer, journeyProposalInput, journeyPlan, journeyOrder, journeyConfirm, journeyReserved, journeyRight,
+                journeyBeforeOpen, expectedBeforeOpen, journeyMissingOpening, journeyUnconfirmed, journeyWrongRight,
+                journeyBrowser, journeyOriginal, journeyOpened, journeyOpenReplay, journeyDuplicate,
+                expectedOpened, journeyAfterOpen, journeyOpeningRow, journeyOpenBefore, journeyOpenAfter,
+                journeyWrongRoleStatus, journeyPeerStatus, journeyConflictStatus, journeyPeerLookupStatus, journeyWrongRoleLookupStatus,
+                activeWarehouseRole, unassignedNewStatus, unassignedReplayStatus, unassignedLookupStatus, assignmentBefore, assignmentAfter });
+
+            var journeyLoadCommand = new C3LoadInput(Guid.NewGuid(), next.Id, [new(journeyRight.Id, 1, 1)]);
+            var financialBeforeLoad = await DevF01Evidence.Capture(run, ["SaleDelivery", "ReceivableOpenItem", "BQuota"]);
+            var journeyLoaded = await Read<BusinessCommandOutcome>(active, C3 + "/load", journeyLoadCommand, active.ReceiverToken);
+            var journeyLoadReplay = await Read<BusinessCommandOutcome>(active, C3 + "/load", journeyLoadCommand, active.ReceiverToken);
+            Ensure(journeyLoaded.Status == "APPLIED" && journeyLoaded.SourceId.HasValue && journeyLoadReplay.Replayed
+                && journeyLoadReplay.SourceId == journeyLoaded.SourceId, "01C Load/replay missing.");
+            var expectedLoad = new JourneyCustody(2, 24000, 2, 0, 1, 12000, 0, 0, 0);
+            var journeyLoadActual = await JourneyCustodyRead();
+            Ensure(journeyLoadActual == expectedLoad, "01C Load changed custody/cost incorrectly.");
+            var financialAfterLoad = await DevF01Evidence.Capture(run, ["SaleDelivery", "ReceivableOpenItem", "BQuota"]);
+            Ensure(financialBeforeLoad.SequenceEqual(financialAfterLoad), "01C Load posted AR, delivery or B quota.");
+            var journeyManifest = await db.QuerySingleAsync<JourneyManifest>("""
+                SELECT m.Id AS ManifestLineId,m.LoadedBaseQuantity AS Quantity,m.LoadedCostAmount AS Cost,
+                    l.Code AS Lot,f.Quantity AS LotQuantity
+                FROM dbo.TripManifestLine m JOIN dbo.PhysicalStockMovement v ON v.TenantId=m.TenantId AND v.TripManifestLineId=m.Id
+                    AND v.BaseQuantity=m.LoadedBaseQuantity AND v.CostAmount=m.LoadedCostAmount
+                JOIN dbo.F03LotLoad f ON f.TenantId=m.TenantId AND f.ManifestLineId=m.Id
+                JOIN dbo.F03Lot l ON l.TenantId=f.TenantId AND l.Id=f.LotId
+                WHERE m.TenantId=@Tenant AND m.StockRightId=@Right AND m.LoadBusinessSourceId=@Source
+                """, new { Tenant, Right = journeyRight.Id, Source = journeyLoaded.SourceId });
+            Ensure(journeyManifest.Quantity == 1 && journeyManifest.Cost == 12000 && journeyManifest.Lot == "SR-RACE-LOT"
+                && journeyManifest.LotQuantity == 1, "01C Load lost movement/lot source.");
+            const string journeyEffectsSql = """
+                SELECT e.EffectKey,e.LedgerKind,e.QuantityDelta,e.AmountDelta
+                FROM dbo.LedgerEffect e JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                WHERE e.TenantId=@Tenant AND l.BusinessSourceId=@Source ORDER BY e.EffectKey
+                """;
+            async Task<JourneyEffect[]> JourneyEffects(Guid? id) =>
+                (await db.QueryAsync<JourneyEffect>(journeyEffectsSql, new { Tenant, Source = id })).ToArray();
+            JourneyEffect[] expectedLoadEffects = [new("PHYSICAL-IN", "PHYSICAL_STOCK", 1, 12000),
+                new("PHYSICAL-OUT", "PHYSICAL_STOCK", -1, -12000)];
+            var journeyLoadEffects = await JourneyEffects(journeyLoaded.SourceId);
+            Ensure(journeyLoadEffects.SequenceEqual(expectedLoadEffects), "01C Load ledger is not exclusively paired custody.");
+            await SaveReceiptCheckpoint("20-01c-load", new { journeyLoadCommand, journeyLoaded, journeyLoadReplay,
+                expectedLoad, journeyLoadActual, journeyManifest, expectedLoadEffects, journeyLoadEffects, financialBeforeLoad, financialAfterLoad });
+
+            var journeyDeliveryLine = (await Read<C4WorkspaceLine[]>(active, C4 + $"/trips/{next.Id}/lines"))
+                .Single(x => x.Id == journeyManifest.ManifestLineId && x.OrderId == journeyOrder);
+            var journeyDelivery = new C4DeliveryInput(Guid.NewGuid(), next.Id, journeyDeliveryLine.Id, journeyDeliveryLine.ShipToVersion, 1);
+            var journeyDelivered = await Read<BusinessCommandOutcome>(active, C4 + "/deliver", journeyDelivery);
+            var journeyDeliveryReplay = await Read<BusinessCommandOutcome>(active, C4 + "/deliver", journeyDelivery);
+            Ensure(journeyDelivered.Status == "APPLIED" && journeyDelivered.SourceId.HasValue && journeyDeliveryReplay.Replayed
+                && journeyDeliveryReplay.SourceId == journeyDelivered.SourceId, "01C delivery/replay missing.");
+            var expectedDelivery = expectedLoad with { VehicleQuantity = 0, VehicleValue = 0 };
+            var journeyFinalCustody = await JourneyCustodyRead();
+            Ensure(journeyFinalCustody == expectedDelivery, "01C Delivery failed physical conservation.");
+            const string journeyPostingSql = """
+                SELECT d.Id AS DeliveryId,d.BusinessSourceId AS SourceId,d.BaseQuantity AS Quantity,d.PayableAmount AS Payable,
+                    d.CostAmount AS Cost,a.OriginalAmount AS OriginalAr,a.OutstandingAmount AS Outstanding,
+                    d.BusinessDate,a.DueBusinessDate AS DueDate,o.Status,l.Code AS Lot,i.Quantity AS LotQuantity,f.GrossAmount
+                FROM dbo.SaleDelivery d JOIN dbo.ReceivableOpenItem a ON a.TenantId=d.TenantId AND a.SaleDeliveryId=d.Id
+                JOIN dbo.AOrder o ON o.TenantId=d.TenantId AND o.Id=d.AOrderId
+                JOIN dbo.F03LotIssue i ON i.TenantId=d.TenantId AND i.DeliveryId=d.Id
+                JOIN dbo.F03Lot l ON l.TenantId=i.TenantId AND l.Id=i.LotId
+                JOIN dbo.F04DeliveryPricing f ON f.TenantId=d.TenantId AND f.DeliveryId=d.Id
+                WHERE d.TenantId=@Tenant AND d.AOrderId=@Order AND d.CustomerId=@Customer AND d.SkuId=@Sku
+                """;
+            Task<JourneyPosting> JourneyPostingRead() => db.QuerySingleAsync<JourneyPosting>(journeyPostingSql,
+                new { Tenant, Order = journeyOrder, Customer = journeyCustomer, Sku = journeySku });
+            var journeyPosting = await JourneyPostingRead();
+            Ensure(journeyPosting.SourceId == journeyDelivered.SourceId && journeyPosting.Quantity == 1
+                && journeyPosting.Payable == 20000 && journeyPosting.Cost == 12000 && journeyPosting.OriginalAr == 20000
+                && journeyPosting.Outstanding == 20000 && journeyPosting.DueDate == journeyPosting.BusinessDate.AddDays(7)
+                && journeyPosting.Status == "FULFILLED" && journeyPosting.Lot == "SR-RACE-LOT" && journeyPosting.LotQuantity == 1
+                && journeyPosting.GrossAmount == 20000, "01C raw Delivery/AR/lot/pricing oracle differs.");
+            JourneyEffect[] expectedDeliveryEffects = [new("AR-GROSS", "AR", 0, 20000), new("COGS", "COGS", 0, 12000),
+                new("PHYSICAL-OUT", "PHYSICAL_STOCK", -1, -12000), new("RIGHT-A-USED", "RIGHT_A_CONSUMED", -1, 0)];
+            var journeyDeliveryEffects = await JourneyEffects(journeyDelivered.SourceId);
+            Ensure(journeyDeliveryEffects.SequenceEqual(expectedDeliveryEffects), "01C delivery source-ledger oracle differs.");
+            var journeyAr = (await Read<C4ArView[]>(active, C4 + $"/trips/{next.Id}/ar")).Single(x => x.SourceId == journeyDelivered.SourceId);
+            Ensure(journeyAr.Amount == 20000 && journeyAr.Outstanding == 20000 && journeyAr.Cost == 12000 &&
+                journeyAr.DueBusinessDate == journeyPosting.DueDate, "01C public AR differs from raw SQL.");
+            var journeyPeerAfter = (await DevF01Evidence.Capture(run, journeyTables)).Where(x => x.Tenant != Tenant).ToArray();
+            Ensure(journeyPeerBefore.SequenceEqual(journeyPeerAfter), "01C changed peer tenant.");
+            // Attempt a new opening with the same actual right after delivery: never reset a used vehicle.
+            var journeyReopenAfterDelivery = await RequireFence(C3 + "/open-a-vehicle", journeyOriginal with { CommandId = Guid.NewGuid() },
+                "C3_RESERVATION_NOT_ELIGIBLE");
+            var journeyAfterReopenCustody = await JourneyCustodyRead();
+            var journeyAfterReopenPosting = await JourneyPostingRead();
+            var journeyAfterReopenOpening = await JourneyOpeningRead();
+            Ensure(journeyAfterReopenCustody == expectedDelivery && journeyAfterReopenPosting == journeyPosting
+                && journeyAfterReopenOpening == journeyOpeningRow && journeyReopenAfterDelivery.SourceId is null,
+                "01C reopening attempt changed delivered facts.");
+            await SaveReceiptCheckpoint("21-01c-delivery", new { journeyDelivery, journeyDelivered, journeyDeliveryReplay,
+                expectedDelivery, journeyFinalCustody, journeyPosting, journeyAr, expectedDeliveryEffects, journeyDeliveryEffects,
+                journeyPeerBefore, journeyPeerAfter, journeyReopenAfterDelivery, journeyAfterReopenCustody, journeyAfterReopenPosting,
+                journeyAfterReopenOpening });
+
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -1274,6 +1559,22 @@ internal static class App03DevSessionEvidence
             Ensure(commercialResumed.PlanId == srPlan && commercialResumed.Hash == commercialView.Hash &&
                 commercialRecovered.Id == srPlan && commercialRecovered.Replayed, "Commercial approval did not survive Stop/Resume.");
             await SaveReceiptCheckpoint("17-commercial-resume", new { commercialResumed, commercialRecovered, runId = run.Id });
+            var journeyResumedCustody = await JourneyCustodyRead();
+            var journeyResumedPosting = await JourneyPostingRead();
+            var journeyResumedOpening = await JourneyOpeningRead();
+            var journeyResumedLoadEffects = await JourneyEffects(journeyLoaded.SourceId);
+            var journeyResumedDeliveryEffects = await JourneyEffects(journeyDelivered.SourceId);
+            Ensure(journeyResumedCustody == expectedDelivery && journeyResumedPosting == journeyPosting
+                && journeyResumedOpening == journeyOpeningRow
+                && journeyResumedLoadEffects.SequenceEqual(expectedLoadEffects)
+                && journeyResumedDeliveryEffects.SequenceEqual(expectedDeliveryEffects),
+                "01C opening, delivery, custody, AR or ledger changed after Stop/Resume.");
+            int openingReplayDeniedAfterRevocation = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
+                journeyOriginal, active.ReceiverToken);
+            int openingLookupDeniedAfterRevocation = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.ReceiverToken);
+            await SaveReceiptCheckpoint("22-01c-resume", new { journeyResumedCustody, journeyResumedPosting, journeyResumedOpening,
+                journeyResumedLoadEffects, journeyResumedDeliveryEffects,
+                openingReplayDeniedAfterRevocation, openingLookupDeniedAfterRevocation, runId = run.Id });
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
                 warehouseScope, cancellationToken: ct)) == (expectedWarehouse with { CanEdit = false }),
                 "Denied warehouse command changed the master or reopened editing.");
@@ -1668,6 +1969,15 @@ internal static class App03DevSessionEvidence
     private sealed record DayBalance(int Trips, decimal Main, decimal MainCost, decimal Ar, int Deliveries);
     private sealed record IdView(Guid Id);
     private sealed record DeliveryLine(Guid Id, int ShipToVersion);
+    private sealed record JourneyCustody(decimal WarehouseQuantity, decimal WarehouseValue, decimal Pool, decimal Allocated,
+        decimal? VehicleQuantity, decimal? VehicleValue, decimal? OpeningQuantity, decimal? OpeningValue, int LotOpenings);
+    private sealed record JourneyOpeningRow(string SnapshotCode, decimal BaseQuantity, decimal CostAmount, Guid CommandRowId,
+        string ActorId, string Status, string OutcomeCode, Guid TripId, string RoleCode);
+    private sealed record JourneyManifest(Guid ManifestLineId, decimal Quantity, decimal Cost, string Lot, decimal LotQuantity);
+    private sealed record JourneyEffect(string EffectKey, string LedgerKind, decimal QuantityDelta, decimal AmountDelta);
+    private sealed record JourneyPosting(Guid DeliveryId, Guid SourceId, decimal Quantity, decimal Payable, decimal Cost,
+        decimal OriginalAr, decimal Outstanding, DateTime BusinessDate, DateTime DueDate, string Status, string Lot,
+        decimal LotQuantity, long GrossAmount);
     private sealed record SalesLotProof(string Code, DateTime ExpiresOn, decimal Quantity);
     private sealed record SalesStockProof(decimal Quantity, decimal Value, decimal Pool, decimal Allocated,
         decimal OpeningQuantity, decimal OpeningValue, bool SkuActive, bool WarehouseActive, decimal Factor, decimal Step,

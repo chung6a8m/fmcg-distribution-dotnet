@@ -25,6 +25,8 @@ public sealed record C3RightView(Guid Id, Guid? OrderId, Guid WarehouseId, strin
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)]
     public decimal? EligibleWarehouseHeld { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? VehicleOpeningRequired { get; init; }
 }
 
 public sealed partial class App01a2CommandService

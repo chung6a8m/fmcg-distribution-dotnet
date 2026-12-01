@@ -8,10 +8,12 @@ const ordersApi = '/api/synthetic/app02c2'
 type Trip = { id: string; code: string }
 type Right = { id: string; orderId: string; warehouseId: string; warehouseCode: string; skuCode: string;
   baseUom: string; granted: string; loaded: string; warehouseHeld: string; originTrip?: string
+  vehicleOpeningRequired?: boolean
   lots?: { code: string; expiresOn: string; quantity: string }[]; eligibleWarehouseHeld?: string }
 type LoadLine = { rightId: string; expectedWarehouseHeld: string; quantity: string }
-type Command = { commandId: string; tripId: string; lines: LoadLine[] }
-type Outcome = { status: string; reasonCode: string | null; sourceId: string | null }
+type Command = { commandId: string; tripId: string; lines: LoadLine[] } |
+  { commandId: string; tripId: string; rightId: string; confirmed: true }
+type Outcome = { status: string; outcomeCode?: string; reasonCode: string | null; sourceId: string | null }
 const rejections: Record<string, string> = {
   F03_LOT_STOCK_INSUFFICIENT: 'Số lượng lô đủ điều kiện không đủ. Tải lại chuyến trước khi nạp.',
   C3_STALE_WAREHOUSE_HELD: 'Số lượng giữ tại kho đã thay đổi. Hãy kiểm tra dữ liệu mới trước khi nạp.',
@@ -19,6 +21,8 @@ const rejections: Record<string, string> = {
   C3_WAREHOUSE_STOCK_INSUFFICIENT: 'Kho không đủ lượng hàng đã giữ để nạp.',
   C3_WAREHOUSE_COUNTER_MISMATCH: 'Số dư giữ hàng và tồn vật lý của kho chưa khớp.',
   PHYSICAL_OPENING_REQUIRED: 'Kho hoặc xe chưa có số dư mở đầu cho SKU này.',
+  A_VEHICLE_CONFIRMATION_REQUIRED: 'Cần xác nhận xe chưa có tồn SKU này.',
+  A_VEHICLE_OPENING_NOT_ELIGIBLE: 'Không còn đủ điều kiện chuẩn bị tồn xe. Tải lại chuyến.',
   TRIP_NOT_PREPARED: 'Chuyến không còn ở trạng thái chuẩn bị.',
 }
 
@@ -36,7 +40,10 @@ function restore(identity: Identity): Command | null {
     if (!raw) return null
     const command = JSON.parse(raw) as Command
     const guid = /^[a-f0-9-]{36}$/
-    return guid.test(command.commandId) && guid.test(command.tripId) && Array.isArray(command.lines) ? command : null
+    if (!guid.test(command.commandId) || !guid.test(command.tripId)) return null
+    return 'rightId' in command
+      ? guid.test(command.rightId) && command.confirmed === true ? command : null
+      : Array.isArray(command.lines) ? command : null
   } catch { /* Unreadable saved requests are ignored. */ }
   return null
 }
@@ -61,6 +68,7 @@ export function LoadWorkspace({ workspaceToken, startTrip, onTripChange, startOr
   const [notice, setNotice] = useState('')
   const [source, setSource] = useState<{ id: string; order: string } | null>(null)
   const [formVersion, setFormVersion] = useState(0)
+  const [openingRight, setOpeningRight] = useState('')
   const [busy, setBusy] = useState(false)
   const [offline, setOffline] = useState(!navigator.onLine)
   const active = useRef(false)
@@ -87,6 +95,7 @@ export function LoadWorkspace({ workspaceToken, startTrip, onTripChange, startOr
 
   async function refresh(token: string, tripId: string, warehouseId = '', orderId = '') {
     setRights([])
+    setOpeningRight('')
     setTrip(tripId)
     setWarehouse('')
     setOrder(orderId)
@@ -128,6 +137,7 @@ export function LoadWorkspace({ workspaceToken, startTrip, onTripChange, startOr
   async function resolve(command: Command, lookup: boolean) {
     if (!session) return
     const { token, identity } = session
+    const opening = 'rightId' in command
     await work(async () => {
       if (!lookup) {
         rememberPending(pendingKey(identity), command)
@@ -138,9 +148,9 @@ export function LoadWorkspace({ workspaceToken, startTrip, onTripChange, startOr
         setSource(null)
         const response = lookup
           ? await requestSalesApi(api, token, `/trips/${command.tripId}/commands/${command.commandId}`)
-          : await requestSalesApi(api, token, '/load', JSON.stringify(command))
+          : await requestSalesApi(api, token, opening ? '/open-a-vehicle' : '/load', JSON.stringify(command))
         if (lookup && response.status === 404) {
-          setNotice('Chưa tìm thấy kết quả. Có thể gửi lại đúng đợt nạp này.')
+          setNotice(opening ? 'Chưa tìm thấy kết quả. Có thể gửi lại đúng yêu cầu chuẩn bị xe.' : 'Chưa tìm thấy kết quả. Có thể gửi lại đúng đợt nạp này.')
           return
         }
         if (![200, 400, 409, 422].includes(response.status)) throw new HttpError(response.status)
@@ -149,19 +159,21 @@ export function LoadWorkspace({ workspaceToken, startTrip, onTripChange, startOr
           setNotice('Mã yêu cầu đã được dùng cho nội dung khác. Hãy tra cứu kết quả nạp.')
           return
         }
-        if (outcome.status === 'APPLIED' && outcome.sourceId) {
+        if (!opening && 'lines' in command && outcome.status === 'APPLIED' && outcome.sourceId) {
           const matches = command.tripId === trip && rights.some(right => right.orderId === order
             && command.lines.some(line => line.rightId === right.id))
           setSource({ id: outcome.sourceId, order: matches ? order : '' })
         }
-        message = outcome.status === 'APPLIED' && outcome.sourceId ? 'Đã nạp hàng lên xe.'
+        message = opening && outcome.status === 'APPLIED' && outcome.outcomeCode === 'A_VEHICLE_OPENED'
+          ? 'Đã chuẩn bị tồn xe 0/0; chưa nạp hàng.'
+          : !opening && outcome.status === 'APPLIED' && outcome.sourceId ? 'Đã nạp hàng lên xe.'
           : outcome.status === 'REJECTED' ? rejections[outcome.reasonCode ?? ''] ?? 'Đợt nạp bị từ chối.'
             : ''
         if (!message) throw new Error('Missing command outcome')
       } catch (error) {
         setNotice(error instanceof HttpError && [401, 403].includes(error.status)
           ? 'Phiên hoặc quyền hiện hành không cho phép kiểm tra đợt nạp.'
-          : 'Chưa rõ kết quả. Hãy tra cứu trước khi lập đợt nạp mới.')
+          : opening ? 'Chưa rõ kết quả chuẩn bị xe. Hãy tra cứu yêu cầu gốc.' : 'Chưa rõ kết quả. Hãy tra cứu trước khi lập đợt nạp mới.')
         return
       }
       setPending(null)
@@ -175,8 +187,9 @@ export function LoadWorkspace({ workspaceToken, startTrip, onTripChange, startOr
   const scoped = order ? rights.filter(r => r.orderId === order) : rights
   const warehouseOptions = [...new Map(scoped.map(r => [r.warehouseId, r.warehouseCode]))]
   const shown = scoped.filter(r => r.warehouseId === warehouse)
-  const canRecoverHere = pending && (!order || (pending.tripId === trip && pending.lines.length > 0
-    && pending.lines.every(line => scoped.some(right => right.id === line?.rightId))))
+  const canRecoverHere = pending && (!order || (pending.tripId === trip &&
+    ('rightId' in pending ? scoped.some(right => right.id === pending.rightId)
+      : pending.lines.length > 0 && pending.lines.every(line => scoped.some(right => right.id === line?.rightId)))))
   const off = busy || offline
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -269,18 +282,29 @@ export function LoadWorkspace({ workspaceToken, startTrip, onTripChange, startOr
               </ul>
             </div>}
             {r.lots?.length === 0 && displayQuantity(r.warehouseHeld) !== '0' && <p>Không có lô đủ điều kiện nạp.</p>}
-            {displayQuantity(r.eligibleWarehouseHeld ?? r.warehouseHeld) !== '0' && <Field name={r.id} label={`Số lượng nạp dòng ${i + 1}`} type="number"
+            {r.vehicleOpeningRequired && <div className="c1-fields">
+              <p>SKU này chưa có số dư mở đầu trên xe của chuyến. Chuẩn bị 0/0 không nạp hàng, không tạo doanh thu/công nợ.</p>
+              <label><input type="checkbox" checked={openingRight === r.id} disabled={off || !!pending}
+                onChange={event => setOpeningRight(event.target.checked ? r.id : '')} />
+                Xác nhận xe không có tồn đầu SKU này</label>
+              <Button type="button" disabled={off || !!pending || openingRight !== r.id}
+                onClick={() => void resolve({ commandId: crypto.randomUUID(), tripId: trip, rightId: r.id, confirmed: true }, false)}>
+                Chuẩn bị tồn xe 0/0
+              </Button>
+            </div>}
+            {!r.vehicleOpeningRequired && displayQuantity(r.eligibleWarehouseHeld ?? r.warehouseHeld) !== '0' && <Field name={r.id} label={`Số lượng nạp dòng ${i + 1}`} type="number"
               min="0.001" max={r.eligibleWarehouseHeld ?? r.warehouseHeld} step="0.001" disabled={off || !!pending} />}
           </fieldset>)}
-          <Button type="submit" variant="primary" disabled={off || !!pending || !shown.some(r => displayQuantity(r.eligibleWarehouseHeld ?? r.warehouseHeld) !== '0')}>
+          <Button type="submit" variant="primary" disabled={off || !!pending || !shown.some(r => !r.vehicleOpeningRequired && displayQuantity(r.eligibleWarehouseHeld ?? r.warehouseHeld) !== '0')}>
             Nạp hàng
           </Button>
         </form>}
       </>}
       {pending && (canRecoverHere ? <>
         <p className="c3-source">Chuyến của lệnh nạp {trips.find(item => item.id === pending.tripId)?.code ?? pending.tripId}</p>
+        {'rightId' in pending && <p className="c3-source">Mã yêu cầu chuẩn bị xe {pending.commandId}</p>}
         <div className="button-row">
-          <Button disabled={off} onClick={() => { void resolve(pending, true) }}>Tra cứu kết quả nạp</Button>
+          <Button disabled={off} onClick={() => { void resolve(pending, true) }}>{'rightId' in pending ? 'Tra cứu kết quả chuẩn bị xe' : 'Tra cứu kết quả nạp'}</Button>
           <Button disabled={off} onClick={() => { void resolve(pending, false) }}>Gửi lại cùng yêu cầu</Button>
         </div>
       </> : <a className="page-link" href={'/work/load?trip=' + pending.tripId}>Mở chuyến của lệnh nạp đang chờ</a>)}

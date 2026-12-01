@@ -41,6 +41,9 @@ public sealed partial class App01a2CommandService
             if (!IsPreparedTrip(tripScope) || await HasLegacyManifest(db, tx, tenant, trip, ct)) return [];
             var rights = (await EligibleC3Rights(db, tx, tenant, [trip], null, ct, connections.UsesApp05Successor)).ToArray();
             if (connections.UsesDevF03) rights = await WithEligibleC3Lots(db, tx, tenant, rights, ct);
+            if (connections.UsesApp03BusinessDay && tripScope!.BusinessDate.Date ==
+                await db.ExecuteScalarAsync<DateTime>(Sql($"SELECT {App03FieldB.BusinessDate}", null, tx, ct)))
+                rights = await WithAOpeningAvailability(db, tx, tenant, tripScope.VehicleLocationId!.Value, rights, ct);
             if (!connections.UsesApp05Successor) return rights;
             var pending = await PendingHeldExecution(db, tx, tenant, trip, null, ct);
             var held = new List<C3RightView>();
