@@ -62,6 +62,7 @@ public sealed partial class App01a2CommandService
                 WHERE l.TenantId=@Tenant AND l.Kind='WAREHOUSE' AND l.IsActive=1
                     AND (@Settlement=0 OR EXISTS (SELECT 1 FROM dbo.StockPool p
                         WHERE p.TenantId=l.TenantId AND p.StockLocationId=l.Id))
+                    {C2SaleWarehouseFilter}
                 ORDER BY l.Code;
                 """, new { Tenant = tenant, CurrentDayOnly = connections.UsesApp03BusinessDay, Settlement = connections.UsesApp03Settlement }, tx, ct));
             var customers = (await grid.ReadAsync<C2Option>()).AsList();
@@ -69,11 +70,11 @@ public sealed partial class App01a2CommandService
             var skus = (await grid.ReadAsync<C2Option>()).AsList();
             var warehouses = (await grid.ReadAsync<C2Option>()).AsList();
             var units = connections.UsesDevF03
-                ? (await db.QueryAsync<F03UnitView>(Sql("""
+                ? (await db.QueryAsync<F03UnitView>(Sql($"""
                     SELECT u.SkuId,u.UomCode,u.Factor,u.Step FROM dbo.F03Unit u
-                    JOIN dbo.Sku s ON s.TenantId=u.TenantId AND s.Id=u.SkuId AND s.IsActive=1
-                    WHERE u.TenantId=@Tenant
-                    ORDER BY u.SkuId, CASE WHEN u.UomCode COLLATE DATABASE_DEFAULT=s.BaseUom THEN 0 ELSE 1 END,u.UomCode
+                    JOIN dbo.Sku k ON k.TenantId=u.TenantId AND k.Id=u.SkuId AND k.IsActive=1
+                    WHERE u.TenantId=@Tenant {C2ReadySkuFilter}
+                    ORDER BY u.SkuId, CASE WHEN u.UomCode COLLATE DATABASE_DEFAULT=k.BaseUom THEN 0 ELSE 1 END,u.UomCode
                     """, new { Tenant = tenant }, tx, ct))).AsList()
                 : null;
             return new C2Catalog(customers, trips, skus, warehouses, units);

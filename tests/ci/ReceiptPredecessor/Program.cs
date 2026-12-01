@@ -11,24 +11,27 @@ using Microsoft.Data.SqlClient;
 
 if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true")
     throw new PlatformNotSupportedException("The predecessor proof is hosted Windows scratch CI only.");
-if (args is not [var mode, var root, var source, var runId, var folder] ||
-    mode is not ("prepare" or "upgrade") || !Guid.TryParseExact(runId, "N", out var nonce) || nonce.ToString("N") != runId)
-    throw new ArgumentException("Expected prepare/upgrade, checkout, source SHA, new scratch RunId, evidence folder.");
-await new ReceiptUpgradeHarness(root, source, runId, folder).Run(mode);
+if (args is not [var mode, var root, var source, var runId, var folder, var priorSource] ||
+    mode is not ("prepare" or "upgrade") ||
+    priorSource is not ("f9ee98ba6131096ffa23c196511e5fbd8694654a" or "2af0a91984d7d6420de43dc8df95b948d428dab6") ||
+    !Guid.TryParseExact(runId, "N", out var nonce) || nonce.ToString("N") != runId)
+    throw new ArgumentException("Expected prepare/upgrade, checkout, source SHA, new scratch RunId, evidence folder, pinned predecessor SHA.");
+await new ReceiptUpgradeHarness(root, source, runId, folder, priorSource).Run(mode);
 
 [SupportedOSPlatform("windows")]
-internal sealed class ReceiptUpgradeHarness(string root, string source, string runId, string folder)
+internal sealed class ReceiptUpgradeHarness(string root, string source, string runId, string folder, string PriorSha)
 {
-    private const string PriorSha = "f9ee98ba6131096ffa23c196511e5fbd8694654a";
+    private bool Is01B => PriorSha == "2af0a91984d7d6420de43dc8df95b948d428dab6";
     private const string Goods = "/api/synthetic/app03/goods-receipts";
     private const string Skus = "/api/synthetic/app03/skus";
     private const string Customers = "/api/synthetic/app02c1/customers";
     private const string Warehouses = "/api/synthetic/app03/warehouses";
     private static readonly string[] Tenants = ["tenant-a", "tenant-b"];
-    private static readonly string[] Preserved = ["Sku", "Customer", "StockLocation", "C1Command", "PhysicalStockOpening",
+    private static readonly string[] PreservedBase = ["Sku", "Customer", "StockLocation", "C1Command", "PhysicalStockOpening",
         "PhysicalStockBalance", "F03Lot", "F03LotOpening", "F03Unit", "StockPool", "StockRight", "BQuota",
         "App03GoodsReceipt", "App03GoodsReceiptLine", "BusinessSource", "BusinessSourceLine",
         "BusinessCommand", "LedgerEffect", "ReceivableOpenItem", "SaleDelivery"];
+    private string[] Preserved => Is01B ? [.. PreservedBase, "App03ReceiptReadiness"] : PreservedBase;
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly Assembly demo = Assembly.Load("FmcgDms.Demo");
     private Func<object, Task>? observer;
@@ -95,12 +98,31 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                     Decimal(line, "currentQuantity") == Decimal(oldPair, "quantity") + 1 &&
                     Decimal(line, "currentValue") == Decimal(oldPair, "value") + 10000,
                     "Predecessor 01A receipt Q/V differs.");
+                JsonElement? receiveOnly = null;
+                if (Is01B)
+                {
+                    // This API call is served by the separately built 01B predecessor,
+                    // not the current assembly or a synthetic schema downgrade.
+                    var readyCommand = new { commandId = Guid.NewGuid(), warehouseId = Id(warehouse),
+                        warehouseVersion = oldWarehouse.GetProperty("version").GetString(),
+                        skuId = Id(sku), baseUom = "Chai", step = "0.5", confirmedEmpty = true };
+                    var ready = await Http(host, Goods + "/readiness", readyCommand, warehouse: true);
+                    Applied(ready, false);
+                    var inbound = new App03ReceiptInput(Guid.NewGuid(), Id(warehouse), "GR-UPGRADE-01B", "", true,
+                        [new(Id(sku), "2.5", "GR-UPGRADE-LOT-B", "2026-11-30", "12000")]);
+                    var inboundPosted = await Http(host, Goods + "/post", inbound, warehouse: true);
+                    Applied(inboundPosted, false);
+                    var state = await PairState(Id(warehouse), Id(sku));
+                    Require(state == new StockProof(Id(ready), 0, 0, 2.5m, 30000m, 0, 0, 0, 0, 0, 1, 2.5m),
+                        "Real 01B predecessor did not preserve receive-only custody.");
+                    receiveOnly = JsonSerializer.SerializeToElement(new { readyCommand, ready, inbound, posted = inboundPosted, state }, Web);
+                }
                 prior = JsonSerializer.SerializeToElement(new { skuCommand, customerCommand, warehouseCommand,
-                    sku, customer, warehouse, oldWarehouse, receipt, posted, detail, oldPair }, Web);
+                    sku, customer, warehouse, oldWarehouse, receipt, posted, detail, oldPair, receiveOnly }, Web);
             });
             var versions = await Versions();
-            Require(versions.All(v => v.Contains(202611300001L) && !v.Contains(202611300002L)),
-                "Predecessor did not run with 01A-only schema in both tenants.");
+            Require(versions.All(v => v.Contains(202611300001L) && v.Contains(202611300002L) == Is01B && !v.Contains(202611300003L)),
+                "Predecessor migration profile differs from the pinned 01A/01B binary in both tenants.");
             await Save("predecessor.json", new { status = "PREDECESSOR_STOPPED", source, runId, demoHash, apiHash,
                 versions, prior, manifest = await Manifest(), digest = await Capture(), workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
                 workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") });
@@ -130,8 +152,9 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                 new Uri(Property<string>(host, "WebUrl")).Port == priorManifest.GetProperty("WebPort").GetInt32(),
                 "Resume changed the predecessor web origin.");
             var afterVersions = await Versions();
-            Require(beforeVersions.Zip(afterVersions).All(pair => pair.First.Append(202611300002L).Order().SequenceEqual(pair.Second)),
-                "Upgrade did not add exactly 01B in both tenants.");
+            long[] added = Is01B ? [202611300003L] : [202611300002L, 202611300003L];
+            Require(beforeVersions.Zip(afterVersions).All(pair => pair.First.Concat(added).Order().SequenceEqual(pair.Second)),
+                "Upgrade did not add exactly the expected receipt sidecars in both tenants.");
             Require(JsonElement.DeepEquals(oldDigest, await Capture()), "Resume changed historical rows or reseeded masters.");
             foreach (var (path, command, result, warehouse) in new[]
             {
@@ -148,6 +171,35 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
             var priorDetail = await Http(host, Goods + "/" + Id(old.GetProperty("posted")), warehouse: true);
             Require(JsonElement.DeepEquals(old.GetProperty("detail"), priorDetail), "01A receipt detail changed on upgrade.");
             Require(JsonElement.DeepEquals(oldDigest, await Capture()), "Replay changed predecessor rows.");
+            if (Is01B)
+            {
+                var priorPair = old.GetProperty("receiveOnly");
+                var readyReplay = await Http(host, Goods + "/readiness", priorPair.GetProperty("readyCommand"), warehouse: true);
+                var inboundReplay = await Http(host, Goods + "/post", priorPair.GetProperty("inbound"), warehouse: true);
+                Applied(readyReplay, true); Applied(inboundReplay, true);
+                Require(Id(readyReplay) == Id(priorPair.GetProperty("ready")) &&
+                    Id(inboundReplay) == Id(priorPair.GetProperty("posted")), "01B source replay changed identity.");
+                var unchanged = await PairState(warehouseId, skuId);
+                Require(JsonElement.DeepEquals(priorPair.GetProperty("state"), JsonSerializer.SerializeToElement(unchanged, Web)),
+                    "01B receipt or opening changed on real predecessor upgrade.");
+                var precheck = (await Http(host, Goods + "/sales-readiness", warehouse: true)).GetProperty("pairs")
+                    .EnumerateArray().Single(p => p.GetProperty("readinessId").GetGuid() == unchanged.Id);
+                Require(precheck.GetProperty("status").GetString() == "PRECHECK_PASSED" &&
+                    precheck.GetProperty("transitionId").ValueKind == JsonValueKind.Null &&
+                    Decimal(precheck, "quantity") == 2.5m && Decimal(precheck, "value") == 30000m,
+                    "Upgraded 01B pair is not correctly eligible for explicit A preparation.");
+                foreach (string tenant in Tenants)
+                {
+                    await using var db = await Open(tenant);
+                    Require(await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.App03SalesStockReady") == 0,
+                        "Upgrade automatically promoted a receipt-only pair.");
+                }
+                Require(JsonElement.DeepEquals(oldDigest, await Capture()), "01B upgrade or replay changed historical rows.");
+                proof = JsonSerializer.SerializeToElement(new { manifest, afterVersions, readyCommand = priorPair.GetProperty("readyCommand"),
+                    ready = readyReplay, inbound = priorPair.GetProperty("inbound"), posted = inboundReplay, state = unchanged,
+                    priorDetail, precheck }, Web);
+                return;
+            }
             var readyCommand = new { commandId = Guid.NewGuid(), warehouseId,
                 warehouseVersion = old.GetProperty("oldWarehouse").GetProperty("version").GetString(),
                 skuId, baseUom = "Chai", step = "0.5", confirmedEmpty = true };
@@ -181,11 +233,208 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
                 "01B SQL facts changed after Resume.");
         });
         Require(JsonElement.DeepEquals(stoppedDigest, await Capture()), "Second Resume changed preserved rows.");
+        JsonElement? negativeMatrix = null;
+        if (Is01B)
+            await Session("Resume", async host => { negativeMatrix = await SalesReadinessNegatives(host); });
         await Save("upgrade-result.json", new { status = "UPGRADE_VERIFIED", source, priorSource = PriorSha, runId, demoHash, apiHash,
-            beforeVersions, proof, oldDigest, stoppedDigest, workflowSha = Environment.GetEnvironmentVariable("GITHUB_SHA"),
+            beforeVersions, proof, oldDigest, stoppedDigest, negativeMatrix, workflowSha = Environment.GetEnvironmentVariable("GITHUB_SHA"),
             sourceHeadSha = Environment.GetEnvironmentVariable("APP03_GR_SOURCE_HEAD_SHA"),
             workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") });
+    }
+
+    // SR-02: deliberately inconsistent facts only in the separate hosted,
+    // nonce-owned 01B upgrade scratch, after its preservation proof is complete.
+    // Never disable constraints/triggers, update immutable source rows or target
+    // the normal APP-03 journey. Each case creates its own independent pair.
+    private sealed record NegativePair(Guid Readiness, Guid Warehouse, Guid Sku, Guid Receipt);
+
+    private async Task<JsonElement> SalesReadinessNegatives(object host)
+    {
+        const string tenant = "tenant-a";
+        const string endpoint = Goods + "/sales-readiness";
+        var cases = new List<object>();
+        async Task<NegativePair> NewPair(string suffix, Guid? sharedWarehouse = null)
+        {
+            var sku = await Http(host, Skus + "/create",
+                new App03SkuCreate(Guid.NewGuid(), "SR-NEG-" + suffix, "SR negative " + suffix, "EA"));
+            Applied(sku, false);
+            Guid warehouse;
+            if (sharedWarehouse.HasValue) warehouse = sharedWarehouse.Value;
+            else
+            {
+                var saved = await Http(host, Warehouses + "/save",
+                    new App03WarehouseSave(Guid.NewGuid(), null, null, "SR-NEG-" + suffix), warehouse: true);
+                Applied(saved, false);
+                warehouse = Id(saved);
+            }
+            var master = (await Http(host, Warehouses, warehouse: true)).EnumerateArray().Single(v => Id(v) == warehouse);
+            var ready = await Http(host, Goods + "/readiness", new
+            {
+                commandId = Guid.NewGuid(), warehouseId = warehouse, warehouseVersion = master.GetProperty("version").GetString(),
+                skuId = Id(sku), baseUom = "EA", step = "1", confirmedEmpty = true
+            }, warehouse: true);
+            Applied(ready, false);
+            var receipt = await Http(host, Goods + "/post",
+                new App03ReceiptInput(Guid.NewGuid(), warehouse, "SR-NEG-" + suffix, "", true,
+                    [new(Id(sku), "2", "SR-NEG-" + suffix, "2026-11-30", "10000")]), warehouse: true);
+            Applied(receipt, false);
+            return new(Id(ready), warehouse, Id(sku), Id(receipt));
+        }
+
+        async Task<JsonElement> ReadPair(NegativePair pair) =>
+            (await Http(host, endpoint, warehouse: true)).GetProperty("pairs").EnumerateArray()
+                .Single(v => v.GetProperty("readinessId").GetGuid() == pair.Readiness);
+
+        foreach (var (name, expectedReason) in new[]
+        {
+            ("VERSION", "RECEIVE_PAIR_INVALID"), ("VALUE", "Q_V_MISMATCH"),
+            ("LOT", "LOT_MISMATCH"), ("EXTRA", "LEDGER_MISMATCH"),
+            ("STEP", "PROFILE_MISMATCH"), ("EXPIRED", "EXPIRED_LOT"),
+            ("MULTI", "PAIR_NOT_ISOLATED")
+        })
+        {
+            var pair = await NewPair(name);
+            var valid = await ReadPair(pair);
+            Require(valid.GetProperty("status").GetString() == "PRECHECK_PASSED", "Negative control was not initially valid: " + name);
+            if (name == "MULTI") await NewPair("MULTI-OTHER", pair.Warehouse);
+            else
+            {
+                // Open() verifies instance, scratch database, tenant marker and nonce.
+                await using var db = await Open(tenant);
+                await db.OpenAsync();
+                await using var tx = (SqlTransaction)await db.BeginTransactionAsync();
+                var args = new { Tenant = tenant, Location = pair.Warehouse, pair.Sku, Source = pair.Receipt,
+                    Lot = Guid.NewGuid(), Line = Guid.NewGuid(), Effect = Guid.NewGuid(),
+                    LotCode = "SR-NEG-INJECT-" + name, Expiry = name == "EXPIRED" ? new DateTime(2000, 1, 1) : new DateTime(2026, 11, 30),
+                    Step = name == "STEP" ? 2m : 1m };
+                if (name == "VERSION")
+                    Require(await db.ExecuteAsync("""
+                        UPDATE dbo.StockLocation SET Code=Code WHERE TenantId=@Tenant AND Id=@Location
+                        """, args, tx) == 1, "Version tamper target missing.");
+                else if (name == "VALUE")
+                    Require(await db.ExecuteAsync("""
+                        UPDATE dbo.PhysicalStockBalance SET OnHandCostAmount=OnHandCostAmount+1
+                        WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku
+                        """, args, tx) == 1, "Balance tamper target missing.");
+                else if (name == "LOT")
+                    Require(await db.ExecuteAsync("""
+                        INSERT dbo.F03LotOpening(TenantId,LotId,LocationId,Quantity)
+                        SELECT TenantId,LotId,LocationId,1 FROM dbo.App03GoodsReceiptLine
+                        WHERE TenantId=@Tenant AND SourceId=@Source AND LocationId=@Location AND SkuId=@Sku
+                        """, args, tx) == 1, "Lot tamper target missing.");
+                else
+                {
+                    // Use matching source-line FKs and an extra receipt-in effect.
+                    // EXTRA has an effect without a corresponding inbound line.
+                    // STEP/EXPIRED balance the extra fact exactly so the intended
+                    // profile or expiry predicate, not merely Q/V, must deny it.
+                    await db.ExecuteAsync("""
+                        INSERT dbo.BusinessSourceLine(Id,TenantId,BusinessSourceId,LineNumber,SkuId,BaseQuantity,Amount)
+                        VALUES(@Line,@Tenant,@Source,2,@Sku,1,10000);
+                        INSERT dbo.LedgerEffect(Id,TenantId,BusinessSourceLineId,EffectKey,LedgerKind,CustomerId,SkuId,StockLocationId,QuantityDelta,AmountDelta)
+                        VALUES(@Effect,@Tenant,@Line,'RECEIPT-IN','PHYSICAL_STOCK',NULL,@Sku,@Location,1,10000);
+                        """, args, tx);
+                    if (name != "EXTRA")
+                        await db.ExecuteAsync("""
+                            INSERT dbo.F03Lot(TenantId,Id,SkuId,Code,ExpiresOn) VALUES(@Tenant,@Lot,@Sku,@LotCode,@Expiry);
+                            INSERT dbo.App03GoodsReceiptLine(TenantId,SourceId,SourceLineId,LineNumber,SkuId,LocationId,LotId,BaseUom,BaseStep,Quantity,UnitCost,Amount)
+                            VALUES(@Tenant,@Source,@Line,2,@Sku,@Location,@Lot,'EA',@Step,1,10000,10000);
+                            UPDATE dbo.PhysicalStockBalance SET OnHandBaseQuantity=OnHandBaseQuantity+1,OnHandCostAmount=OnHandCostAmount+10000
+                            WHERE TenantId=@Tenant AND StockLocationId=@Location AND SkuId=@Sku;
+                            IF @@ROWCOUNT<>1 THROW 51297, 'SR negative balance target missing.', 1;
+                            """, args, tx);
+                }
+                await tx.CommitAsync();
+            }
+
+            var before = await Capture(includeSalesReadiness: true);
+            var row = await ReadPair(pair);
+            Require(row.GetProperty("status").GetString() == "BLOCKED" &&
+                row.GetProperty("reasons").EnumerateArray().Any(r => r.GetString() == expectedReason) &&
+                row.GetProperty("transitionId").ValueKind == JsonValueKind.Null, "SR-02 expected reason missing: " + name);
+            Require(JsonElement.DeepEquals(before, await Capture(includeSalesReadiness: true)), "Negative precheck mutated SQL: " + name);
+            Guid commandId = Guid.NewGuid();
+            var command = new { commandId, readinessId = pair.Readiness, warehouseId = pair.Warehouse, skuId = pair.Sku,
+                warehouseVersion = row.GetProperty("warehouseVersion").GetString(),
+                expectedQuantity = row.GetProperty("quantity").GetString(), expectedValue = row.GetProperty("value").GetString(),
+                confirmed = true };
+            var outcome = await Http(host, endpoint, command, warehouse: true, expectedStatus: 409);
+            Require(outcome.GetProperty("httpStatus").GetInt32() == 409 &&
+                outcome.GetProperty("code").GetString() == "SALES_READY_BLOCKED" &&
+                outcome.GetProperty("id").ValueKind == JsonValueKind.Null, "SR-02 writer failed to deny: " + name);
+            var after = await Capture(includeSalesReadiness: true);
+            static bool IsLocalCommand(JsonElement x) => x.GetProperty("tenant").GetString() == "tenant-a" &&
+                x.GetProperty("table").GetString() == "C1Command";
+            var a = before.EnumerateArray().Where(x => !IsLocalCommand(x)).ToArray();
+            var b = after.EnumerateArray().Where(x => !IsLocalCommand(x)).ToArray();
+            Require(a.Length == b.Length && a.Zip(b).All(x => JsonElement.DeepEquals(x.First, x.Second)),
+                "Rejected promotion changed domain or peer rows: " + name);
+            Require(after.EnumerateArray().Single(IsLocalCommand).GetProperty("rows").GetInt64() ==
+                before.EnumerateArray().Single(IsLocalCommand).GetProperty("rows").GetInt64() + 1,
+                "Expected exactly one durable rejection: " + name);
+            await using (var db = await Open(tenant))
+                Require(await db.ExecuteScalarAsync<int>("""
+                    SELECT COUNT(*) FROM dbo.C1Command WHERE TenantId=@Tenant AND CommandId=@CommandId
+                        AND Kind='GR_A_STOCK_READY' AND Code='SALES_READY_BLOCKED' AND HttpStatus=409 AND ResultId IS NULL
+                    """, new { Tenant = tenant, CommandId = commandId }) == 1, "Durable denial missing: " + name);
+            cases.Add(new { name, expectedReason, valid, row, command, outcome, before, after });
+            await Save("sales-readiness-negatives.json", new { status = "INCOMPLETE",
+                source, priorSource = PriorSha, runId, workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+                workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"), cases });
+        }
+        // A fabricated sidecar referencing the original GR_RECEIVE_READY command
+        // (not an APPLIED promotion) must never admit a SKU or warehouse. Even a
+        // deliberately inserted F03 opening cannot make this a legacy pair.
+        var forged = await NewPair("LINEAGE");
+        var forgedControl = await ReadPair(forged);
+        Require(forgedControl.GetProperty("status").GetString() == "PRECHECK_PASSED", "Lineage control was not initially valid.");
+        Guid forgedId = Guid.NewGuid();
+        await using (var db = await Open(tenant))
+        {
+            await db.OpenAsync();
+            await using var tx = (SqlTransaction)await db.BeginTransactionAsync();
+            await db.ExecuteAsync("""
+                INSERT dbo.App03SalesStockReady(TenantId,Id,ReadinessId,LocationId,SkuId,ActorId,CommandId,
+                    WarehouseVersion,BaseUom,BaseStep,Quantity,CostAmount,BusinessDate,PreparedAtUtc)
+                SELECT r.TenantId,@Id,r.Id,r.LocationId,r.SkuId,r.ActorId,r.CommandId,r.WarehouseVersion,r.BaseUom,r.BaseStep,
+                    b.OnHandBaseQuantity,b.OnHandCostAmount,h.BusinessDate,SYSUTCDATETIME()
+                FROM dbo.App03ReceiptReadiness r JOIN dbo.PhysicalStockBalance b
+                    ON b.TenantId=r.TenantId AND b.StockLocationId=r.LocationId AND b.SkuId=r.SkuId
+                JOIN dbo.App03GoodsReceipt h ON h.TenantId=r.TenantId AND h.SourceId=@Receipt
+                WHERE r.TenantId=@Tenant AND r.Id=@Readiness;
+                IF @@ROWCOUNT<>1 THROW 51297, 'SR forged lineage fixture missing.', 1;
+                INSERT dbo.F03Unit(TenantId,SkuId,UomCode,Factor,Step) VALUES(@Tenant,@Sku,'EA',1,1);
+                INSERT dbo.StockPool(TenantId,StockLocationId,SkuId,OnHandBaseQuantity,AllocatedBaseQuantity)
+                VALUES(@Tenant,@Location,@Sku,2,0);
+                INSERT dbo.F03LotOpening(TenantId,LotId,LocationId,Quantity)
+                SELECT TenantId,LotId,LocationId,1 FROM dbo.App03GoodsReceiptLine
+                WHERE TenantId=@Tenant AND SourceId=@Receipt AND LocationId=@Location AND SkuId=@Sku;
+                UPDATE dbo.Sku SET IsActive=1 WHERE TenantId=@Tenant AND Id=@Sku;
+                UPDATE dbo.StockLocation SET IsActive=1 WHERE TenantId=@Tenant AND Id=@Location;
+                """, new { Tenant = tenant, Id = forgedId, forged.Readiness, Location = forged.Warehouse, forged.Sku, forged.Receipt }, tx);
+            await tx.CommitAsync();
+        }
+        var forgedBefore = await Capture(includeSalesReadiness: true);
+        var forgedRow = await ReadPair(forged);
+        Require(forgedRow.GetProperty("status").GetString() == "BLOCKED" &&
+            forgedRow.GetProperty("reasons").EnumerateArray().Any(r => r.GetString() == "PROMOTED_PAIR_INVALID"),
+            "Forged transition was accepted by precheck.");
+        var saleCatalog = await Http(host, "/api/synthetic/app02c2/catalog");
+        bool saleSkuAdmitted = saleCatalog.GetProperty("skus").EnumerateArray().Any(x => Id(x) == forged.Sku);
+        bool saleWarehouseAdmitted = saleCatalog.GetProperty("warehouses").EnumerateArray().Any(x => Id(x) == forged.Warehouse);
+        bool saleUnitAdmitted = saleCatalog.GetProperty("units").EnumerateArray().Any(x => x.GetProperty("skuId").GetGuid() == forged.Sku);
+        bool receiptAdmitted = (await Http(host, Goods + "/catalog", warehouse: true)).GetProperty("pairs").EnumerateArray()
+            .Any(x => x.GetProperty("skuId").GetGuid() == forged.Sku && x.GetProperty("warehouseId").GetGuid() == forged.Warehouse);
+        Require(!saleSkuAdmitted && !saleWarehouseAdmitted && !saleUnitAdmitted && !receiptAdmitted, "Forged transition escaped a catalog fence.");
+        var forgedAfter = await Capture(includeSalesReadiness: true);
+        Require(JsonElement.DeepEquals(forgedBefore, forgedAfter), "Lineage catalog reads mutated domain facts.");
+        cases.Add(new { name = "LINEAGE", expectedReason = "PROMOTED_PAIR_INVALID", valid = forgedControl, row = forgedRow,
+            forgedId, saleSkuAdmitted, saleWarehouseAdmitted, saleUnitAdmitted, receiptAdmitted, before = forgedBefore, after = forgedAfter });
+        await Save("sales-readiness-negatives.json", new { status = "PASS", source, priorSource = PriorSha, runId,
+            workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+            workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"), cases });
+        return JsonSerializer.SerializeToElement(new { status = "PASS", cases }, Web);
     }
 
     private static void Applied(JsonElement outcome, bool replay)
@@ -248,7 +497,7 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
     }
 
     private static T Property<T>(object host, string name) => (T)host.GetType().GetProperty(name)!.GetValue(host)!;
-    private static async Task<JsonElement> Http(object host, string path, object? input = null, bool warehouse = false)
+    private static async Task<JsonElement> Http(object host, string path, object? input = null, bool warehouse = false, int? expectedStatus = null)
     {
         var client = Property<HttpClient>(host, "Client");
         using var request = new HttpRequestMessage(input is null ? HttpMethod.Get : HttpMethod.Post,
@@ -256,7 +505,8 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Property<string>(host, warehouse ? "ReceiverToken" : "SourceToken"));
         if (input is not null) request.Content = JsonContent.Create(input);
         using var response = await client.SendAsync(request);
-        Require(response.IsSuccessStatusCode, $"Predecessor/upgrade {path} returned {(int)response.StatusCode}.");
+        Require(expectedStatus.HasValue ? (int)response.StatusCode == expectedStatus.Value : response.IsSuccessStatusCode,
+            $"Predecessor/upgrade {path} returned {(int)response.StatusCode}.");
         return await response.Content.ReadFromJsonAsync<JsonElement>();
     }
 
@@ -278,11 +528,14 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
         }
         return result.ToArray();
     }
-    private async Task<JsonElement> Capture()
+    private async Task<JsonElement> Capture(bool includeSalesReadiness = false)
     {
         foreach (string tenant in Tenants) { await using var verified = await Open(tenant); }
         var method = demo.GetType("FmcgDms.Demo.DevF01Evidence", true)!.GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var task = (Task)method.Invoke(null, [OwnedRun, Preserved])!;
+        string[] tables = includeSalesReadiness
+            ? [.. Preserved, "App03SalesStockReady", "AReservation", "F03LotHold", "C2CommercialPolicy", "F04PricePlan", "F04PlanQuote"]
+            : Preserved;
+        var task = (Task)method.Invoke(null, [OwnedRun, tables])!;
         await task;
         return JsonSerializer.SerializeToElement(task.GetType().GetProperty("Result")!.GetValue(task), Web);
     }

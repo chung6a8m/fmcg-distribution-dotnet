@@ -40,7 +40,22 @@ public sealed partial class App01a2CommandService
         return new(producer, id, source);
     }
 
-    private string C2SaleSkuFilter => connections.UsesApp03Settlement ? "AND " + App03FieldB.NonGiftSku : "";
+    private string C2SaleSkuFilter =>
+        (connections.UsesApp03Settlement ? "AND " + App03FieldB.NonGiftSku : "") + C2ReadySkuFilter;
+
+    private string C2ReadySkuFilter => connections.UsesApp03BusinessDay ? $"""
+             AND (NOT EXISTS (SELECT 1 FROM dbo.App03ReceiptReadiness rr
+                 WHERE rr.TenantId=k.TenantId AND rr.SkuId=k.Id)
+                OR EXISTS (SELECT 1 FROM ({App03SalesReadinessSql.CommittedStockPairs}) ready
+                    WHERE ready.TenantId=k.TenantId AND ready.SkuId=k.Id))
+            """ : "";
+
+    private string C2SaleWarehouseFilter => connections.UsesApp03BusinessDay ? $"""
+            AND (NOT EXISTS (SELECT 1 FROM dbo.App03ReceiptReadiness rr
+                WHERE rr.TenantId=l.TenantId AND rr.LocationId=l.Id)
+                OR EXISTS (SELECT 1 FROM ({App03SalesReadinessSql.CommittedStockPairs}) ready
+                    WHERE ready.TenantId=l.TenantId AND ready.LocationId=l.Id))
+            """ : "";
 
     public Task<BusinessCommandOutcome> DraftC2(ClaimsPrincipal principal, C2DraftInput input, CancellationToken ct) =>
         ExecuteAsync(principal, C2Key(principal, input.CommandId), "C2_DRAFT",

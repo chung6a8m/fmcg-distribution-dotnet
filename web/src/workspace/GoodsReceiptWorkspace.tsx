@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button, Field } from '../ui/controls'
 import { ReceiptReadiness } from './ReceiptReadiness'
+import { SalesReadinessPrecheck } from './SalesReadinessPrecheck'
 import { forgetPending, pendingJson, rememberPending, requestSalesApi, type Identity } from '../sales/customer-api'
 
 const api = '/api/synthetic/app03/goods-receipts'
@@ -76,6 +77,7 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [readinessBlocked, setReadinessBlocked] = useState(false)
+  const [salesReadinessBlocked, setSalesReadinessBlocked] = useState(false)
   const inFlight = useRef(false)
 
   useEffect(() => {
@@ -150,12 +152,12 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
   }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (offline || !navigator.onLine || pending || inFlight.current || readinessBlocked || !catalog || !fields.confirmed) return
+    if (offline || !navigator.onLine || pending || inFlight.current || readinessBlocked || salesReadinessBlocked || !catalog || !fields.confirmed) return
     const command = { ...fields, commandId: crypto.randomUUID() }
     rememberPending(key, command); setPending(command)
     void resolve(command, false)
   }
-  const disabled = offline || busy || pending !== null || !catalog || readinessBlocked
+  const disabled = offline || busy || pending !== null || !catalog || readinessBlocked || salesReadinessBlocked
   const pairs = catalog?.pairs.filter(p => p.warehouseId === fields.warehouseId) ?? []
   const warehouses = [...new Map((catalog?.pairs ?? []).map(p => [p.warehouseId, p.warehouseCode])).entries()]
   const amounts = fields.lines.map(amount)
@@ -169,8 +171,11 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
       {catalog && !offline && <p>Ngày nghiệp vụ: {catalog.businessDate.slice(0, 10)}</p>}
       {offline && <p role="status">Đang ngoại tuyến. Không gửi yêu cầu hoặc đọc tồn.</p>}
       {loadError && <p role="alert">{loadError}</p>}
-      <ReceiptReadiness token={token} identity={identity} offline={offline} disabled={busy || pending !== null}
+      <ReceiptReadiness token={token} identity={identity} offline={offline} disabled={busy || pending !== null || salesReadinessBlocked}
         readyPairs={catalog?.pairs ?? []} refresh={refresh} onPrepared={reload} onPendingChange={setReadinessBlocked} />
+      <SalesReadinessPrecheck key={JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])}
+        token={token} identity={identity} offline={offline} disabled={busy || pending !== null || readinessBlocked}
+        refresh={refresh} onApplied={reload} onPendingChange={setSalesReadinessBlocked} />
       <form className="panel-content" onSubmit={submit}>
         <Field label="Mã chứng từ nguồn" required maxLength={80} disabled={disabled} value={fields.sourceNumber}
           onChange={e => patch({ sourceNumber: e.currentTarget.value })} />

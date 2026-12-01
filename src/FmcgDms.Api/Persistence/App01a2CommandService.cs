@@ -156,6 +156,14 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
         {
             if (c2Role is not null)
                 await App02a3Sql.RequireRole(db, tx, tenant, actor, c2Role, ct);
+            // APP-03 receipt/promotion already hold this transaction-owned
+            // tenant gate before stock or command ranges. C3/D1 load shares
+            // custody/pool/source tables, so enter the same domain before trip
+            // authorization, command lookup/insert or business-row locks.
+            // Do not retry a failed command or change isolation/legacy profiles.
+            if (connections.UsesApp03BusinessDay && loadTrip.HasValue &&
+                kind is ("C3_LOAD_MANIFEST" or "D1_LOAD_MANIFEST"))
+                await App02a3Sql.Lock(db, tx, "APP03:GR:WRITE:" + tenant, ct);
             if (kind.StartsWith("F08_", StringComparison.Ordinal))
                 await RequireRefundScope(db, tx, tenant, actor, requiredRole, ct);
             if (loadTrip is Guid trip)
@@ -692,6 +700,11 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                             WHERE k.TenantId=@Tenant AND k.Id=@SkuId AND k.IsActive=1 AND {App03FieldB.EligibleSku(connections.UsesApp03Settlement)})
                             THEN 1 ELSE 0 END);
                         """, new { Tenant = tenant, request.SkuId }, tx, token))))
+                    return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
+                if (connections.UsesApp03BusinessDay && await db.ExecuteScalarAsync<bool>(Sql("""
+                    SELECT CONVERT(bit,CASE WHEN EXISTS(SELECT 1 FROM dbo.App03SalesStockReady
+                        WHERE TenantId=@Tenant AND SkuId=@SkuId) THEN 1 ELSE 0 END)
+                    """, new { Tenant = tenant, request.SkuId }, tx, token)))
                     return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
                 string? stockError = await AllocateStock(db, tx, tenant, request.StockLocationId,
                     request.SkuId, request.BaseQuantity, token);

@@ -144,6 +144,16 @@ test('prepare self-created catalog pair, recover readiness ACK, and post the fir
   expect(Number(readyPair.value)).toBe(0)
   expect(Number(readyPair.step)).toBe(0.5)
   expect(preparePosts).toBe(2)
+  const precheck = receipt + '/sales-readiness'
+  const unauthorized = await request.get(precheck)
+  expect(unauthorized.status()).toBe(401)
+  const before = await request.get(precheck, { headers: { Authorization: 'Bearer ' + token } })
+  expect(before.status()).toBe(200)
+  expect(before.headers()['cache-control']).toContain('no-store')
+  const beforeRow = (await before.json()).pairs.find((p: { readinessId: string }) => p.readinessId === readyId)
+  expect(beforeRow).toMatchObject({ status: 'BLOCKED', reasons: ['NO_RECEIPT_STOCK'], receiptLines: 0 })
+  expect(Number(beforeRow.quantity)).toBe(0)
+  expect(Number(beforeRow.value)).toBe(0)
   await page.getByLabel('Mã chứng từ nguồn').fill('GR-SELF-CATALOG-01')
   await page.getByLabel('Kho nhận').selectOption(warehouse.id)
   await page.getByLabel('SKU dòng 1').selectOption(sku.id)
@@ -161,6 +171,20 @@ test('prepare self-created catalog pair, recover readiness ACK, and post the fir
   await expect(page.getByText('Đã ghi phiếu nhập hàng vào cơ sở dữ liệu.')).toBeVisible()
   await expect(page.getByRole('table', { name: 'Lịch sử phiếu nhập' }).getByRole('row').filter({ hasText: 'GR-SELF-CATALOG-01' })).toHaveCount(1)
   await expect(page.getByRole('region', { name: 'Chi tiết phiếu nhập' })).toContainText(result.id)
+  const checked = page.waitForResponse(r => new URL(r.url()).pathname === precheck && r.request().method() === 'GET')
+  await page.getByRole('button', { name: 'Kiểm tra chuẩn bị bán A', exact: true }).click()
+  const after = await checked
+  expect(after.status()).toBe(200)
+  const afterRow = (await after.json()).pairs.find((p: { readinessId: string }) => p.readinessId === readyId)
+  expect(afterRow).toMatchObject({ status: 'PRECHECK_PASSED', reasons: [], receiptLines: 1 })
+  expect(Number(afterRow.quantity)).toBe(2.5)
+  expect(Number(afterRow.value)).toBe(30000)
+  await expect(page.getByRole('table', { name: 'Điều kiện chuẩn bị bán A' })).toContainText('Đạt kiểm tra trước / Chưa mở bán')
+  await expect(stockRow).toContainText('Sẵn sàng nhập / Chưa mở bán')
+  const repeated = await request.get(precheck, { headers: { Authorization: 'Bearer ' + token } })
+  expect(repeated.status()).toBe(200)
+  expect((await repeated.json()).pairs.find((p: { readinessId: string }) => p.readinessId === readyId)).toEqual(afterRow)
+  await writeFile(join(folder, 'sales-readiness-precheck-browser.json'), JSON.stringify({ beforeRow, afterRow, readOnly: true }, null, 2))
   await writeFile(join(folder, 'receipt-readiness-browser.json'), JSON.stringify({
     original, readyId, preparePosts, readyPair, sourceId: result.id,
     receiptCommandId: receiptResponse.request().postDataJSON().commandId
