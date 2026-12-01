@@ -279,7 +279,16 @@ internal sealed partial class App02c1Service(TenantConnections connections)
             throw new UnauthorizedAccessException("Current synthetic role required.");
         return InBoundSession(principal, async s =>
         {
-            await App02a3Sql.RequireRole(s.Db, s.Tx, s.Tenant, s.Actor, role, ct);
+            if (role == App03CommercialRules.CheckerRole)
+            {
+                RequireCommercialProfile();
+                if (!await s.Db.ExecuteScalarAsync<bool>(s.Sql("""
+                    SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM dbo.App03CommercialCheckerGrant WITH(UPDLOCK,HOLDLOCK)
+                        WHERE TenantId=@Tenant AND ActorId=@Actor AND IsActive=1) THEN 1 ELSE 0 END AS bit)
+                    """, new { s.Tenant, s.Actor })))
+                    throw new UnauthorizedAccessException("Current commercial checker grant required.");
+            }
+            else await App02a3Sql.RequireRole(s.Db, s.Tx, s.Tenant, s.Actor, role, ct);
             return await work(s);
         }, ct);
     }

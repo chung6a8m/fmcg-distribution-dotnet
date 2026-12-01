@@ -63,3 +63,6 @@ function Invoke-ReceiptPredecessorProof([string] $prior) {
 # Keep the original 01A proof, then independently exercise the actual merged 01B binary.
 Invoke-ReceiptPredecessorProof 'f9ee98ba6131096ffa23c196511e5fbd8694654a'
 Invoke-ReceiptPredecessorProof '2af0a91984d7d6420de43dc8df95b948d428dab6'
+# DEV-SALES-READY-01A is a third, separately built predecessor. Its live stock
+# preparation and Confirm snapshots must survive only the new 004 migration.
+Invoke-ReceiptPredecessorProof 'b41bba8f51e347b5ac797c71809dd59c576a015c'

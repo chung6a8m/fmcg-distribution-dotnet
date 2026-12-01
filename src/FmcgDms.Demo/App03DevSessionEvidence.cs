@@ -27,14 +27,17 @@ internal static class App03DevSessionEvidence
         "ReceivableOpenItem", "PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
         "C2CommercialPolicy", "F04PricePlan", "F04DeliveryPricing", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "C1Command", "App02ActorRoleGrant", "F03LotOpening", "F03LotIssue", "F04PriceLine",
-        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot", "App03ReceiptReadiness", "App03SalesStockReady"
+        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot", "App03ReceiptReadiness", "App03SalesStockReady",
+        "App03CommercialProposal", "App03CommercialApproval", "App03CommercialCheckerGrant", "C2LinePolicy"
     ];
 
     internal static async Task Run(string root, string source)
     {
         var run = new DemoRun(Guid.NewGuid().ToString("N"));
         var foreign = new DemoRun(Guid.NewGuid().ToString("N"));
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+        // Includes the 01B public API/SQL matrix and its live browser recovery journey.
+        // Per-request transport deadlines and all pre-existing assertions are unchanged.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(6));
         var ct = deadline.Token;
         Task? hostTask = null;
         var expectedAr = 20000m;
@@ -376,7 +379,8 @@ internal static class App03DevSessionEvidence
                 Path.Combine(receiptEvidence, stage + ".json"), JsonSerializer.Serialize(new
                 {
                     schema = "APP03_GOODS_RECEIPT_CHECKPOINT_V1", stage, status = "CHECKPOINT_VERIFIED",
-                    source, runId = run.Id, tenant = Tenant,
+                    source, sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
+                    runId = run.Id, tenant = Tenant,
                     workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
                     workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     proof
@@ -1003,23 +1007,66 @@ internal static class App03DevSessionEvidence
             await SaveReceiptCheckpoint("11-sales-readiness", new { srPrecheck, srCommand, srOther, srConcurrent,
                 srReplay, srStock, srFinal, srMore, srOrder, srQuota, srBefore, srAfter });
 
-            // Test-only commercial fixture, isolated customer and exact approved quote/plan.
-            // No such policy is created by the runtime promotion or exposed as a user action.
+            // Drive the existing C2/F04 contract through the 01B public write path, not a SQL price fixture.
             await run.Verify(Tenant, app03Session: true);
             Guid srCustomer = (await Read<C1Outcome>(active, customerSave,
                 new C1CustomerInput(Guid.NewGuid(), null, null, "SR-FIXTURE", "Kiểm chứng riêng A"))).Id!.Value;
-            Guid srPolicy = Guid.NewGuid(), srPlan = Guid.NewGuid();
-            await db.ExecuteAsync("""
-                INSERT dbo.C2CommercialPolicy(TenantId,Id,CustomerId,SkuId,Version,Decision,EffectiveFromUtc,EffectiveUntilUtc,
-                    Maker,Checker,ApprovedAtUtc,EvidenceRef,UnitPrice,DiscountPerUnit,TaxRate,TermsDays,CreditCap,SellerTimeZone)
-                VALUES(@Tenant,@Policy,@Customer,@Sku,1,'APPROVED','2026-11-23','2026-12-01',
-                    'sr-fixture-maker','sr-fixture-checker','2026-11-23','SR-04-TEST-ONLY',20000,0,0,7,100000,'Asia/Ho_Chi_Minh');
-                INSERT dbo.F04PricePlan(TenantId,Id,CustomerId,Version,TaxMode,OrderDiscount,EffectiveFromUtc,EffectiveUntilUtc,
-                    Maker,Checker,ApprovedAtUtc,EvidenceRef)
-                VALUES(@Tenant,@Plan,@Customer,1,'EXCLUSIVE',0,'2026-11-23','2026-12-01',
-                    'sr-fixture-maker','sr-fixture-checker','2026-11-23','SR-04-TEST-ONLY');
-                INSERT dbo.F04PlanQuote(TenantId,PlanId,PolicyId) VALUES(@Tenant,@Plan,@Policy);
-                """, new { Tenant, Policy = srPolicy, Plan = srPlan, Customer = srCustomer, Sku = srSku });
+            const string commercialApi = "/api/synthetic/app03/commercial-a";
+            string commercialChecker = active.CommercialCheckerToken ?? throw new InvalidOperationException("Missing checker credential.");
+            string peerCommercialChecker = active.PeerCommercialCheckerToken ?? throw new InvalidOperationException("Missing peer checker credential.");
+            var commercialCatalog = await Read<App03CommercialCatalog>(active, commercialApi);
+            Ensure(commercialCatalog.Customers.Single(x => x.Id == srCustomer).Version == 0 &&
+                commercialCatalog.Skus.Any(x => x.Id == srSku), "Commercial catalog excludes eligible new masters.");
+            var commercialFrom = new DateTimeOffset(commercialCatalog.AsOf, TimeSpan.Zero);
+            var commercialInput = new App03CommercialProposalInput(Guid.NewGuid(), srCustomer, 0,
+                commercialFrom, commercialFrom.AddDays(7), "EXCLUSIVE", "0", 7, "100000", [new(srSku, "20000", "0")], true);
+            string[] commercialTables = ["C2CommercialPolicy", "F04PricePlan", "F04PlanQuote", "PhysicalStockBalance",
+                "StockPool", "StockRight", "LedgerEffect", "ReceivableOpenItem", "SaleDelivery"];
+            var commercialBefore = await DevF01Evidence.Capture(run, commercialTables);
+            await Expect(active, commercialApi + "/propose", HttpStatusCode.BadRequest,
+                commercialInput with { CommandId = Guid.NewGuid(), TermsDays = null });
+            await Expect(active, commercialApi + "/propose", HttpStatusCode.Forbidden, commercialInput, commercialChecker);
+            var commercialProposed = await Read<C1Outcome>(active, commercialApi + "/propose", commercialInput);
+            var commercialReplay = await Read<C1Outcome>(active, commercialApi + "/propose", commercialInput);
+            Ensure(commercialProposed.Code == "APPLIED" && commercialProposed.Id.HasValue &&
+                commercialReplay.Id == commercialProposed.Id && commercialReplay.Replayed, "Commercial proposal replay failed.");
+            await Expect(active, commercialApi + "/propose", HttpStatusCode.Conflict,
+                commercialInput with { TermsDays = 8 });
+            var commercialCheckerCatalog = await Read<App03CommercialCatalog>(active, commercialApi, token: commercialChecker);
+            var commercialView = commercialCheckerCatalog.Proposals.Single(p => p.Id == commercialProposed.Id);
+            Ensure(commercialView.PlanId is null && commercialView.Input.Quotes.SequenceEqual(commercialInput.Quotes!) &&
+                commercialView.Input.CustomerId == srCustomer && commercialView.Input.TermsDays == 7,
+                "Pending proposal is not the original commercial input.");
+            var commercialPending = await DevF01Evidence.Capture(run, commercialTables);
+            Ensure(commercialBefore.SequenceEqual(commercialPending), "Pending commercial proposal changed price or posting facts.");
+            var commercialApproval = new App03CommercialApproveInput(Guid.NewGuid(), commercialView.Id, commercialView.Hash, true);
+            await Expect(active, commercialApi + "/approve", HttpStatusCode.Forbidden, commercialApproval);
+            await Expect(active, commercialApi + "/approve", HttpStatusCode.NotFound, commercialApproval, peerCommercialChecker);
+            await Expect(active, commercialApi + "/approve", HttpStatusCode.Conflict,
+                commercialApproval with { CommandId = Guid.NewGuid(), ProposalHash = new string('0', 64) }, commercialChecker);
+            var commercialApproved = await Read<C1Outcome>(active, commercialApi + "/approve", commercialApproval, commercialChecker);
+            var commercialApproveReplay = await Read<C1Outcome>(active, commercialApi + "/approve", commercialApproval, commercialChecker);
+            Ensure(commercialApproved.Code == "APPLIED" && commercialApproved.Id.HasValue &&
+                commercialApproveReplay.Replayed && commercialApproveReplay.Id == commercialApproved.Id,
+                "Commercial approval was not durable/idempotent.");
+            Guid srPlan = commercialApproved.Id!.Value;
+            Guid srPolicy = await db.QuerySingleAsync<Guid>("""
+                SELECT q.Id FROM dbo.F04PlanQuote pq JOIN dbo.C2CommercialPolicy q
+                    ON q.TenantId=pq.TenantId AND q.Id=pq.PolicyId
+                JOIN dbo.F04PricePlan p ON p.TenantId=pq.TenantId AND p.Id=pq.PlanId
+                WHERE p.TenantId=@Tenant AND p.Id=@Plan AND p.CustomerId=@Customer AND p.Version=1
+                    AND p.TaxMode='EXCLUSIVE' AND p.OrderDiscount=0 AND p.Maker<>p.Checker
+                    AND q.CustomerId=@Customer AND q.SkuId=@Sku AND q.Decision='APPROVED'
+                    AND q.Version=1 AND q.UnitPrice=20000 AND q.DiscountPerUnit=0 AND q.TaxRate=0
+                    AND q.TermsDays=7 AND q.CreditCap=100000 AND q.SellerTimeZone='Asia/Ho_Chi_Minh'
+                    AND q.Maker=p.Maker AND q.Checker=p.Checker
+                """, new { Tenant, Plan = srPlan, Customer = srCustomer, Sku = srSku });
+            var commercialAfter = await DevF01Evidence.Capture(run, commercialTables);
+            Ensure(commercialBefore.Where(x => x.Tenant != Tenant || x.Table is not ("C2CommercialPolicy" or "F04PricePlan" or "F04PlanQuote"))
+                .SequenceEqual(commercialAfter.Where(x => x.Tenant != Tenant || x.Table is not ("C2CommercialPolicy" or "F04PricePlan" or "F04PlanQuote"))),
+                "Commercial approval changed stock, posting, or peer facts.");
+            await SaveReceiptCheckpoint("16-commercial-a", new { commercialInput, commercialProposed, commercialView,
+                commercialApproved, commercialApproveReplay, srPlan, srPolicy, commercialBefore, commercialPending, commercialAfter });
             var srSelection = await Read<C1Outcome>(active, C1 + "/ship-to-selections",
                 new C1SelectionInput(Guid.NewGuid(), srCustomer, null, null, null, registered.Address));
             var srApprovedDraft = await Post(C2 + "/drafts", new C2DraftInput(Guid.NewGuid(), srCustomer, next.Id,
@@ -1120,6 +1167,10 @@ internal static class App03DevSessionEvidence
                 "SR lost ACK changed custody or allocated stock twice.");
             await SaveReceiptCheckpoint("14-sales-readiness-browser", new { srBrowserProof, srBrowserSql });
 
+            await App03CommercialEvidence.Run(root, source, run, active, srSku, srBrowserPair.Command.SkuId,
+                next.Id, srCustomer, srPlan, srApprovedOrder, ct);
+            await App03CommercialBrowserEvidence.Run(root, source, run, active, srSku, next.Id, ct);
+
             var srRacePair = await NewSalesPair("RACE");
             var srRaceReceipt = srRacePair.Receipt with { CommandId = Guid.NewGuid(), SourceNumber = "SR-RACE-IN-02",
                 Lines = [new(srRacePair.Command.SkuId, "1", "SR-RACE-LOT", "2026-11-30", "16000")] };
@@ -1215,6 +1266,14 @@ internal static class App03DevSessionEvidence
                 && srAfterResume.Quantity == 5m && srAfterResume.Value == 70000m &&
                 await db.QuerySingleAsync<SalesStockProof>(srSql, srScope) == srReserved, "SR state did not survive Stop/Resume.");
             await SaveReceiptCheckpoint("12-sales-readiness-resume", new { srAfterResume, srReserved, runId = run.Id });
+            var commercialAfterResume = await Read<App03CommercialCatalog>(active, commercialApi,
+                token: active.CommercialCheckerToken ?? throw new InvalidOperationException("Missing resumed checker credential."));
+            var commercialResumed = commercialAfterResume.Proposals.Single(x => x.Id == commercialView.Id);
+            var commercialRecovered = await Read<C1Outcome>(active, commercialApi + "/commands/" + commercialApproval.CommandId,
+                token: active.CommercialCheckerToken);
+            Ensure(commercialResumed.PlanId == srPlan && commercialResumed.Hash == commercialView.Hash &&
+                commercialRecovered.Id == srPlan && commercialRecovered.Replayed, "Commercial approval did not survive Stop/Resume.");
+            await SaveReceiptCheckpoint("17-commercial-resume", new { commercialResumed, commercialRecovered, runId = run.Id });
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
                 warehouseScope, cancellationToken: ct)) == (expectedWarehouse with { CanEdit = false }),
                 "Denied warehouse command changed the master or reopened editing.");
@@ -1224,6 +1283,37 @@ internal static class App03DevSessionEvidence
                 new C1CustomerInput(Guid.NewGuid(), null, null, "APP03-DENIED", "Denied"));
             var afterRevocation = await CapturePreservedRows(run);
             Ensure(revokedSnapshot.SequenceEqual(afterRevocation), "Resume or denied operations changed rows or grants.");
+
+            Ensure(await db.ExecuteAsync("""
+                UPDATE dbo.App03CommercialCheckerGrant SET IsActive=0
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND IsActive=1
+                """, new { Tenant, Actor = App03CommercialRules.CheckerActor }) == 1,
+                "Expected one active commercial checker grant.");
+            await Expect(active, commercialApi, HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/commands/" + commercialApproval.CommandId,
+                HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/approve", HttpStatusCode.Forbidden,
+                commercialApproval, active.CommercialCheckerToken);
+            revokedSnapshot = await CapturePreservedRows(run);
+            await Stop();
+            active = await Open("Resume");
+            bool checkerGrant = await db.QuerySingleAsync<bool>("""
+                SELECT IsActive FROM dbo.App03CommercialCheckerGrant WHERE TenantId=@Tenant AND ActorId=@Actor
+                """, new { Tenant, Actor = App03CommercialRules.CheckerActor });
+            Ensure(!checkerGrant, "Resume re-enabled a revoked commercial checker grant.");
+            await Expect(active, commercialApi, HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/commands/" + commercialApproval.CommandId,
+                HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/approve", HttpStatusCode.Forbidden,
+                commercialApproval, active.CommercialCheckerToken);
+            var afterCheckerResume = await CapturePreservedRows(run);
+            Ensure(revokedSnapshot.SequenceEqual(afterCheckerResume), "Revoked checker Resume changed rows or grants.");
+            await SaveReceiptCheckpoint("18-commercial-revoked-resume", new
+            {
+                commercialApproval.CommandId, checker = App03CommercialRules.CheckerActor,
+                sqlGrantActive = checkerGrant, readStatus = 403, lookupStatus = 403, replayStatus = 403,
+                before = revokedSnapshot, after = afterCheckerResume
+            });
             await Stop();
 
             await VerifyAbruptExit(root, source, run.Id, ct);

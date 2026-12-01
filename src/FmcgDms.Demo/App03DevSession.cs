@@ -5,7 +5,8 @@ namespace FmcgDms.Demo;
 
 internal sealed record App03DevHost(HttpClient Client, string WebUrl, string SourceToken, int ApiPid, int VitePid,
     string PeerToken, string FinanceToken, string ExpiredToken, string ReceiverToken, string CashierToken, string QaToken, IReadOnlyDictionary<string, string>? FinanceCredentials = null,
-    IReadOnlyDictionary<string, string>? CloseCredentials = null);
+    IReadOnlyDictionary<string, string>? CloseCredentials = null,
+    string? CommercialCheckerToken = null, string? PeerCommercialCheckerToken = null);
 
 internal sealed class App03DevSession
 {

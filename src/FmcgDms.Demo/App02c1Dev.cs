@@ -406,7 +406,9 @@ internal static class App02c1Dev
                     Token(key, "tenant-a", roles, validitySeconds: -60),
                     Sign("tenant-a", "warehouse", DevF05Evidence.Receiver),
                     Sign("tenant-a", "cashier", App03SettlementBootstrap.Cashier),
-                    Sign("tenant-a", "case_checker", DevF05Evidence.Qa), financeCredentials, closeCredentials));
+                    Sign("tenant-a", "case_checker", DevF05Evidence.Qa), financeCredentials, closeCredentials,
+                    persistent?.UsesBusinessDay == true ? Sign("tenant-a", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null,
+                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null));
                 await Task.Delay(Timeout.InfiniteTimeSpan, lifetime.Token);
                 return;
             }
@@ -420,6 +422,7 @@ internal static class App02c1Dev
                 {
                     Console.WriteLine($"Open {webUrl}/ and paste the DEV credential once per browser tab.");
                     Console.WriteLine("Enter source, receiver, finance, qa or peer to copy a fresh credential.");
+                    if (persistent.UsesBusinessDay) Console.WriteLine("Enter commercial-checker or peer-commercial-checker for independent A commercial approval.");
                     if (finance) Console.WriteLine("Finance roles: accountant, reconciler, maker, checker, refund-checker.");
                     if (finance) Console.WriteLine("Enter owner or peer-owner for the read-only distributor overview.");
                     if (closeReadiness) Console.WriteLine("Enter ops, peer-ops or assignee for the trip readiness workspace.");
@@ -435,6 +438,10 @@ internal static class App02c1Dev
                         {
                             "source" => Token(key, "tenant-a", roles, uniqueSession: true),
                             "peer" => Token(key, "tenant-b", roles, uniqueSession: true),
+                            "commercial-checker" when persistent.UsesBusinessDay =>
+                                Sign("tenant-a", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor),
+                            "peer-commercial-checker" when persistent.UsesBusinessDay =>
+                                Sign("tenant-b", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor),
                             "receiver" => Sign("tenant-a", "warehouse", DevF05Evidence.Receiver),
                             "finance" => Sign("tenant-a", "finance", DevF05Evidence.Finance),
                             "cashier" when settlement => Sign("tenant-a", "cashier", App03SettlementBootstrap.Cashier),
