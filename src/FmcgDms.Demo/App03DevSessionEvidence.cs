@@ -27,14 +27,17 @@ internal static class App03DevSessionEvidence
         "ReceivableOpenItem", "PhysicalStockOpening", "PhysicalStockBalance", "PhysicalStockMovement",
         "C2CommercialPolicy", "F04PricePlan", "F04DeliveryPricing", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "C1Command", "App02ActorRoleGrant", "F03LotOpening", "F03LotIssue", "F04PriceLine",
-        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot", "App03ReceiptReadiness", "App03SalesStockReady"
+        "StockPool", "C1RegisteredShipToRevision", "LocalApp03Bootstrap", "F04PlanQuote", "C2OrderDraft", "Sku", "Customer", "App03GoodsReceipt", "App03GoodsReceiptLine", "F03Lot", "App03ReceiptReadiness", "App03SalesStockReady",
+        "App03CommercialProposal", "App03CommercialApproval", "App03CommercialCheckerGrant", "C2LinePolicy"
     ];
 
     internal static async Task Run(string root, string source)
     {
         var run = new DemoRun(Guid.NewGuid().ToString("N"));
         var foreign = new DemoRun(Guid.NewGuid().ToString("N"));
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+        // Includes the 01B public API/SQL matrix and its live browser recovery journey.
+        // Per-request transport deadlines and all pre-existing assertions are unchanged.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(6));
         var ct = deadline.Token;
         Task? hostTask = null;
         var expectedAr = 20000m;
@@ -376,7 +379,8 @@ internal static class App03DevSessionEvidence
                 Path.Combine(receiptEvidence, stage + ".json"), JsonSerializer.Serialize(new
                 {
                     schema = "APP03_GOODS_RECEIPT_CHECKPOINT_V1", stage, status = "CHECKPOINT_VERIFIED",
-                    source, runId = run.Id, tenant = Tenant,
+                    source, sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
+                    runId = run.Id, tenant = Tenant,
                     workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
                     workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     proof
@@ -1163,6 +1167,10 @@ internal static class App03DevSessionEvidence
                 "SR lost ACK changed custody or allocated stock twice.");
             await SaveReceiptCheckpoint("14-sales-readiness-browser", new { srBrowserProof, srBrowserSql });
 
+            await App03CommercialEvidence.Run(root, source, run, active, srSku, srBrowserPair.Command.SkuId,
+                next.Id, srCustomer, srPlan, srApprovedOrder, ct);
+            await App03CommercialBrowserEvidence.Run(root, source, run, active, srSku, next.Id, ct);
+
             var srRacePair = await NewSalesPair("RACE");
             var srRaceReceipt = srRacePair.Receipt with { CommandId = Guid.NewGuid(), SourceNumber = "SR-RACE-IN-02",
                 Lines = [new(srRacePair.Command.SkuId, "1", "SR-RACE-LOT", "2026-11-30", "16000")] };
@@ -1275,6 +1283,37 @@ internal static class App03DevSessionEvidence
                 new C1CustomerInput(Guid.NewGuid(), null, null, "APP03-DENIED", "Denied"));
             var afterRevocation = await CapturePreservedRows(run);
             Ensure(revokedSnapshot.SequenceEqual(afterRevocation), "Resume or denied operations changed rows or grants.");
+
+            Ensure(await db.ExecuteAsync("""
+                UPDATE dbo.App03CommercialCheckerGrant SET IsActive=0
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND IsActive=1
+                """, new { Tenant, Actor = App03CommercialRules.CheckerActor }) == 1,
+                "Expected one active commercial checker grant.");
+            await Expect(active, commercialApi, HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/commands/" + commercialApproval.CommandId,
+                HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/approve", HttpStatusCode.Forbidden,
+                commercialApproval, active.CommercialCheckerToken);
+            revokedSnapshot = await CapturePreservedRows(run);
+            await Stop();
+            active = await Open("Resume");
+            bool checkerGrant = await db.QuerySingleAsync<bool>("""
+                SELECT IsActive FROM dbo.App03CommercialCheckerGrant WHERE TenantId=@Tenant AND ActorId=@Actor
+                """, new { Tenant, Actor = App03CommercialRules.CheckerActor });
+            Ensure(!checkerGrant, "Resume re-enabled a revoked commercial checker grant.");
+            await Expect(active, commercialApi, HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/commands/" + commercialApproval.CommandId,
+                HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, commercialApi + "/approve", HttpStatusCode.Forbidden,
+                commercialApproval, active.CommercialCheckerToken);
+            var afterCheckerResume = await CapturePreservedRows(run);
+            Ensure(revokedSnapshot.SequenceEqual(afterCheckerResume), "Revoked checker Resume changed rows or grants.");
+            await SaveReceiptCheckpoint("18-commercial-revoked-resume", new
+            {
+                commercialApproval.CommandId, checker = App03CommercialRules.CheckerActor,
+                sqlGrantActive = checkerGrant, readStatus = 403, lookupStatus = 403, replayStatus = 403,
+                before = revokedSnapshot, after = afterCheckerResume
+            });
             await Stop();
 
             await VerifyAbruptExit(root, source, run.Id, ct);

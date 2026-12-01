@@ -13,7 +13,8 @@ if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("GITHUB_A
     throw new PlatformNotSupportedException("The predecessor proof is hosted Windows scratch CI only.");
 if (args is not [var mode, var root, var source, var runId, var folder, var priorSource] ||
     mode is not ("prepare" or "upgrade") ||
-    priorSource is not ("f9ee98ba6131096ffa23c196511e5fbd8694654a" or "2af0a91984d7d6420de43dc8df95b948d428dab6") ||
+    priorSource is not ("f9ee98ba6131096ffa23c196511e5fbd8694654a" or "2af0a91984d7d6420de43dc8df95b948d428dab6"
+        or "b41bba8f51e347b5ac797c71809dd59c576a015c") ||
     !Guid.TryParseExact(runId, "N", out var nonce) || nonce.ToString("N") != runId)
     throw new ArgumentException("Expected prepare/upgrade, checkout, source SHA, new scratch RunId, evidence folder, pinned predecessor SHA.");
 await new ReceiptUpgradeHarness(root, source, runId, folder, priorSource).Run(mode);
@@ -22,6 +23,7 @@ await new ReceiptUpgradeHarness(root, source, runId, folder, priorSource).Run(mo
 internal sealed class ReceiptUpgradeHarness(string root, string source, string runId, string folder, string PriorSha)
 {
     private bool Is01B => PriorSha == "2af0a91984d7d6420de43dc8df95b948d428dab6";
+    private bool IsSalesReady01A => PriorSha == "b41bba8f51e347b5ac797c71809dd59c576a015c";
     private const string Goods = "/api/synthetic/app03/goods-receipts";
     private const string Skus = "/api/synthetic/app03/skus";
     private const string Customers = "/api/synthetic/app02c1/customers";
@@ -72,6 +74,11 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
             "Loaded runtime assemblies differ from the exact checkout build.");
         Require(demo.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.EndsWith("+" + source,
             StringComparison.Ordinal) == true, "Demo source identity mismatch.");
+        if (IsSalesReady01A)
+        {
+            await SalesReadyUpgrade(mode, demoHash, apiHash);
+            return;
+        }
         if (mode == "prepare")
         {
             Require(source == PriorSha, "Unexpected predecessor SHA.");
@@ -241,6 +248,273 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
             sourceHeadSha = Environment.GetEnvironmentVariable("APP03_GR_SOURCE_HEAD_SHA"),
             workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") });
+    }
+
+    // The stock-ready predecessor is a distinct real-binary proof. Do not turn
+    // either historical receipt proof into a current-runtime schema downgrade.
+    private static readonly string[] SalesReadyPreserved =
+    [
+        .. PreservedBase, "App03ReceiptReadiness", "App03SalesStockReady", "PhysicalStockMovement",
+        "AOrder", "AOrderLine", "AConfirmedLineSnapshot", "AReservation", "F03LotHold",
+        "C2OrderDraft", "C2OrderDraftLine", "C2Confirmation", "C2LinePolicy", "F03DraftQuantity",
+        "C1ShipToSelection", "ShipToSnapshot", "C2CommercialPolicy", "F04PricePlan", "F04PlanQuote",
+        "F04PriceLine", "F04DeliveryPricing", "App02ActorRoleGrant", "Trip", "LocalApp03Bootstrap",
+        "LocalDemoOwner", "App00ScratchMarker", "LocalApp03Session", "AppTenantBinding"
+    ];
+    private static readonly string[] CommercialTables =
+        ["App03CommercialProposal", "App03CommercialApproval", "App03CommercialCheckerGrant"];
+
+    private async Task SalesReadyUpgrade(string mode, string demoHash, string apiHash)
+    {
+        const string c1 = "/api/synthetic/app02c1";
+        const string c2 = "/api/synthetic/app02c2";
+        const string commercial = "/api/synthetic/app03/commercial-a";
+        const string priorKind = "DEV-SALES-READY-01A";
+        if (mode == "prepare")
+        {
+            Require(source == PriorSha, "Unexpected stock-ready predecessor SHA.");
+            JsonElement prior = default;
+            await Session("Start", async host =>
+            {
+                var sku = await Http(host, Skus + "/create",
+                    new App03SkuCreate(Guid.NewGuid(), "SR-UPGRADE-SKU", "Stock-ready predecessor SKU", "Chai"));
+                var warehouse = await Http(host, Warehouses + "/save",
+                    new App03WarehouseSave(Guid.NewGuid(), null, null, "SR-UPGRADE-WH"), warehouse: true);
+                Applied(sku, false); Applied(warehouse, false);
+                var master = (await Http(host, Warehouses, warehouse: true)).EnumerateArray().Single(v => Id(v) == Id(warehouse));
+                var readyCommand = new { commandId = Guid.NewGuid(), warehouseId = Id(warehouse), skuId = Id(sku),
+                    warehouseVersion = master.GetProperty("version").GetString(), baseUom = "Chai", step = "0.5", confirmedEmpty = true };
+                var ready = await Http(host, Goods + "/readiness", readyCommand, warehouse: true);
+                Applied(ready, false);
+                var inbound = new App03ReceiptInput(Guid.NewGuid(), Id(warehouse), "SR-UPGRADE-IN", "", true,
+                    [new(Id(sku), "2.5", "SR-UPGRADE-LOT", "2026-11-30", "12000")]);
+                var posted = await Http(host, Goods + "/post", inbound, warehouse: true);
+                Applied(posted, false);
+                Require(await PairState(Id(warehouse), Id(sku)) ==
+                    new StockProof(Id(ready), 0, 0, 2.5m, 30000m, 0, 0, 0, 0, 0, 1, 2.5m),
+                    "Stock-ready predecessor did not first create real receive-only stock.");
+                // Anonymous wire input keeps the bridge buildable against both
+                // older receipt assemblies, which do not define this command type.
+                var promoteCommand = new { commandId = Guid.NewGuid(), readinessId = Id(ready),
+                    warehouseId = Id(warehouse), skuId = Id(sku), readyCommand.warehouseVersion,
+                    expectedQuantity = "2.5", expectedValue = "30000", confirmed = true };
+                var promoted = await Http(host, Goods + "/sales-readiness", promoteCommand, warehouse: true);
+                Applied(promoted, false);
+                var stock = await PairState(Id(warehouse), Id(sku));
+                Require(stock == new StockProof(Id(ready), 0, 0, 2.5m, 30000m, 1, 1, 1, 0, 1, 1, 2.5m),
+                    "Actual 01A stock preparation changed custody or created rights.");
+
+                // Confirm through the predecessor's existing approved fixture;
+                // no test SQL commercial policy or plan is inserted here.
+                var catalog = await Http(host, c2 + "/catalog");
+                var customer = catalog.GetProperty("customers").EnumerateArray().Single(v =>
+                    v.GetProperty("label").GetString()!.StartsWith("C2-FIXTURE", StringComparison.Ordinal));
+                var trip = catalog.GetProperty("trips").EnumerateArray().Single(v =>
+                    v.GetProperty("label").GetString() == "DEV-20261123-A");
+                var saleSku = catalog.GetProperty("skus").EnumerateArray().Single(v =>
+                    v.GetProperty("label").GetString()!.StartsWith("R-05 ·", StringComparison.Ordinal));
+                var detail = await Http(host, c1 + "/customers/" + Id(customer));
+                var registered = detail.GetProperty("registeredShipTos").EnumerateArray().Single();
+                var selectCommand = new C1SelectionInput(Guid.NewGuid(), Id(customer), null,
+                    Id(registered), registered.GetProperty("revision").GetInt32(), null);
+                var selection = await Http(host, c1 + "/ship-to-selections", selectCommand);
+                Applied(selection, false);
+                var draftCommand = new C2DraftInput(Guid.NewGuid(), Id(customer), Id(trip), Id(selection), [new(Id(saleSku), 1)]);
+                var draft = await Http(host, c2 + "/drafts", draftCommand);
+                Guid orderId = draft.GetProperty("sourceId").GetGuid();
+                var confirmCommand = new C2ConfirmInput(Guid.NewGuid(), orderId);
+                var confirmed = await Http(host, c2 + "/confirm", confirmCommand);
+                Require(draft.GetProperty("status").GetString() == "APPLIED" &&
+                    confirmed.GetProperty("status").GetString() == "APPLIED" &&
+                    !confirmed.GetProperty("replayed").GetBoolean(), "Predecessor Confirm did not apply.");
+                await using var db = await Open("tenant-a");
+                Require(await db.ExecuteScalarAsync<int>("""
+                    SELECT COUNT(*) FROM dbo.App03SalesStockReady sr
+                    JOIN dbo.C1Command c ON c.TenantId=sr.TenantId AND c.ActorId=sr.ActorId AND c.CommandId=sr.CommandId
+                        AND c.Kind='GR_A_STOCK_READY' AND c.HttpStatus=200 AND c.Code='APPLIED' AND c.ResultId=sr.Id
+                    JOIN dbo.F03Unit u ON u.TenantId=sr.TenantId AND u.SkuId=sr.SkuId AND u.UomCode=sr.BaseUom
+                    JOIN dbo.StockPool p ON p.TenantId=sr.TenantId AND p.StockLocationId=sr.LocationId AND p.SkuId=sr.SkuId
+                    WHERE sr.TenantId='tenant-a' AND sr.Id=@Id AND sr.ReadinessId=@Ready
+                        AND sr.Quantity=2.5 AND sr.CostAmount=30000 AND sr.BaseStep=0.5
+                        AND u.Factor=1 AND u.Step=0.5 AND p.OnHandBaseQuantity=2.5 AND p.AllocatedBaseQuantity=0
+                        AND NOT EXISTS (SELECT 1 FROM dbo.F03LotOpening o JOIN dbo.F03Lot l
+                            ON l.TenantId=o.TenantId AND l.Id=o.LotId WHERE l.TenantId=sr.TenantId AND l.SkuId=sr.SkuId)
+                    """, new { Id = Id(promoted), Ready = Id(ready) }) == 1, "Predecessor stock-ready SQL lineage differs.");
+                Require(await db.ExecuteScalarAsync<int>("""
+                    SELECT COUNT(*) FROM dbo.AConfirmedLineSnapshot s
+                    JOIN dbo.F04PriceLine p ON p.TenantId=s.TenantId AND p.OrderLineId=s.AOrderLineId
+                    JOIN dbo.C2LinePolicy q ON q.TenantId=s.TenantId AND q.OrderLineId=s.AOrderLineId
+                    JOIN dbo.C2Confirmation c ON c.TenantId=s.TenantId AND c.OrderId=s.AOrderId
+                    WHERE s.TenantId='tenant-a' AND s.AOrderId=@Order AND s.ConfirmBusinessSourceId=@Confirm
+                        AND c.ConfirmSourceId=@Confirm AND s.ConfirmedBaseQuantity=1 AND s.UnitPriceSnapshot=10000
+                        AND s.TermsDaysSnapshot=7 AND p.QuoteUnitPrice=10000 AND p.TaxRate=0
+                        AND p.SourceBase=10000 AND p.AllocatedDiscount=0 AND p.NetAmount=10000
+                        AND p.TaxAmount=0 AND p.GrossAmount=10000 AND p.Currency='VND' AND q.PolicyVersion=1
+                    """, new { Order = orderId, Confirm = confirmed.GetProperty("sourceId").GetGuid() }) == 1,
+                    "Predecessor Confirm did not freeze the independent price/terms expectation.");
+                prior = JsonSerializer.SerializeToElement(new { sku, warehouse, readyCommand, ready, inbound, posted,
+                    promoteCommand, promoted, stock, selectCommand, selection, draftCommand, draft, confirmCommand, confirmed, orderId }, Web);
+            });
+            var versions = await Versions();
+            Require(versions.Length == 2 && versions.All(v => v.Contains(202611300001L) && v.Contains(202611300002L)
+                && v.Contains(202611300003L) && !v.Contains(202611300004L)), "Actual stock-ready 01A predecessor versions differ.");
+            await Save("predecessor.json", new { status = "PREDECESSOR_STOPPED", priorKind, source, runId, demoHash, apiHash,
+                versions, prior, manifest = await Manifest(), rawRows = await RawRows(SalesReadyPreserved),
+                workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+                workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") });
+            return;
+        }
+
+        var predecessor = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(folder, "predecessor.json")));
+        Require(predecessor.GetProperty("status").GetString() == "PREDECESSOR_STOPPED" &&
+            predecessor.GetProperty("priorKind").GetString() == priorKind && predecessor.GetProperty("source").GetString() == PriorSha &&
+            predecessor.GetProperty("runId").GetString() == runId &&
+            predecessor.GetProperty("workflowRunId").GetString() == Environment.GetEnvironmentVariable("GITHUB_RUN_ID") &&
+            predecessor.GetProperty("workflowAttempt").GetString() == Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+            "Stock-ready predecessor receipt identity mismatch.");
+        var manifestBefore = predecessor.GetProperty("manifest");
+        var rawBefore = predecessor.GetProperty("rawRows");
+        var old = predecessor.GetProperty("prior");
+        Require(JsonElement.DeepEquals(manifestBefore, await Manifest()) &&
+            JsonElement.DeepEquals(rawBefore, await RawRows(SalesReadyPreserved)), "Stopped stock-ready predecessor changed before upgrade.");
+        var beforeVersions = await Versions();
+        Require(JsonElement.DeepEquals(predecessor.GetProperty("versions"), JsonSerializer.SerializeToElement(beforeVersions, Web)),
+            "Stock-ready predecessor version history changed before upgrade.");
+        JsonElement migration = default, revoked = default;
+        await Session("Resume", async host =>
+        {
+            var afterVersions = await Versions();
+            Require(afterVersions.Length == 2 && beforeVersions.Zip(afterVersions).All(pair =>
+                pair.First.Append(202611300004L).Order().SequenceEqual(pair.Second)),
+                "Stock-ready predecessor upgrade must add only migration 004 in each tenant.");
+            var manifestAfter = await Manifest();
+            Require(JsonElement.DeepEquals(manifestBefore, manifestAfter) && new Uri(Property<string>(host, "WebUrl")).Port ==
+                manifestBefore.GetProperty("WebPort").GetInt32(), "Stock-ready upgrade changed manifest, clock, ownership or browser origin.");
+            var rawAfterUpgrade = await RawRows(SalesReadyPreserved);
+            Require(JsonElement.DeepEquals(rawBefore, rawAfterUpgrade), "Commercial migration changed prior stock, Confirm, price or peer rows.");
+            foreach (string tenant in Tenants)
+            {
+                await using var db = await Open(tenant);
+                Require(await db.ExecuteScalarAsync<int>("""
+                    SELECT COUNT(*) FROM dbo.App03CommercialCheckerGrant
+                    WHERE TenantId=@Tenant AND ActorId=N'app03-commercial-checker' AND IsActive=1
+                    """, new { Tenant = tenant }) == 1 &&
+                    await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.App03CommercialCheckerGrant") == 1 &&
+                    await db.ExecuteScalarAsync<int>("SELECT (SELECT COUNT(*) FROM dbo.App03CommercialProposal)+(SELECT COUNT(*) FROM dbo.App03CommercialApproval)") == 0,
+                    "Migration must seed only the tenant-scoped checker grant, with no automatic commercial approval.");
+            }
+            var commercialCreated = await RawRows(CommercialTables);
+            var replays = new List<object>();
+            foreach (var (path, command, result, warehouse, c1Outcome) in new[]
+            {
+                (Goods + "/readiness", "readyCommand", "ready", true, true),
+                (Goods + "/post", "inbound", "posted", true, true),
+                (Goods + "/sales-readiness", "promoteCommand", "promoted", true, true),
+                (c1 + "/ship-to-selections", "selectCommand", "selection", false, true),
+                (c2 + "/drafts", "draftCommand", "draft", false, false),
+                (c2 + "/confirm", "confirmCommand", "confirmed", false, false)
+            })
+            {
+                var replay = await Http(host, path, old.GetProperty(command), warehouse);
+                if (c1Outcome)
+                {
+                    Applied(replay, true);
+                    Require(Id(replay) == Id(old.GetProperty(result)), "Stock-ready predecessor replay changed its original source ID.");
+                }
+                else Require(replay.GetProperty("status").GetString() == "APPLIED" && replay.GetProperty("replayed").GetBoolean() &&
+                    replay.GetProperty("sourceId").GetGuid() == old.GetProperty(result).GetProperty("sourceId").GetGuid(),
+                    "Predecessor draft/Confirm replay changed its immutable source.");
+                replays.Add(new { path, input = old.GetProperty(command), original = old.GetProperty(result), replay });
+            }
+            var rawAfterReplay = await RawRows(SalesReadyPreserved);
+            Require(JsonElement.DeepEquals(rawBefore, rawAfterReplay), "Replaying predecessor commands changed preserved SQL rows.");
+            migration = JsonSerializer.SerializeToElement(new { beforeVersions, afterVersions, manifestBefore, manifestAfter,
+                rawBefore, rawAfterUpgrade, rawAfterReplay, commercialCreated, replays }, Web);
+            await Save("sales-ready-migration.json", migration);
+            foreach (string token in new[] { "CommercialCheckerToken", "PeerCommercialCheckerToken" })
+                await Http(host, commercial, tokenProperty: token);
+            foreach (string tenant in Tenants)
+            {
+                await using var db = await Open(tenant);
+                Require(await db.ExecuteAsync("""
+                    UPDATE dbo.App03CommercialCheckerGrant SET IsActive=0
+                    WHERE TenantId=@Tenant AND ActorId=N'app03-commercial-checker' AND IsActive=1
+                    """, new { Tenant = tenant }) == 1, "Expected exactly one current checker grant to revoke per tenant.");
+            }
+            revoked = await RawRows(CommercialTables);
+            var denials = await CheckerDenials(host);
+            Require(JsonElement.DeepEquals(rawBefore, await RawRows(SalesReadyPreserved)) &&
+                JsonElement.DeepEquals(revoked, await RawRows(CommercialTables)), "Revoked checker requests changed persisted rows.");
+            await Save("sales-ready-checker-revoked.json", new { revoked, denials });
+        });
+        var resumes = new List<object>();
+        for (int attempt = 1; attempt <= 2; attempt++)
+        {
+            await Session("Resume", async host =>
+            {
+                var versions = await Versions();
+                Require(beforeVersions.Zip(versions).All(pair => pair.First.Append(202611300004L).Order().SequenceEqual(pair.Second)),
+                    "Repeated Resume changed the stock-ready upgrade history.");
+                var denials = await CheckerDenials(host);
+                var rows = await RawRows(SalesReadyPreserved);
+                var grants = await RawRows(CommercialTables);
+                Require(JsonElement.DeepEquals(rawBefore, rows) && JsonElement.DeepEquals(revoked, grants),
+                    "Repeated Resume changed predecessor rows or re-enabled a revoked commercial checker.");
+                var proof = new { attempt, versions, rows, grants, denials };
+                resumes.Add(proof);
+                await Save($"sales-ready-resume-{attempt}.json", proof);
+            });
+        }
+        await Save("upgrade-result.json", new { status = "UPGRADE_VERIFIED", priorKind, source, priorSource = PriorSha, runId,
+            demoHash, apiHash, predecessorDemoHash = predecessor.GetProperty("demoHash"),
+            predecessorApiHash = predecessor.GetProperty("apiHash"), prior = old, migration, revoked, resumes,
+            workflowSha = Environment.GetEnvironmentVariable("GITHUB_SHA"),
+            sourceHeadSha = Environment.GetEnvironmentVariable("APP03_GR_SOURCE_HEAD_SHA"),
+            workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+            workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") });
+    }
+
+    // Direct SQL row images are retained alongside hashes for independent review.
+    // Every connection first revalidates both the tenant binding and owned nonce.
+    private async Task<JsonElement> RawRows(IReadOnlyList<string> tables)
+    {
+        var result = new List<object>();
+        foreach (string tenant in Tenants)
+        {
+            await using var db = await Open(tenant);
+            foreach (string table in tables)
+            {
+                var images = (await db.QueryAsync<string>($"""
+                    SELECT (SELECT source.* FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES)
+                    FROM dbo.[{table}] source
+                    """)).Order(StringComparer.Ordinal).ToArray();
+                result.Add(new { tenant, table, count = images.Length,
+                    sha256 = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(images)))),
+                    rows = images.Select(v => JsonSerializer.Deserialize<JsonElement>(v)).ToArray() });
+            }
+        }
+        return JsonSerializer.SerializeToElement(result, Web);
+    }
+
+    private static async Task<JsonElement> CheckerDenials(object host)
+    {
+        const string path = "/api/synthetic/app03/commercial-a";
+        var results = new List<object>();
+        foreach (var (tenant, property) in new[] { ("tenant-a", "CommercialCheckerToken"), ("tenant-b", "PeerCommercialCheckerToken") })
+        {
+            Guid command = Guid.NewGuid();
+            foreach (var (method, endpoint) in new[] { (HttpMethod.Get, path), (HttpMethod.Get, path + "/commands/" + command), (HttpMethod.Post, path + "/approve") })
+            {
+                using var request = new HttpRequestMessage(method, Property<string>(host, "WebUrl") + endpoint);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Property<string>(host, property));
+                if (method == HttpMethod.Post) request.Content = JsonContent.Create(new
+                    { commandId = command, proposalId = Guid.NewGuid(), proposalHash = new string('0', 64), confirmed = true });
+                using var response = await Property<HttpClient>(host, "Client").SendAsync(request);
+                Require((int)response.StatusCode == 403, "A revoked commercial checker can still read, recover or approve.");
+                results.Add(new { tenant, method = method.Method, endpoint, status = (int)response.StatusCode });
+            }
+        }
+        return JsonSerializer.SerializeToElement(results, Web);
     }
 
     // SR-02: deliberately inconsistent facts only in the separate hosted,
@@ -497,12 +771,14 @@ internal sealed class ReceiptUpgradeHarness(string root, string source, string r
     }
 
     private static T Property<T>(object host, string name) => (T)host.GetType().GetProperty(name)!.GetValue(host)!;
-    private static async Task<JsonElement> Http(object host, string path, object? input = null, bool warehouse = false, int? expectedStatus = null)
+    private static async Task<JsonElement> Http(object host, string path, object? input = null, bool warehouse = false,
+        int? expectedStatus = null, string? tokenProperty = null)
     {
         var client = Property<HttpClient>(host, "Client");
         using var request = new HttpRequestMessage(input is null ? HttpMethod.Get : HttpMethod.Post,
             Property<string>(host, "WebUrl") + path);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Property<string>(host, warehouse ? "ReceiverToken" : "SourceToken"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer",
+            Property<string>(host, tokenProperty ?? (warehouse ? "ReceiverToken" : "SourceToken")));
         if (input is not null) request.Content = JsonContent.Create(input);
         using var response = await client.SendAsync(request);
         Require(expectedStatus.HasValue ? (int)response.StatusCode == expectedStatus.Value : response.IsSuccessStatusCode,

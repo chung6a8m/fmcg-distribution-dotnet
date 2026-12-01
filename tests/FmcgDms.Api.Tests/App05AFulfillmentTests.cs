@@ -15,7 +15,8 @@ public sealed class App05AFulfillmentTests
         [
             (App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version),
             (App03ReceiptReadinessSchema.Profile, App03ReceiptReadinessSchema.Version),
-            (App03SalesStockReadySchema.Profile, App03SalesStockReadySchema.Version)
+            (App03SalesStockReadySchema.Profile, App03SalesStockReadySchema.Version),
+            (App03CommercialSchema.Profile, App03CommercialSchema.Version)
         ];
         (string? Profile, long Version)[] successorSteps =
         [

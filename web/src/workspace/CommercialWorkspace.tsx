@@ -38,6 +38,12 @@ function restore(key: string): Pending | null {
       && JSON.parse(p.body).commandId === p.commandId ? p : null
   } catch { return null }
 }
+function validUtcInstant(value: string) {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,7})?Z$/.exec(value)
+  if (!match || match[0] !== value || value.startsWith('0000-')) return false
+  const at = Date.parse(value)
+  return Number.isFinite(at) && new Date(at).toISOString().slice(0, 19) === match[1]
+}
 function status(p: Proposal, now: string, proposals: Proposal[]) {
   if (!p.planId) return 'Chưa duyệt'
   const at = Date.parse(now), from = Date.parse(p.input.effectiveFromUtc), until = Date.parse(p.input.effectiveUntilUtc)
@@ -116,11 +122,19 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
     rememberPending(key, p); setPending(p); void resolve(p, false)
   }
   function propose() {
-    if (!currentCustomer || !form.confirmed || !/^\d+$/.test(form.termsDays)
-      || !form.effectiveFromUtc.endsWith('Z') || !form.effectiveUntilUtc.endsWith('Z')) {
-      setNotice('Chọn khách hàng, nhập đầy đủ số ngày và thời điểm UTC kết thúc bằng Z, xác nhận nội dung.'); return
+    if (!currentCustomer || !form.confirmed) {
+      setNotice('Chọn khách hàng và xác nhận nội dung đề xuất.'); return
     }
-    submit('/propose', { ...form, termsDays: Number(form.termsDays), expectedVersion: currentCustomer.version })
+    // Invalid int/DateTimeOffset JSON is rejected before a durable command
+    // outcome exists. Validate those wire types before retaining a pending ID.
+    const days = Number(form.termsDays)
+    if (!/^\d+$/.test(form.termsDays) || !Number.isInteger(days) || days < 0 || days > 365) {
+      setNotice('Số ngày thanh toán phải là số nguyên từ 0 đến 365.'); return
+    }
+    if (!validUtcInstant(form.effectiveFromUtc) || !validUtcInstant(form.effectiveUntilUtc)) {
+      setNotice('Nhập thời điểm UTC hợp lệ theo YYYY-MM-DDTHH:mm:ssZ (tối đa 7 chữ số phần giây).'); return
+    }
+    submit('/propose', { ...form, termsDays: days, expectedVersion: currentCustomer.version })
   }
   function customerName(id: string) {
     const c = catalog?.customers.find(row => row.id === id)
