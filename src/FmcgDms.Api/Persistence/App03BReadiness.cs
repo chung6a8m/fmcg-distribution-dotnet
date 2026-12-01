@@ -181,7 +181,7 @@ public sealed partial class App01a2CommandService
                 decimal? allFree = raw.Length == 0 ? null : raw.Sum(l => l.Quantity);
                 decimal? eligible = raw.Length == 0 ? null : lotViews.Sum(l => l.EligibleQuantity);
                 bool rightSourcesValid = !row.Committed || await F03LotLineage.ValidWarehousePair(
-                    db, tx, tenant, warehouse, row.SkuId, ct);
+                    db, tx, tenant, warehouse, row.SkuId, connections.UsesApp05Successor, ct);
                 var reasons = App03BReadinessRules.Reasons(new(row.Committed, row.BaseUom, row.Step,
                     row.UnitCount, row.NonGift, row.Quantity, row.Value, row.PoolQuantity, row.Allocated,
                     rightSourcesValid, allFree, eligible, raw.Any(l => l.Quantity < 0 || l.Quantity % 1 != 0),

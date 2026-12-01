@@ -9,8 +9,24 @@ namespace FmcgDms.Api.Persistence;
 internal static class F03LotLineage
 {
     internal static Task<bool> ValidWarehousePair(SqlConnection db, SqlTransaction tx,
-        string tenant, Guid warehouse, Guid sku, CancellationToken ct) =>
-        db.ExecuteScalarAsync<bool>(new CommandDefinition("""
+        string tenant, Guid warehouse, Guid sku, bool successor, CancellationToken ct)
+    {
+        // A rights remain bound to the order's origin trip. Only the existing
+        // APP-05 successor reserve or held-execution chain can authorize another trip.
+        // Do not reference successor tables in pre-APP-05 schemas.
+        string successorProof = successor ? """
+                            OR EXISTS(SELECT 1 FROM dbo.App05ASuccessorReserve sr
+                                JOIN dbo.App05ASuccessor b ON b.TenantId=sr.TenantId AND b.BindingId=sr.BindingId
+                                WHERE sr.TenantId=r.TenantId AND sr.RightId=r.Id AND sr.OrderLineId=al.Id
+                                    AND sr.DestinationTripId=r.TripId AND sr.WarehouseId=r.StockLocationId
+                                    AND sr.SkuId=r.SkuId AND b.OriginTripId=ao.TripId
+                                    AND b.DestinationTripId=r.TripId AND b.OrderLineId=al.Id AND b.SkuId=r.SkuId)
+                            OR EXISTS(SELECT 1 FROM dbo.App05AHeldExecution e
+                                WHERE e.TenantId=r.TenantId AND e.RightId=r.Id AND e.OrderLineId=al.Id
+                                    AND e.OriginTripId=ao.TripId AND e.DestinationTripId=r.TripId
+                                    AND e.WarehouseId=r.StockLocationId AND e.SkuId=r.SkuId)
+            """ : "";
+        return db.ExecuteScalarAsync<bool>(new CommandDefinition($"""
             WITH Rights AS (
                 SELECT r.* FROM dbo.StockRight r
                 WHERE r.TenantId=@Tenant AND r.StockLocationId=@Warehouse AND r.SkuId=@Sku
@@ -34,7 +50,8 @@ internal static class F03LotLineage
                         JOIN dbo.AOrderLine al ON al.TenantId=a.TenantId AND al.Id=a.AOrderLineId AND al.SkuId=r.SkuId
                         JOIN dbo.AOrder ao ON ao.TenantId=al.TenantId AND ao.Id=al.AOrderId
                         WHERE a.TenantId=r.TenantId AND a.StockRightId=r.Id AND ao.CustomerId=src.CustomerId
-                            AND fx.CustomerId=ao.CustomerId)
+                            AND fx.CustomerId=ao.CustomerId
+                            AND (ao.TripId=r.TripId {successorProof}))
                     AND NOT EXISTS(SELECT 1 FROM dbo.BQuota q WHERE q.TenantId=r.TenantId AND q.StockRightId=r.Id)
                 ) OR (
                     r.RightKind='B' AND cs.D1GrantTripId=r.TripId AND fx.LedgerKind='RIGHT_B'
@@ -100,4 +117,5 @@ internal static class F03LotLineage
                         WHERE m.StockRightId=r.Id AND l.LotId=h.LotId))
                 THEN 1 ELSE 0 END)
             """, new { Tenant = tenant, Warehouse = warehouse, Sku = sku }, tx, cancellationToken: ct));
+    }
 }
