@@ -83,7 +83,6 @@ public sealed partial class App01a2CommandService
         public decimal? Value { get; set; }
         public decimal? PoolQuantity { get; set; }
         public decimal? Allocated { get; set; }
-        public bool RightSourcesValid { get; set; }
         public string VehicleOpening { get; set; } = "";
     }
 
@@ -140,20 +139,15 @@ public sealed partial class App01a2CommandService
                     CONVERT(bit,CASE WHEN {App03FieldB.NonGiftSku} THEN 1 ELSE 0 END) AS NonGift,
                     b.OnHandBaseQuantity AS Quantity,b.OnHandCostAmount AS Value,
                     p.OnHandBaseQuantity AS PoolQuantity,p.AllocatedBaseQuantity AS Allocated,
-                    CONVERT(bit,CASE WHEN NOT EXISTS (
-                        SELECT 1 FROM dbo.F03LotHold h
-                        JOIN dbo.F03Lot l ON l.TenantId=h.TenantId AND l.Id=h.LotId
-                        JOIN dbo.StockRight q ON q.TenantId=h.TenantId AND q.Id=h.StockRightId
-                        WHERE h.TenantId=r.TenantId AND q.StockLocationId=r.LocationId
-                            AND (l.SkuId=r.SkuId OR q.SkuId=r.SkuId)
-                            AND (l.SkuId<>q.SkuId OR
-                                NOT ((q.RightKind='A' AND EXISTS(SELECT 1 FROM dbo.AReservation a
-                                    WHERE a.TenantId=q.TenantId AND a.StockRightId=q.Id))
-                                  OR (q.RightKind='B' AND EXISTS(SELECT 1 FROM dbo.BQuota z
-                                    WHERE z.TenantId=q.TenantId AND z.StockRightId=q.Id))))
-                    ) THEN 1 ELSE 0 END) AS RightSourcesValid,
                     CASE WHEN @Vehicle IS NULL THEN 'NOT_SELECTED'
-                        WHEN o.SkuId IS NOT NULL AND vb.SkuId IS NOT NULL THEN 'PRESENT'
+                        WHEN o.SkuId IS NOT NULL AND vb.SkuId IS NOT NULL AND o.BaseQuantity=0 AND o.CostAmount=0
+                            AND EXISTS(SELECT 1 FROM dbo.BusinessCommand oc
+                                JOIN dbo.C2CommandScope os ON os.TenantId=oc.TenantId AND os.CommandRowId=oc.Id
+                                JOIN dbo.Trip ot ON ot.TenantId=os.TenantId AND ot.Id=os.LoadTripId
+                                WHERE oc.TenantId=o.TenantId AND oc.Status='APPLIED' AND oc.OutcomeCode='A_VEHICLE_OPENED'
+                                    AND os.RoleCode='warehouse' AND os.IsD1Load=0 AND ot.VehicleLocationId=o.StockLocationId
+                                    AND o.SnapshotCode='APP03-A-VEHICLE-'+REPLACE(CONVERT(varchar(36),oc.Id),'-',''))
+                            THEN 'PRESENT'
                         WHEN o.SkuId IS NULL AND vb.SkuId IS NULL
                             AND NOT EXISTS(SELECT 1 FROM dbo.StockPool vp WHERE vp.TenantId=r.TenantId
                                 AND vp.StockLocationId=@Vehicle AND vp.SkuId=r.SkuId)
@@ -186,9 +180,11 @@ public sealed partial class App01a2CommandService
                     App03BReadinessRules.EligibleLotQuantity(l.Quantity, l.ExpiresOn, date))).ToArray();
                 decimal? allFree = raw.Length == 0 ? null : raw.Sum(l => l.Quantity);
                 decimal? eligible = raw.Length == 0 ? null : lotViews.Sum(l => l.EligibleQuantity);
+                bool rightSourcesValid = !row.Committed || await F03LotLineage.ValidWarehousePair(
+                    db, tx, tenant, warehouse, row.SkuId, ct);
                 var reasons = App03BReadinessRules.Reasons(new(row.Committed, row.BaseUom, row.Step,
                     row.UnitCount, row.NonGift, row.Quantity, row.Value, row.PoolQuantity, row.Allocated,
-                    row.RightSourcesValid, allFree, eligible, raw.Any(l => l.Quantity < 0 || l.Quantity % 1 != 0),
+                    rightSourcesValid, allFree, eligible, raw.Any(l => l.Quantity < 0 || l.Quantity % 1 != 0),
                     tripState, row.VehicleOpening));
                 pairs.Add(new(row.ReadinessId, row.TransitionId, row.SkuId, row.SkuCode, row.SkuName, row.BaseUom,
                     row.Step, row.Quantity, row.Value, row.PoolQuantity, row.Allocated,
