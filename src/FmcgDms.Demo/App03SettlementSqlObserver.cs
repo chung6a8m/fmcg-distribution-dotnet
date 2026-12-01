@@ -10,7 +10,7 @@ internal static class App03SettlementSqlObserver
     internal static App03SettlementHttpWitness.Context? TryCreateContext(string root, string runId,
         string output, string source, string profile = "app03-6")
     {
-        if (!Enabled || profile is not ("app03-5" or "app03-6")) return null;
+        if (!Enabled || profile is not ("app03-5" or "app03-6" or "app03-7")) return null;
         string? directory = DevSqlObserver.EvidenceDirectory(root, runId, profile, "resume");
         return directory is not null && string.Equals(Path.GetFullPath(output), directory, StringComparison.OrdinalIgnoreCase)
             ? new(directory, source, runId) : null;

@@ -6,8 +6,8 @@ internal static class DevSqlObserverProtocol
 {
     // Fixed profile/scope and phase labels only: never accept arbitrary paths or business identifiers.
     internal static bool IsScope(string profile, string scope) =>
-        (profile is "app03-5" or "app03-6") && scope == "resume"
-        || profile == "app02d2" && scope is ("D2-07-A" or "D2-07-B" or "D2-13-A" or "D2-13-B" or "D2-14-A" or "D2-14-B"
+        (profile is "app03-5" or "app03-6" or "app03-7") && scope == "resume"
+        || profile == "app02d2" && scope is ("D2-07-A" or "D2-07-B" or "D2-09-A" or "D2-09-B" or "D2-13-A" or "D2-13-B" or "D2-14-A" or "D2-14-B"
             or "D2-15-A" or "D2-15-B" or "A-to-B" or "B-to-A" or "initial")
         || (profile is "dev-f01" or "dev-f06") && scope == "initial"
         || profile == "app02c4" && scope == "browser";
@@ -37,7 +37,8 @@ internal static class DevSqlObserverProtocol
             or "evidence-bank-missing" or "evidence-bank-pending" or "evidence-credit-missing"
             or "evidence-bank-binding" or "evidence-credit-origin" or "evidence-credit-reserve"
             or "evidence-credit-excess" or "evidence-credit-foreign" or "evidence-posting"
-            or "evidence-cash-reuse" or "evidence-credit-reuse";
+            or "evidence-cash-reuse" or "evidence-credit-reuse"
+            or "stock-origin-seed" or "stock-foreign-seed" or "stock-checks";
 
     internal sealed record StartupProof(string Status, DateTimeOffset HandshakeUtc,
         DateTimeOffset ChildStartUtc, DateTimeOffset AvailableUtc,
