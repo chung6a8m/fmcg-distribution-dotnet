@@ -47,8 +47,8 @@ public static class App03CommercialRules
     {
         const decimal max = 999999999999999.9999m;
         if (!input.Confirmed || input.CustomerId == Guid.Empty || input.ExpectedVersion is not (>= 0 and < int.MaxValue)
-            || input.EffectiveFromUtc is not { Offset: var fromOffset } from || fromOffset != TimeSpan.Zero
-            || input.EffectiveUntilUtc is not { Offset: var untilOffset } until || untilOffset != TimeSpan.Zero
+            || input.EffectiveFromUtc is not DateTimeOffset from || from.Offset != TimeSpan.Zero
+            || input.EffectiveUntilUtc is not DateTimeOffset until || until.Offset != TimeSpan.Zero
             || from >= until || input.TaxMode is not ("EXCLUSIVE" or "INCLUSIVE")
             || input.TermsDays is not (>= 0 and <= 365)
             || !Number(input.OrderDiscount, 0, 999999999999999m, out var discount)
