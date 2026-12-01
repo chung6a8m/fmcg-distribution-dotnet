@@ -162,7 +162,7 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
             // authorization, command lookup/insert or business-row locks.
             // Do not retry a failed command or change isolation/legacy profiles.
             if (connections.UsesApp03BusinessDay && loadTrip.HasValue &&
-                kind is ("C3_LOAD_MANIFEST" or "D1_LOAD_MANIFEST"))
+                kind is ("C3_LOAD_MANIFEST" or "D1_LOAD_MANIFEST" or "C3_OPEN_A_VEHICLE"))
                 await App02a3Sql.Lock(db, tx, "APP03:GR:WRITE:" + tenant, ct);
             if (kind.StartsWith("F08_", StringComparison.Ordinal))
                 await RequireRefundScope(db, tx, tenant, actor, requiredRole, ct);

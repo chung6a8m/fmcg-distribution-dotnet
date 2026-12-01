@@ -20,6 +20,9 @@ internal static class App02c3Routes
         routes.MapGet("/trips/{tripId:guid}/commands/{commandId:guid}",
             async (Guid tripId, Guid commandId, ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
                 await service.OutcomeC3(user, tripId, commandId, ct) is { } outcome ? Results.Ok(outcome) : Results.NotFound());
+        routes.MapPost("/open-a-vehicle", async (C3OpenAVehicleInput input, ClaimsPrincipal user,
+            App01a2CommandService service, CancellationToken ct) =>
+            App02c2Routes.Response(await service.OpenAVehicleC3(user, input, ct)));
         routes.MapPost("/load", async (C3LoadInput input, ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
             App02c2Routes.Response(await service.LoadC3(user, input, ct)));
     }
