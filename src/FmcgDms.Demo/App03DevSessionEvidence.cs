@@ -909,6 +909,20 @@ internal static class App03DevSessionEvidence
             Ensure(!srPeer.Pairs.Any(p => p.ReadinessId == srReadiness), "SR peer catalog leak.");
             string[] srTables = [.. fenceTables, "App03SalesStockReady", "Sku", "StockLocation", "C2CommercialPolicy", "F04PricePlan", "F04PlanQuote"];
             var srBefore = await DevF01Evidence.Capture(run, srTables);
+            const string bReadinessApi = C3 + "/b-readiness";
+            string bReadOnlyUrl = bReadinessApi + $"?warehouseId={srWarehouse}";
+            var bReceiveOnly = await Read<App03BReadinessCatalog>(active, bReadOnlyUrl, token: active.ReceiverToken);
+            var bReceiveItem = bReceiveOnly.Pairs.Single(x => x.ReadinessId == srReadiness);
+            Ensure(!bReceiveOnly.BWriteEnabled && bReceiveOnly.TripState == "TRIP_NOT_SELECTED"
+                && bReceiveItem.Status == "BLOCKED" && bReceiveItem.Reasons.Contains("COMMITTED_PAIR_REQUIRED")
+                && bReceiveItem.Quantity == 4 && bReceiveItem.Value == 54000
+                && bReceiveItem.PoolQuantity is null && bReceiveItem.EligibleFree is null,
+                "B01A receive-only stock must not admit B or invent pool/lot availability.");
+            await Expect(active, bReadOnlyUrl, HttpStatusCode.Forbidden, token: active.FinanceToken);
+            await Expect(active, bReadOnlyUrl, HttpStatusCode.NotFound, token: active.PeerToken);
+            await Expect(active, bReadinessApi + $"?warehouseId={Guid.Empty}", HttpStatusCode.NotFound, token: active.ReceiverToken);
+            var bReceiveAfter = await DevF01Evidence.Capture(run, srTables);
+            Ensure(srBefore.SequenceEqual(bReceiveAfter), "B01A precheck or denied read changed domain rows.");
             await Expect(active, salesReadyApi, HttpStatusCode.Conflict,
                 srCommand with { CommandId = Guid.NewGuid(), ExpectedQuantity = "3" }, active.ReceiverToken);
             await Expect(active, salesReadyApi, HttpStatusCode.Conflict,
@@ -1005,7 +1019,7 @@ internal static class App03DevSessionEvidence
             Ensure(srQuota.SourceId is null && await db.QuerySingleAsync<SalesStockProof>(srSql, srScope) == srFinal,
                 "SR negative B quota changed custody or rights.");
             await SaveReceiptCheckpoint("11-sales-readiness", new { srPrecheck, srCommand, srOther, srConcurrent,
-                srReplay, srStock, srFinal, srMore, srOrder, srQuota, srBefore, srAfter });
+                srReplay, srStock, srFinal, srMore, srOrder, srQuota, srBefore, srAfter, bReceiveOnly, bReceiveAfter });
 
             // Drive the existing C2/F04 contract through the 01B public write path, not a SQL price fixture.
             await run.Verify(Tenant, app03Session: true);
@@ -1136,6 +1150,7 @@ internal static class App03DevSessionEvidence
             srBrowserStart.Environment["APP03_RECEIVER_TOKEN"] = active.ReceiverToken;
             srBrowserStart.Environment["APP03_EVIDENCE_DIR"] = srBrowserFolder;
             srBrowserStart.Environment["APP03_SR_READINESS_ID"] = srBrowserPair.Command.ReadinessId.ToString("D");
+            srBrowserStart.Environment["APP03_B01A_TRIP_ID"] = next.Id.ToString("D");
             using (var browser = Process.Start(srBrowserStart) ?? throw new InvalidOperationException("Cannot start SR browser verification."))
             {
                 try
@@ -1261,6 +1276,22 @@ internal static class App03DevSessionEvidence
             var expectedBeforeOpen = new JourneyCustody(3, 36000, 3, 1, null, null, null, null, 0);
             var journeyBeforeOpen = await JourneyCustodyRead();
             Ensure(journeyBeforeOpen == expectedBeforeOpen, "01C initial physical/held balance mismatch.");
+            string bJourneyUrl = bReadinessApi + $"?warehouseId={journeyWarehouse}&tripId={next.Id}";
+            string[] bReadTables = [.. journeyTables, "C1Command", "App03SalesStockReady", "F03LotIssue",
+                "F03LotOpening", "App03ReceiptReadiness", "App03GoodsReceiptLine"];
+            var bHeldBefore = await DevF01Evidence.Capture(run, bReadTables);
+            var bHeld = await Read<App03BReadinessCatalog>(active, bJourneyUrl, token: active.ReceiverToken);
+            var bHeldItem = bHeld.Pairs.Single(x => x.SkuId == journeySku);
+            Ensure(!bHeld.BWriteEnabled && bHeld.TripState == "CURRENT_PREPARED"
+                && bHeldItem.Quantity == 3 && bHeldItem.Value == 36000 && bHeldItem.PoolQuantity == 3
+                && bHeldItem.Allocated == 1 && bHeldItem.PoolFree == 2 && bHeldItem.EligibleFree == 2
+                && bHeldItem.VehicleOpening == "MISSING" && bHeldItem.Reasons.SequenceEqual(["VEHICLE_OPENING_REQUIRED"])
+                && bHeldItem.Lots.Single().EligibleQuantity == 2,
+                "B01A precheck must exclude existing A-held quantity and require vehicle opening.");
+            await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.PeerToken);
+            await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.FinanceToken);
+            var bHeldAfter = await DevF01Evidence.Capture(run, bReadTables);
+            Ensure(bHeldBefore.SequenceEqual(bHeldAfter), "B01A held-lot precheck changed domain rows.");
             var journeyMissingOpening = await RequireFence(C3 + "/load",
                 new C3LoadInput(Guid.NewGuid(), next.Id, [new(journeyRight.Id, 1, 1)]), "PHYSICAL_OPENING_REQUIRED");
             var journeyOpening = new C3OpenAVehicleInput(Guid.NewGuid(), next.Id, journeyRight.Id, true);
@@ -1358,6 +1389,7 @@ internal static class App03DevSessionEvidence
                 unassignedReplayStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
                     journeyOriginal, active.ReceiverToken);
                 unassignedLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.ReceiverToken);
+                await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             }
             finally
             {
@@ -1413,6 +1445,16 @@ internal static class App03DevSessionEvidence
             var expectedLoad = new JourneyCustody(2, 24000, 2, 0, 1, 12000, 0, 0, 0);
             var journeyLoadActual = await JourneyCustodyRead();
             Ensure(journeyLoadActual == expectedLoad, "01C Load changed custody/cost incorrectly.");
+            var bLoadedBefore = await DevF01Evidence.Capture(run, bReadTables);
+            var bLoaded = await Read<App03BReadinessCatalog>(active, bJourneyUrl, token: active.ReceiverToken);
+            var bLoadedItem = bLoaded.Pairs.Single(x => x.SkuId == journeySku);
+            Ensure(!bLoaded.BWriteEnabled && bLoadedItem.Status == "PRECHECK_PASSED" && bLoadedItem.Reasons.Count == 0
+                && bLoadedItem.VehicleOpening == "PRESENT" && bLoadedItem.Quantity == 2 && bLoadedItem.Value == 24000
+                && bLoadedItem.PoolQuantity == 2 && bLoadedItem.Allocated == 0 && bLoadedItem.PoolFree == 2
+                && bLoadedItem.EligibleFree == 2 && bLoadedItem.Lots.Single().EligibleQuantity == 2,
+                "B01A precheck after A load must match physical and free stock, not admit B.");
+            var bLoadedAfter = await DevF01Evidence.Capture(run, bReadTables);
+            Ensure(bLoadedBefore.SequenceEqual(bLoadedAfter), "B01A post-load precheck changed domain rows.");
             var financialAfterLoad = await DevF01Evidence.Capture(run, ["SaleDelivery", "ReceivableOpenItem", "BQuota"]);
             Ensure(financialBeforeLoad.SequenceEqual(financialAfterLoad), "01C Load posted AR, delivery or B quota.");
             var journeyManifest = await db.QuerySingleAsync<JourneyManifest>("""
@@ -1438,7 +1480,8 @@ internal static class App03DevSessionEvidence
             var journeyLoadEffects = await JourneyEffects(journeyLoaded.SourceId);
             Ensure(journeyLoadEffects.SequenceEqual(expectedLoadEffects), "01C Load ledger is not exclusively paired custody.");
             await SaveReceiptCheckpoint("20-01c-load", new { journeyLoadCommand, journeyLoaded, journeyLoadReplay,
-                expectedLoad, journeyLoadActual, journeyManifest, expectedLoadEffects, journeyLoadEffects, financialBeforeLoad, financialAfterLoad });
+                expectedLoad, journeyLoadActual, journeyManifest, expectedLoadEffects, journeyLoadEffects, financialBeforeLoad, financialAfterLoad,
+                bHeld, bHeldBefore, bHeldAfter, bLoaded, bLoadedBefore, bLoadedAfter });
 
             var journeyDeliveryLine = (await Read<C4WorkspaceLine[]>(active, C4 + $"/trips/{next.Id}/lines"))
                 .Single(x => x.Id == journeyManifest.ManifestLineId && x.OrderId == journeyOrder);
@@ -1526,6 +1569,7 @@ internal static class App03DevSessionEvidence
             await Expect(active, receiptApi + "/readiness", HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, receiptApi + "/readiness", HttpStatusCode.Forbidden, readyCommand, active.ReceiverToken);
             await Expect(active, receiptApi + "/catalog", HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, receiptApi + "/post", HttpStatusCode.Forbidden, receipt, active.ReceiverToken);
             await Expect(active, receiptOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             var receiptAfterResume = await Read<App03ReceiptOutcome>(active, receiptOutcomeUrl);

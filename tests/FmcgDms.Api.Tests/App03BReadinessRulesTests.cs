@@ -14,6 +14,18 @@ public sealed class App03BReadinessRulesTests
         Assert.Empty(App03BReadinessRules.Reasons(Good() with { EligibleFree = 4 }));
     }
 
+    [Theory]
+    [InlineData(4, -1, 0)]
+    [InlineData(4, 0, 4)]
+    [InlineData(4, 1, 4)]
+    [InlineData(0, 1, 0)]
+    [InlineData(-1, 1, 0)]
+    public void Expiry_and_positive_free_quantity_are_checked_at_business_day(int free, int dayOffset, int expected)
+    {
+        var date = new DateTime(2026, 11, 24);
+        Assert.Equal((decimal)expected, App03BReadinessRules.EligibleLotQuantity(free, date.AddDays(dayOffset), date));
+    }
+
     [Fact]
     public void Missing_facts_are_not_zero_and_receive_only_is_not_admission()
     {

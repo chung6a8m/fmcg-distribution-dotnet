@@ -50,7 +50,7 @@ export function BReadinessPrecheck({ token, offline, warehouses, refresh }: {
   const [requested, setRequested] = useState<{ warehouse: string; trip: string; nonce: number } | null>(null)
   useEffect(() => {
     setResult(null); setRequested(null); setError('')
-    setTrips([]); setTrip(''); setBusy(false)
+    setTrips([]); setTrip(''); setBusy(false); setTripRequest(0)
   }, [token, offline, refresh])
   useEffect(() => {
     if (!requested || offline) return
@@ -71,7 +71,7 @@ export function BReadinessPrecheck({ token, offline, warehouses, refresh }: {
       } finally { if (current) setBusy(false) }
     })()
     return () => { current = false }
-  }, [requested, offline, token])
+  }, [requested, offline, token, refresh])
 
   // Explicit read, no automatic calls added to the existing receipt workflow.
   const [tripRequest, setTripRequest] = useState(0)
@@ -123,7 +123,7 @@ export function BReadinessPrecheck({ token, offline, warehouses, refresh }: {
     {busy && !offline && <p role="status">Đang kiểm tra B từ SQL.</p>}
     {offline && <p role="status">Cần kết nối để kiểm tra B.</p>}
     {error && !offline && <p role="alert">{error}</p>}
-    {!offline && result && <>
+    {!offline && result && options.some(([id]) => id === result.warehouseId) && <>
       <p>Ngày nghiệp vụ: {result.businessDate.slice(0, 10)} · As of (UTC nghiệp vụ): {result.asOf}</p>
       <p>Kho: {options.find(([id]) => id === result.warehouseId)?.[1]} · Chuyến: {result.tripId ?? 'Chưa chọn'} · Xe: {result.vehicleId ?? 'Chưa rõ'}</p>
       {result.pairs.length === 0 ? <p>Không có cặp kho/SKU tự tạo đã chuẩn bị nhận hàng trong phạm vi này.</p> :

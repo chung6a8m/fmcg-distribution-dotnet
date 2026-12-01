@@ -31,6 +31,9 @@ public sealed record App03BReadinessFacts(bool Committed, string BaseUom, decima
 
 public static class App03BReadinessRules
 {
+    public static decimal EligibleLotQuantity(decimal free, DateTime expiresOn, DateTime businessDate) =>
+        free > 0 && expiresOn.Date >= businessDate.Date ? free : 0;
+
     public static string[] Reasons(App03BReadinessFacts f)
     {
         List<string> reasons = [];
@@ -178,9 +181,9 @@ public sealed partial class App01a2CommandService
                 var raw = row.Committed
                     ? (await ReadWarehouseLotAvailability(db, tx, tenant, row.SkuId, warehouse,
                         connections.UsesDevF05, connections.UsesApp05Successor, inbound: true, eligibleOnly: false, ct)).ToArray()
-                    : [];
+                    : Array.Empty<F03LotAvailability>();
                 var lotViews = raw.Select(l => new App03BReadinessLot(l.LotId, l.Code, l.ExpiresOn, l.Quantity,
-                    l.ExpiresOn.Date >= date.Date && l.Quantity > 0 ? l.Quantity : 0)).ToArray();
+                    App03BReadinessRules.EligibleLotQuantity(l.Quantity, l.ExpiresOn, date))).ToArray();
                 decimal? allFree = raw.Length == 0 ? null : raw.Sum(l => l.Quantity);
                 decimal? eligible = raw.Length == 0 ? null : lotViews.Sum(l => l.EligibleQuantity);
                 var reasons = App03BReadinessRules.Reasons(new(row.Committed, row.BaseUom, row.Step,

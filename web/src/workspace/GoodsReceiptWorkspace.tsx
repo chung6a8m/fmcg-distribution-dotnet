@@ -177,7 +177,7 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
       <SalesReadinessPrecheck key={JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])}
         token={token} identity={identity} offline={offline} disabled={busy || pending !== null || readinessBlocked}
         refresh={refresh} onApplied={reload} onPendingChange={setSalesReadinessBlocked} />
-      <BReadinessPrecheck key={JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])}
+      <BReadinessPrecheck key={JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId, refresh, offline])}
         token={token} offline={offline} warehouses={catalog?.pairs ?? []} refresh={refresh} />
       <form className="panel-content" onSubmit={submit}>
         <Field label="Mã chứng từ nguồn" required maxLength={80} disabled={disabled} value={fields.sourceNumber}
