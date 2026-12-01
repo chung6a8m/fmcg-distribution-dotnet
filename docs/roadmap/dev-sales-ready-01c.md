@@ -11,3 +11,16 @@ UI: in /work/load the eligible line exposes a separate unchecked confirmation an
 ## Acceptance
 
 Use a newly created catalog/receipt pair, promoted stock, new customer and explicit approved C2/F04 quote/plan. Verify missing opening denial, current warehouse/trip authority, explicit confirmation, peer/role fences, same-ID replay and conflict, no mutation of old opening or financial state. Real Load then Delivery, with independent SQL comparisons of physical custody, FEFO, cost, frozen terms, AR, source/ledger, peer digest and replay/Resume. Retain all prior receipts, original test cases, business snapshot and CI gates. No production or physical acceptance. Full CI final source, independent review of raw SQL/browser receipts and separate main receipt required.
+
+### Candidate evidence added to existing Full APP-03.2 verifier
+
+The existing 01A and 01B checks are preserved, including the original reserved pair, missing-opening denial and commercial/stock Resume checks. The independent 01C journey uses the separate RACE pair, created through the real SKU/warehouse/receipt/promotion APIs with 3 EA / 36,000 VND after the existing receipt/promotion race. New customer and checker-approved policy use explicit 20,000 VND, zero tax/discount, seven-day terms. Browser uses the existing load workspace to lose the original opening ACK, reload, disable recovery offline, then lookup without a second POST. The verifier checks exact replay and conflict, role/peer/invalid right and unconfirmed denials, duplicate opening, original command row/actor/scope, immutable 0/0 and unchanged posting facts.
+
+| Checkpoint | Independent expected values |
+| --- | --- |
+| 19-01c-vehicle-opening | Warehouse 3/36,000, allocated 1; vehicle missing then 0/0; no new source or ledger. |
+| 20-01c-load | Warehouse 2/24,000, pool 2/0; vehicle 1/12,000; exactly paired physical ledger legs, source-bound lot; no AR/delivery/B. |
+| 21-01c-delivery | Warehouse 2/24,000, vehicle 0/0; fulfilled order, AR 20,000 due +7 days, COGS 12,000; four exact ledger effects, lot issue and source, peer hashes unchanged. |
+| 22-01c-resume | Same raw custody, delivery, AR and ledger; revoked warehouse lookup/replay denied. |
+
+Hosted execution is required to verify these expectations, including real Chromium and raw receipt contents. The new browser case covers the new opening UI; prior suite covers general Load/Delivery UI, whereas new SKU Load/Delivery is driven via public HTTP. The full user-created journey is not yet a single UI-only acceptance; do not conflate this candidate with that evidence. No new migration, no scope or gate waiver.
