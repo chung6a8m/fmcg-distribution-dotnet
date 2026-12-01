@@ -559,11 +559,81 @@ internal static class App03DevSessionEvidence
             var loadInput = new C3LoadInput(Guid.NewGuid(), next.Id, [new(inboundRight.Id, 2, 2)]);
             var loadReceipt = receipt with { CommandId = Guid.NewGuid(), SourceNumber = "GR-WITH-LOAD",
                 Lines = [new(sku.Id, "1", "GR-LATE", "2026-11-30", "12400")] };
-            var loadTask = Read<JsonElement>(active, C3 + "/load", loadInput, active.ReceiverToken);
-            var loadReceiptTask = Read<App03ReceiptOutcome>(active, receiptApi + "/post", loadReceipt);
-            await Task.WhenAll(loadTask, loadReceiptTask);
-            var loadResult = await loadTask;
-            var loadReceiptResult = await loadReceiptTask;
+            // F221-06: prove both independent HTTP requests actually wait on
+            // the shared transaction gate. The holder owns only that lock.
+            // Release by rollback, then retain every original Q/V assertion.
+            await run.Verify(Tenant, app03Session: true);
+            const string receiptLoadGate = "APP03:GR:WRITE:tenant-a";
+            Task<JsonElement>? loadTask = null;
+            Task<App03ReceiptOutcome>? loadReceiptTask = null;
+            int holderSpid;
+            int[] waiterSpids = [];
+            var started = new List<Task>();
+            await using (var holderDb = new SqlConnection(run.Connection(Tenant)))
+            await using (var observerDb = new SqlConnection(run.Connection(Tenant)))
+            {
+                await holderDb.OpenAsync(ct);
+                await observerDb.OpenAsync(ct);
+                await using var holder = (SqlTransaction)await holderDb.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct);
+                holderSpid = await holderDb.ExecuteScalarAsync<int>(new CommandDefinition("SELECT @@SPID", transaction: holder, cancellationToken: ct));
+                int acquired = await holderDb.ExecuteScalarAsync<int>(new CommandDefinition("""
+                    DECLARE @result int;
+                    EXEC @result=sys.sp_getapplock @Resource=@Key,@LockMode='Exclusive',
+                        @LockOwner='Transaction',@LockTimeout=10000;
+                    SELECT @result;
+                    """, new { Key = receiptLoadGate }, holder, cancellationToken: ct));
+                Ensure(acquired >= 0, "GR receipt/load verifier could not acquire shared gate.");
+                try
+                {
+                    loadTask = Read<JsonElement>(active, C3 + "/load", loadInput, active.ReceiverToken);
+                    started.Add(loadTask);
+                    loadReceiptTask = Read<App03ReceiptOutcome>(active, receiptApi + "/post", loadReceipt);
+                    started.Add(loadReceiptTask);
+                    // Only read DMV samples; no business request or assertion retry.
+                    // Keep the existing 3-second HTTP timeout unchanged.
+                    var watch = Stopwatch.StartNew();
+                    while (watch.Elapsed < TimeSpan.FromMilliseconds(1500))
+                    {
+                        waiterSpids = (await observerDb.QueryAsync<int>(new CommandDefinition("""
+                            SELECT DISTINCT CONVERT(int,w.request_session_id)
+                            FROM sys.dm_tran_locks w
+                            JOIN sys.dm_tran_locks g ON g.resource_type=w.resource_type
+                                AND g.resource_database_id=w.resource_database_id
+                                AND g.resource_associated_entity_id=w.resource_associated_entity_id
+                                AND g.resource_description=w.resource_description
+                            WHERE g.request_session_id=@Owner AND w.request_session_id<>@Owner
+                                AND w.resource_type=N'APPLICATION' AND w.resource_database_id=DB_ID()
+                                AND CHARINDEX(@Key,w.resource_description)>0
+                                AND w.request_owner_type=N'TRANSACTION' AND w.request_mode=N'X'
+                                AND w.request_status=N'WAIT'
+                                AND g.request_owner_type=N'TRANSACTION' AND g.request_mode=N'X'
+                                AND g.request_status=N'GRANT'
+                            ORDER BY CONVERT(int,w.request_session_id)
+                            """, new { Owner = holderSpid, Key = receiptLoadGate }, commandTimeout: 2, cancellationToken: ct))).ToArray();
+                        if (waiterSpids.Length == 2) break;
+                        if (loadTask.IsCompleted || loadReceiptTask.IsCompleted) break;
+                        await Task.Delay(50, ct);
+                    }
+                    Ensure(waiterSpids.Length == 2 && !loadTask.IsCompleted && !loadReceiptTask.IsCompleted,
+                        "GR receipt/load must both wait on the exact shared transaction gate.");
+                    await SaveReceiptCheckpoint("04a-load-gate", new
+                    {
+                        gate = receiptLoadGate, holderSpid, waiterSpids, mode = "Exclusive",
+                        owner = "Transaction", state = "TWO_WAITERS", loadCommandId = loadInput.CommandId,
+                        receiptCommandId = loadReceipt.CommandId, observationMs = watch.Elapsed.TotalMilliseconds
+                    });
+                }
+                finally
+                {
+                    await holder.RollbackAsync(CancellationToken.None);
+                    // Drain both started requests before scratch cleanup, even
+                    // when the directed-wait assertion fails. Never resubmit.
+                    try { await Task.WhenAll(started); }
+                    catch { /* Original tasks are awaited below on the success path. */ }
+                }
+            }
+            var loadResult = await loadTask!;
+            var loadReceiptResult = await loadReceiptTask!;
             Ensure(loadResult.GetProperty("status").GetString() == "APPLIED" &&
                 loadReceiptResult.Code == "APPLIED", "Receipt/Load did not both apply.");
             var loaded = (await db.QueryAsync<(string Code, decimal Quantity, decimal Cost)>("""
@@ -616,6 +686,7 @@ internal static class App03DevSessionEvidence
             await SaveReceiptCheckpoint("05-load-owner", new
             {
                 loadInput, receiptCommandId = loadReceipt.CommandId, loadReceiptResult, loadResult,
+                lockProof = new { gate = receiptLoadGate, holderSpid, waiterSpids, releasedBy = "ROLLBACK" },
                 loaded = loaded.Select(lot => new { lot.Code, lot.Quantity, lot.Cost }).ToArray(),
                 expected = new DayBalance(3, 11, 136400, 64000, 3), actual = afterLoad,
                 pool = new { loadedPool.OnHand, loadedPool.Allocated },
