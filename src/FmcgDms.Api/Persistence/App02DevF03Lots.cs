@@ -69,13 +69,27 @@ public sealed partial class App01a2CommandService
             WHERE a.TenantId=@Tenant AND a.Id=@OrderLine
             """, new { Tenant = tenant, OrderLine = orderLine }, tx, ct));
         if (step is null || quantity % step.Value != 0) return [];
+        var eligible = await ReadWarehouseLotAvailability(db, tx, tenant, sku, location,
+            returns, successor, inbound, eligibleOnly: true, ct);
+        return PickLots(eligible.Select(lot => lot.ToPick()), quantity);
+    }
+
+    // One warehouse free-lot equation for A's existing allocator and the B01A read-only
+    // witness. Never include unreleased QA returns. Historical holds remain subtracted
+    // unless the existing APP-05 release/transfer source accounts for them.
+    // The allocator retains its original lock and positive/unexpired SQL filter.
+    private static Task<IEnumerable<F03LotAvailability>> ReadWarehouseLotAvailability(
+        SqlConnection db, SqlTransaction tx, string tenant, Guid sku, Guid location,
+        bool returns, bool successor, bool inbound, bool eligibleOnly, CancellationToken ct)
+    {
         string releases = returns ? """
             SELECT CONVERT(decimal(28,3),COALESCE(SUM(r.Quantity),0)) AS Quantity FROM dbo.F05ReturnCase r
             JOIN dbo.F05ReturnStage s ON s.TenantId=r.TenantId AND s.CaseId=r.Id AND s.Stage='RELEASE'
             WHERE r.TenantId=o.TenantId AND r.LotId=o.LotId AND s.DestinationId=o.LocationId
             """ : "SELECT 0 AS Quantity";
-        var eligible = await db.QueryAsync<F03Pick>(Sql($"""
-            SELECT o.LotId,o.Quantity+released.Quantity+closed.Quantity-used.Quantity AS Quantity
+        return db.QueryAsync<F03LotAvailability>(Sql($"""
+            SELECT o.LocationId AS SourceId,o.LotId,l.Code,l.ExpiresOn,
+                o.Quantity+released.Quantity+closed.Quantity-used.Quantity AS Quantity
             FROM dbo.{(inbound ? "App03LotReceiptBasis" : "F03LotOpening")} o
             JOIN dbo.F03Lot l ON l.TenantId=o.TenantId AND l.Id=o.LotId
             JOIN dbo.StockLocation loc ON loc.TenantId=o.TenantId AND loc.Id=o.LocationId
@@ -93,11 +107,10 @@ public sealed partial class App01a2CommandService
                 WHERE l.TenantId=o.TenantId AND l.LotId=o.LotId AND r.WarehouseId=o.LocationId
                 """ : "SELECT 0 AS Quantity")}) closed
             WHERE o.TenantId=@Tenant AND o.LocationId=@Location AND l.SkuId=@Sku
-                AND loc.Kind='WAREHOUSE' AND loc.IsActive=1 AND l.ExpiresOn>={LotBusinessDate}
-                AND o.Quantity+released.Quantity+closed.Quantity>used.Quantity
+                AND loc.Kind='WAREHOUSE' AND loc.IsActive=1
+                {(eligibleOnly ? $"AND l.ExpiresOn>={LotBusinessDate} AND o.Quantity+released.Quantity+closed.Quantity>used.Quantity" : "")}
             ORDER BY l.ExpiresOn,l.Code COLLATE Latin1_General_100_BIN2,l.Id
             """, new { Tenant = tenant, Location = location, Sku = sku }, tx, ct));
-        return PickLots(eligible, quantity);
     }
 
     private static async Task<IReadOnlyList<F03Pick>> PlanLotLoad(SqlConnection db, SqlTransaction tx,
