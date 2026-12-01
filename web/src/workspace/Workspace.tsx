@@ -6,6 +6,7 @@ import type { ReturnRole } from '../sales/ReturnWorkspace'
 import './workspace.css'
 
 const Customer = lazy(() => import('../sales/CustomerWorkspace').then(m => ({ default: m.CustomerWorkspace })))
+const Commercial = lazy(() => import('./CommercialWorkspace').then(m => ({ default: m.CommercialWorkspace })))
 const Sku = lazy(() => import('./SkuWorkspace').then(m => ({ default: m.SkuWorkspace })))
 const GoodsReceipt = lazy(() => import('./GoodsReceiptWorkspace').then(m => ({ default: m.GoodsReceiptWorkspace })))
 const WarehouseCatalog = lazy(() => import('./WarehouseWorkspace').then(m => ({ default: m.WarehouseWorkspace })))
@@ -39,6 +40,7 @@ const lastIdentityKey = 'app03.workspace.identity.v1'
 const guid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 type Access = Identity & {
   goodsReceipt?: boolean
+  commercialMaker?: boolean; commercialChecker?: boolean
   handoffRoles?: HandoffRole[]; advanceRole?: AdvanceRole | null; giftRole?: GiftRole | null
   adjustmentRole?: 'finance' | 'case_checker' | null
   refundRole?: 'finance' | 'cashier' | 'case_checker' | null
@@ -57,6 +59,7 @@ const routes = [
   { id: 'skus', label: 'Danh mục hàng hóa', group: 'Danh mục', show: (a: Access) => a.sales },
   { id: 'customers', label: 'Khách hàng và địa chỉ giao', group: 'Danh mục', show: (a: Access) => a.sales },
   { id: 'warehouses', label: 'Danh mục kho', group: 'Danh mục', show: (a: Access) => a.warehouse },
+  { id: 'commercial-a', label: 'Giá và điều khoản A', group: 'Bán hàng', show: (a: Access) => !!a.commercialMaker || !!a.commercialChecker },
   { id: 'orders', label: 'Đơn A và giữ hàng', group: 'Bán hàng', show: (a: Access) => a.sales || a.warehouse },
   { id: 'ar', label: 'Báo cáo AR', group: 'Bán hàng', show: (a: Access) => a.sales },
   { id: 'goods-receipts', label: 'Nhập hàng', group: 'Kho', show: (a: Access) => a.goodsReceipt === true },
@@ -304,7 +307,7 @@ function Workspace() {
       authorized.access.warehouse, authorized.access.returnRole, authorized.access.fieldB,
       authorized.access.handoffRoles, authorized.access.advanceRole, authorized.access.giftRole,
       authorized.access.accountingRoles, authorized.access.adjustmentRole, authorized.access.refundRole, authorized.access.owner,
-      authorized.access.tripClose, authorized.access.tripClosure, authorized.access.aSuccessor, authorized.access.aSuccessorReserve, authorized.access.app05DeliveryRecovery])} {...authorized} offline={offline} />}
+      authorized.access.tripClose, authorized.access.tripClosure, authorized.access.aSuccessor, authorized.access.aSuccessorReserve, authorized.access.app05DeliveryRecovery, authorized.access.commercialMaker, authorized.access.commercialChecker])} {...authorized} offline={offline} />}
     <footer><a className="page-link" href="/dev">Công cụ DEV và UI Lab</a></footer>
   </main>
 }
@@ -434,6 +437,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
           session={{ token, identity: { ...access, role: access.adjustmentRole } }} />}
         {current?.id === 'refunds' && access.refundRole && <Refunds offline={offline} integrated canOpenReturn={access.returnRole != null} linkedRefund={linkedId}
           session={{ token, identity: { ...access, role: access.refundRole } }} />}
+        {current?.id === 'commercial-a' && <Commercial key={token} token={token} identity={access} offline={offline} maker={access.commercialMaker === true} checker={access.commercialChecker === true} />}
         {current?.id === 'skus' && <Sku key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'goods-receipts' && <GoodsReceipt key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'warehouses' && <WarehouseCatalog key={token} token={token} identity={access} offline={offline} />}

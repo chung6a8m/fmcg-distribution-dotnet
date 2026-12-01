@@ -85,7 +85,10 @@ public static class App03A1Profile
                     AND OBJECT_ID(N'dbo.App03GoodsReceiptLine',N'U') IS NOT NULL
                     AND OBJECT_ID(N'dbo.App03LotReceiptBasis',N'V') IS NOT NULL
                     AND OBJECT_ID(N'dbo.App03ReceiptReadiness',N'U') IS NOT NULL
-                    AND OBJECT_ID(N'dbo.App03SalesStockReady',N'U') IS NOT NULL THEN 1 ELSE 0 END);
+                    AND OBJECT_ID(N'dbo.App03SalesStockReady',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.App03CommercialProposal',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.App03CommercialApproval',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.App03CommercialCheckerGrant',N'U') IS NOT NULL THEN 1 ELSE 0 END);
                 """, cancellationToken: ct)))
                 throw new InvalidOperationException("APP-03 requires the complete goods receipt schema in both tenants.");
             if (connections.UsesApp03Settlement) await VerifySettlementSchema(db, ct);
@@ -199,6 +202,7 @@ public static class App03A1Profile
         yield return (App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version);
         yield return (App03ReceiptReadinessSchema.Profile, App03ReceiptReadinessSchema.Version);
         yield return (App03SalesStockReadySchema.Profile, App03SalesStockReadySchema.Version);
+        yield return (App03CommercialSchema.Profile, App03CommercialSchema.Version);
     }
 
     internal static Task<SchemaState> ReadSchema(SqlConnection db, string nonce, CancellationToken ct = default) =>
@@ -236,10 +240,12 @@ public static class App03A1Profile
         bool receiptInstalled = installed.Remove(App03GoodsReceiptSchema.Version);
         bool readinessInstalled = installed.Remove(App03ReceiptReadinessSchema.Version);
         bool salesReadyInstalled = installed.Remove(App03SalesStockReadySchema.Version);
+        bool commercialInstalled = installed.Remove(App03CommercialSchema.Version);
         var predecessor = versions.Where(v => v.Version != App03GoodsReceiptSchema.Version &&
-            v.Version != App03ReceiptReadinessSchema.Version && v.Version != App03SalesStockReadySchema.Version).ToArray();
+            v.Version != App03ReceiptReadinessSchema.Version && v.Version != App03SalesStockReadySchema.Version && v.Version != App03CommercialSchema.Version).ToArray();
         if (!state.Owned || !state.HasBase || (field && !state.HasD1D2) ||
-            (complete && (!state.HasFeatureTables || !receiptInstalled || !readinessInstalled || !salesReadyInstalled)) ||
+            (complete && (!state.HasFeatureTables || !receiptInstalled || !readinessInstalled || !salesReadyInstalled || !commercialInstalled)) ||
+            (commercialInstalled && !salesReadyInstalled) ||
             (salesReadyInstalled && !readinessInstalled) ||
             (readinessInstalled && !receiptInstalled) ||
             (receiptInstalled && !Features.All(f => installed.Contains(f.Version))) ||

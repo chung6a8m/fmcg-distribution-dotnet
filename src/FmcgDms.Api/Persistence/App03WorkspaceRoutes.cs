@@ -11,6 +11,7 @@ internal static class App03WorkspaceRoutes
         App03SkuRoutes.Map(routes);
         App03WarehouseRoutes.Map(routes);
         App03GoodsReceiptRoutes.Map(routes);
+        App03CommercialRoutes.Map(routes);
         if (finance)
             routes.MapGet("/owner-overview", async (HttpContext context, Tenancy.TenantConnections connections, CancellationToken ct) =>
             {
@@ -43,7 +44,9 @@ internal static class App03WorkspaceRoutes
             var ownerAccess = finance && user.HasClaim("synthetic_role", "owner")
                 ? WhenGranted(() => App03OwnerReport.Session(connections, user, ct)) : Task.FromResult<string?>(null);
             var closeReadinessAccess = App05CloseReadiness.Session(connections, user, ct);
-            await Task.WhenAll(closeReadinessAccess, orderAccess, returnAccess, handoffAccess, advanceAccess, giftAccess, adjustmentAccess, refundAccess, accountingAccess, ownerAccess);
+            var commercialAccess = connections.UsesApp03BusinessDay && user.HasClaim("synthetic_role", App03CommercialRules.CheckerRole)
+                ? WhenGranted(() => advancesService.CommercialCheckerSession(user, ct)) : Task.FromResult<string?>(null);
+            await Task.WhenAll(commercialAccess, closeReadinessAccess, orderAccess, returnAccess, handoffAccess, advanceAccess, giftAccess, adjustmentAccess, refundAccess, accountingAccess, ownerAccess);
             var orders = await orderAccess;
             var returns = await returnAccess;
             var handoff = await handoffAccess;
@@ -53,8 +56,9 @@ internal static class App03WorkspaceRoutes
             var refund = await refundAccess;
             var accounting = await accountingAccess;
             var owner = await ownerAccess;
+            var commercialChecker = await commercialAccess;
             if (orders is null && returns is null && handoff is null && advance is null && gifts is null
-                && adjustment is null && refund is null && accounting is null && owner is null && !await closeReadinessAccess)
+                && adjustment is null && refund is null && accounting is null && owner is null && commercialChecker is null && !await closeReadinessAccess)
                 return Results.Forbid();
 
             return Results.Ok(new
@@ -62,10 +66,12 @@ internal static class App03WorkspaceRoutes
                 TenantId = App02a3Sql.Tenant(user),
                 ActorId = App02a3Sql.Actor(user),
                 SessionId = orders?.SessionId ?? returns?.SessionId ?? handoff?.SessionId ?? advance?.SessionId ?? gifts?.SessionId
-                    ?? adjustment?.SessionId ?? refund?.SessionId ?? owner ?? app.Configuration["App02D4:Nonce"],
+                    ?? adjustment?.SessionId ?? refund?.SessionId ?? owner ?? commercialChecker ?? app.Configuration["App02D4:Nonce"],
                 Sales = orders?.Sales ?? false,
                 Warehouse = orders?.Warehouse ?? false,
                 GoodsReceipt = connections.UsesApp03BusinessDay && orders?.Warehouse == true,
+                CommercialMaker = connections.UsesApp03BusinessDay && orders?.Sales == true,
+                CommercialChecker = commercialChecker is not null,
                 FieldB = field,
                 HandoffRoles = handoff?.Roles ?? [],
                 AdvanceRole = advance?.Role,
