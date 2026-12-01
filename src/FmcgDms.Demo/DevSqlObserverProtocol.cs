@@ -10,7 +10,7 @@ internal static class DevSqlObserverProtocol
         || profile == "app02d2" && scope is ("D2-07-A" or "D2-07-B" or "D2-13-A" or "D2-13-B" or "D2-14-A" or "D2-14-B"
             or "D2-15-A" or "D2-15-B" or "A-to-B" or "B-to-A" or "initial")
         || (profile is "dev-f01" or "dev-f06") && scope == "initial"
-        || profile == "app02c4" && scope == "browser";
+        || (profile is "app02c4" or "dev-f05") && scope == "browser";
 
     internal static bool IsD2RollbackPhase(string value) =>
         value is "rollback-stock-seed"
