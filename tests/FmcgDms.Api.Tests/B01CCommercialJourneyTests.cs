@@ -204,6 +204,69 @@ public sealed partial class B01BCommandJourneyTests
                 observations.Add(new { stage = "version-race", statuses = results.Select(x => (int)x.StatusCode).ToArray() });
             }
             finally { foreach (var response in results) response.Dispose(); }
+            // Distinct actual legacy non-lot SKU/customer. Seed the historical
+            // synthetic price records, not a new B01C approval or sale.
+            Guid legacySku = Applied(await c1.CreateSku(sales,
+                new(Guid.NewGuid(), "B01C-LEGACY-SKU", "Legacy non-lot SKU", "EA"), ct));
+            Guid legacyCustomer = Applied(await c1.SaveCustomer(sales,
+                new(Guid.NewGuid(), null, null, "B01C-LEGACY-C", "Legacy commercial customer"), ct));
+            Guid legacyPlan = Guid.NewGuid(), legacyQuote = Guid.NewGuid();
+            await db.ExecuteAsync(new CommandDefinition("""
+                INSERT dbo.F04PricePlan(TenantId,Id,CustomerId,Version,TaxMode,OrderDiscount,
+                    EffectiveFromUtc,EffectiveUntilUtc,Maker,Checker,ApprovedAtUtc,EvidenceRef)
+                VALUES(@Tenant,@Plan,@Customer,1,'EXCLUSIVE',0,'2026-11-23T01:00:00','2026-11-30T01:00:00',
+                    'legacy-maker','legacy-checker','2026-11-23T01:00:00','B01C-LEGACY-FIXTURE');
+                INSERT dbo.C2CommercialPolicy(TenantId,Id,CustomerId,SkuId,Version,Decision,EffectiveFromUtc,EffectiveUntilUtc,
+                    Maker,Checker,ApprovedAtUtc,EvidenceRef,UnitPrice,DiscountPerUnit,TaxRate,TermsDays,CreditCap,SellerTimeZone)
+                VALUES(@Tenant,@Quote,@Customer,@Sku,1,'APPROVED','2026-11-23T01:00:00','2026-11-30T01:00:00',
+                    'legacy-maker','legacy-checker','2026-11-23T01:00:00','B01C-LEGACY-FIXTURE',15000,0,0,0,0,'Asia/Ho_Chi_Minh');
+                INSERT dbo.F04PlanQuote(TenantId,PlanId,PolicyId) VALUES(@Tenant,@Plan,@Quote);
+                """, new { Tenant = tenant, Plan = legacyPlan, Quote = legacyQuote, Customer = legacyCustomer, Sku = legacySku },
+                cancellationToken: ct));
+            var legacyBefore = await Price(false, legacyCustomer, legacySku);
+            Assert.Equal(new App01a2CommandService.FieldBPrice(legacyPlan, legacyQuote, 15000m), legacyBefore);
+            Assert.Null(await Price(true, legacyCustomer, legacySku));
+            var legacyScopeDenied = await Post(makerHttp, b + "/propose", bInput with
+                { CommandId = Guid.NewGuid(), CustomerId = legacyCustomer, ExpectedVersion = 1 }, 404);
+            Assert.Equal("COMMERCIAL_CUSTOMER_UNAVAILABLE", legacyScopeDenied.GetProperty("code").GetString());
+            var legacySkuDenied = await Post(makerHttp, b + "/propose", bInput with
+                { CommandId = Guid.NewGuid(), ExpectedVersion = 3, Quotes = [new(legacySku,"20000","0")] }, 404);
+            Assert.Equal("COMMERCIAL_SKU_UNAVAILABLE", legacySkuDenied.GetProperty("code").GetString());
+            Assert.DoesNotContain((await Catalog(makerHttp,b)).Skus, x => x.Id == legacySku);
+            Assert.DoesNotContain((await Catalog(makerHttp,b)).Customers, x => x.Id == legacyCustomer);
+            var legacyAfter = await Price(false, legacyCustomer, legacySku);
+            Assert.Equal(legacyBefore, legacyAfter);
+            observations.Add(new { stage = "actual-legacy-nonlot-price", legacyCustomer, legacySku, legacyPlan, legacyQuote,
+                expected = 15000m, before = legacyBefore, after = legacyAfter, bScoped = await Price(true, legacyCustomer, legacySku),
+                customerCode = legacyScopeDenied.GetProperty("code").GetString(), skuCode = legacySkuDenied.GetProperty("code").GetString() });
+
+            // A customer with only B approval must not Confirm A or acquire a
+            // legacy price via the B-only version, even on the same ready SKU.
+            Guid bOnlyCustomer = Applied(await c1.SaveCustomer(sales,
+                new(Guid.NewGuid(), null, null, "B01C-ONLY-B", "B-only commercial customer"), ct));
+            var onlyInput = bInput with { CommandId = Guid.NewGuid(), CustomerId = bOnlyCustomer, ExpectedVersion = 0 };
+            Guid onlyProposal = Id(await Post(makerHttp, b + "/propose", onlyInput, 200));
+            var onlyView = (await Catalog(checkerHttp, b)).Proposals.Single(x => x.Id == onlyProposal);
+            Guid onlyPlan = Id(await Post(checkerHttp, b + "/approve",
+                new App03CommercialApproveInput(Guid.NewGuid(), onlyProposal, onlyView.Hash, true), 200));
+            var onlyPrice = await Price(true, bOnlyCustomer, sku);
+            Assert.Equal(20000m, onlyPrice?.UnitPrice);
+            Assert.Equal(onlyPlan, onlyPrice?.PlanId);
+            var onlyLegacy = await Price(false, bOnlyCustomer, sku);
+            Assert.Null(onlyLegacy);
+            Guid onlySelection = Applied(await c1.SelectAddress(sales, new(Guid.NewGuid(), bOnlyCustomer, null, null, null,
+                new C1Address("VN", "HN", "DEV", "B01C only B", "Receiver")), ct));
+            Guid onlyDraft = Applied(await commands.DraftC2(sales, new(Guid.NewGuid(), bOnlyCustomer, trip,
+                onlySelection, [new(sku, 1)]), ct));
+            var onlyConfirm = await commands.ConfirmC2(sales, new(Guid.NewGuid(), onlyDraft), ct);
+            Rejected(onlyConfirm, "F04_PRICE_PLAN_REQUIRED");
+            int onlySnapshots = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+                SELECT COUNT(*) FROM dbo.AConfirmedLineSnapshot WHERE TenantId=@Tenant AND AOrderId=@Draft
+                """, new { Tenant = tenant, Draft = onlyDraft }, cancellationToken: ct));
+            Assert.Equal(0, onlySnapshots);
+            observations.Add(new { stage = "only-B-cannot-confirm-A", bOnlyCustomer, onlyProposal, onlyPlan, onlyDraft,
+                bPrice = onlyPrice, legacyPrice = onlyLegacy, confirmStatus = onlyConfirm.Status, onlyConfirm.ReasonCode,
+                onlySnapshots });
             await ObservePrice("before-expiry", 20000m);
             await File.WriteAllTextAsync(clock, "2026-11-24T01:00:00.0000000Z", ct);
             await ObservePrice("half-open-expired", null);
@@ -262,6 +325,21 @@ public sealed partial class B01BCommandJourneyTests
                 ("commands","SELECT ActorId,CommandId,Kind,CONVERT(varchar(64),RequestHash,2) RequestHash,HttpStatus,Code,ResultId FROM dbo.C1Command WHERE TenantId=@Tenant AND Kind IN ('A_COMMERCIAL_PROPOSE','A_COMMERCIAL_APPROVE','B_COMMERCIAL_PROPOSE','B_COMMERCIAL_APPROVE') ORDER BY ActorId,CommandId") })
                 sql.Add(name, JsonSerializer.Deserialize<JsonElement>(await db.QuerySingleAsync<string>(new CommandDefinition(
                     "SELECT (" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES)", new { Tenant = tenant, Customer = customer }, cancellationToken: ct))));
+            foreach (var (label, id) in new[] { ("legacy", legacyCustomer), ("bOnly", bOnlyCustomer) })
+            {
+                foreach (var (suffix, query) in new[] {
+                    ("Plans","SELECT * FROM dbo.F04PricePlan WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Version"),
+                    ("Quotes","SELECT * FROM dbo.C2CommercialPolicy WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Version"),
+                    ("Links","SELECT l.* FROM dbo.F04PlanQuote l JOIN dbo.F04PricePlan p ON p.TenantId=l.TenantId AND p.Id=l.PlanId WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY p.Version"),
+                    ("Approvals","SELECT a.* FROM dbo.App03CommercialApproval a JOIN dbo.App03CommercialProposal p ON p.TenantId=a.TenantId AND p.Id=a.ProposalId WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer"),
+                    ("Proposals","SELECT * FROM dbo.App03CommercialProposal WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Id") })
+                    sql.Add(label + suffix, JsonSerializer.Deserialize<JsonElement>(await db.QuerySingleAsync<string>(new CommandDefinition(
+                        "SELECT (" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES)", new { Tenant = tenant, Customer = id }, cancellationToken: ct))));
+            }
+            Assert.Equal(0, ((JsonElement)sql["legacyApprovals"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["legacyPlans"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["bOnlyApprovals"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["bOnlyPlans"]).GetArrayLength());
             var rawPlans = (JsonElement)sql["plans"];
             var rawQuotes = (JsonElement)sql["quotes"];
             Assert.Equal(3, rawPlans.GetArrayLength());
@@ -293,12 +371,12 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Equal(18000m, legacy?.UnitPrice);
                 Assert.Equal(aPlan, legacy?.PlanId);
             }
-            async Task<App01a2CommandService.FieldBPrice?> Price(bool scoped)
+            async Task<App01a2CommandService.FieldBPrice?> Price(bool scoped, Guid? priceCustomer = null, Guid? priceSku = null)
             {
                 await using var read = await new TenantConnections(cfg, new TestEnvironment()).OpenApp02c1Async(sales, ct);
                 await using var tx = (SqlTransaction)await read.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-                var result = scoped ? await App01a2CommandService.ReadB01CPrice(read, tx, tenant, SalesActor, customer, sku, ct)
-                    : await App01a2CommandService.ReadFieldBPrice(read, tx, tenant, SalesActor, customer, sku, ct);
+                var result = scoped ? await App01a2CommandService.ReadB01CPrice(read, tx, tenant, SalesActor, priceCustomer ?? customer, priceSku ?? sku, ct)
+                    : await App01a2CommandService.ReadFieldBPrice(read, tx, tenant, SalesActor, priceCustomer ?? customer, priceSku ?? sku, ct);
                 await tx.CommitAsync(ct);
                 return result;
             }

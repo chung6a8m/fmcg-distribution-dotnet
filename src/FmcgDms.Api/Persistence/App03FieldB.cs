@@ -72,7 +72,8 @@ public sealed partial class App01a2CommandService
                 JOIN dbo.App03CommercialProposal p ON p.TenantId=a.TenantId AND p.Id=a.ProposalId AND p.Maker=a.Maker
                 JOIN dbo.F04PricePlan f ON f.TenantId=a.TenantId AND f.Id=a.PlanId
                     AND f.CustomerId=p.CustomerId AND f.Version-1=p.ExpectedVersion
-                    AND f.Maker=a.Maker AND f.Checker=a.Checker AND f.ApprovedAtUtc=a.ApprovedAtUtc
+                    AND f.Maker COLLATE Latin1_General_100_BIN2=a.Maker
+                    AND f.Checker COLLATE Latin1_General_100_BIN2=a.Checker AND f.ApprovedAtUtc=a.ApprovedAtUtc
                 JOIN dbo.C1Command m ON m.TenantId=p.TenantId AND m.ActorId=p.Maker AND m.CommandId=p.CommandId
                     AND m.Kind='B_COMMERCIAL_PROPOSE' AND m.HttpStatus=200 AND m.Code='APPLIED' AND m.ResultId=p.Id AND m.HashVersion=1
                 JOIN dbo.C1Command c ON c.TenantId=a.TenantId AND c.ActorId=a.Checker AND c.CommandId=a.CommandId
@@ -110,7 +111,9 @@ public sealed partial class App01a2CommandService
                 WHERE l.TenantId=@Tenant AND l.PlanId=@Plan AND q.CustomerId=f.CustomerId
                     AND q.Decision='APPROVED' AND q.EvidenceRef COLLATE Latin1_General_100_BIN2=f.EvidenceRef COLLATE Latin1_General_100_BIN2
                     AND q.EffectiveFromUtc=f.EffectiveFromUtc AND q.EffectiveUntilUtc=f.EffectiveUntilUtc
-                    AND q.Maker=f.Maker AND q.Checker=f.Checker AND q.ApprovedAtUtc=f.ApprovedAtUtc
+                    AND q.Maker COLLATE Latin1_General_100_BIN2=f.Maker COLLATE Latin1_General_100_BIN2
+                    AND q.Checker COLLATE Latin1_General_100_BIN2=f.Checker COLLATE Latin1_General_100_BIN2
+                    AND q.ApprovedAtUtc=f.ApprovedAtUtc
                     AND q.UnitPrice>0 AND q.DiscountPerUnit=0 AND q.TaxRate=0 AND q.TermsDays=0 AND q.CreditCap=0
                     AND q.SellerTimeZone='Asia/Ho_Chi_Minh'
                 """, new { Tenant = tenant, Plan = plan.Id }, tx, ct))).ToArray();
