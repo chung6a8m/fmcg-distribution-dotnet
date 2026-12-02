@@ -463,7 +463,7 @@ public sealed partial class B01BCommandJourneyTests
     {
         await using var db = new SqlConnection(cs);
         return await db.QuerySingleAsync<RecoveryDb>(new CommandDefinition("""
-            SELECT DB_NAME() AS Name,DB_ID() AS DatabaseId,d.create_date AS CreatedAt,
+            SELECT DB_NAME() AS Name,CONVERT(int,DB_ID()) AS DatabaseId,d.create_date AS CreatedAt,
                 (SELECT Nonce FROM dbo.App00ScratchMarker) AS Nonce,
                 (SELECT RunId FROM dbo.LocalDemoOwner) AS Owner,
                 (SELECT TenantId FROM dbo.AppTenantBinding WHERE Slot=1) AS Tenant,
