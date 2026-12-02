@@ -86,7 +86,11 @@ public sealed partial class B01BCommandJourneyTests
             string hash = (await c1.CommercialCatalog(checker, ct)).Proposals.Single(x => x.Id == proposal).Hash;
             Applied(await c1.ApproveCommercial(checker, new(Guid.NewGuid(), proposal, hash, true), ct));
             var reserve = await NewAReserve(trip, 3);
-            Guid aSource = Applied(await commands.ReserveC2(wh, reserve, ct));
+            Task<BusinessCommandOutcome>? initialReserve = null;
+            await AtGate("A-reserve-stock-allocation-lock", cs, tenant, waits,
+                [() => initialReserve = commands.ReserveC2(wh, reserve, ct)], [1],
+                resource: $"APP01A:STOCK-ALLOC:{tenant}:{warehouse:N}:{sku:N}");
+            Guid aSource = Applied(await initialReserve!);
             Guid aRight = await Right(aSource, "A");
 
             // Fixed expected values. Fields are the existing B oracle (20)
@@ -247,7 +251,11 @@ public sealed partial class B01BCommandJourneyTests
             // and LATE capacity (not just a positive precheck).
             var (reuseTrip, reuseVehicle) = await PrepareTrip(db, tenant, "B01B-MIX-T2", new DateTime(2026, 11, 23));
             var reuse = await NewAReserve(reuseTrip, 4);
-            Guid reuseSource = Applied(await commands.ReserveC2(wh, reuse, ct));
+            Task<BusinessCommandOutcome>? reuseTask = null;
+            await AtGate("A-reuse-lot-lock", cs, tenant, waits,
+                [() => reuseTask = commands.ReserveC2(wh, reuse, ct)], [1],
+                resource: $"DEVF03:RESERVE:{sku:N}:{warehouse:N}");
+            Guid reuseSource = Applied(await reuseTask!);
             steps.Add(new { stage = "A-reuses-B-release", reuseSource, reuse.CommandId, reuseTrip });
             await Check("mixed-A-reuse", reuseTrip, reuseVehicle,
                 [16,192000,null,null,16,7,9,7,0,0,0,0,0,0,0,0,0,0,0,0],
@@ -287,6 +295,66 @@ public sealed partial class B01BCommandJourneyTests
                     AND r.RightKind='B' AND l.Code='THIRD';
                 """, new { Tenant = tenant, Trip = raceTrip, Sku = sku }, cancellationToken: ct));
             Compare("race-third-lot", "bHoldThird", aWins ? 0 : 3, bThird);
+            // Three free THIRD units remain regardless of the A/B winner.
+            // Two real races cover both serializations on the assigned
+            // writer's role-key -> receipt-gate chain. The first waiter owns
+            // the warehouse role key, so it must finish before the second.
+            // Each grant also proves the independent stock/lot applock path.
+            foreach (bool loadFirst in new[] { true, false })
+            {
+                string direction = loadFirst ? "load-first" : "D3-first";
+                var (exitTrip, exitVehicle) = await PrepareTrip(db, tenant,
+                    loadFirst ? "B01B-MIX-T4" : "B01B-MIX-T5", new DateTime(2026, 11, 23));
+                var exitQuota = NewQuota(exitTrip, warehouse, sku, 3);
+                Task<BusinessCommandOutcome>? exitGrantTask = null;
+                await AtGate(direction + "-B-grant-resource-lock", cs, tenant, waits,
+                    [() => exitGrantTask = commands.GrantB01BQuota(wh, exitQuota, ct)], [1],
+                    resource: loadFirst ? $"APP01A:STOCK-ALLOC:{tenant}:{warehouse:N}:{sku:N}"
+                        : $"DEVF03:RESERVE:{sku:N}:{warehouse:N}");
+                Guid exitQuotaSource = Applied(await exitGrantTask!);
+                Guid exitRight = await Right(exitQuotaSource, "B");
+                Assert.Equal("APPLIED", (await commands.OpenB01BVehicle(wh,
+                    new(Guid.NewGuid(), exitTrip, exitRight, true), ct)).Status);
+                var exitLoad = new C3LoadInput(Guid.NewGuid(), exitTrip, [new(exitRight, 3, 3)]);
+                var exitUnload = NewUnload(exitTrip);
+                Task<BusinessCommandOutcome>? exitLoadTask = null, exitUnloadTask = null;
+                Func<Task> startLoad = () => exitLoadTask = commands.LoadB01B(wh, exitLoad, ct);
+                Func<Task> startUnload = () => exitUnloadTask = settlement.UnloadD3Async(wh, exitUnload, ct);
+                await AtGate(direction + "-B-load-vs-D3", cs, tenant, waits,
+                    loadFirst ? [startLoad, startUnload] : [startUnload, startLoad], [1, 1]);
+                var exitLoadResult = await exitLoadTask!;
+                var exitUnloadResult = await exitUnloadTask!;
+                Guid exitReturnSource = Applied(exitUnloadResult);
+                if (loadFirst) Assert.Equal("APPLIED", exitLoadResult.Status);
+                else Rejected(exitLoadResult, "TRIP_NOT_PREPARED");
+                Assert.True((await settlement.UnloadD3Async(wh, exitUnload, ct)).Replayed);
+                var lotFacts = await db.QuerySingleAsync<(decimal Held, decimal Loaded, decimal Returned)>(
+                    new CommandDefinition("""
+                        SELECT
+                            COALESCE((SELECT SUM(h.Quantity) FROM dbo.F03LotHold h
+                                JOIN dbo.F03Lot l ON l.TenantId=h.TenantId AND l.Id=h.LotId
+                                WHERE h.TenantId=@Tenant AND h.StockRightId=@Right AND l.Code='THIRD'),0) AS Held,
+                            COALESCE((SELECT SUM(h.Quantity) FROM dbo.F03LotLoad h
+                                JOIN dbo.TripManifestLine m ON m.TenantId=h.TenantId AND m.Id=h.ManifestLineId
+                                JOIN dbo.F03Lot l ON l.TenantId=h.TenantId AND l.Id=h.LotId
+                                WHERE m.TenantId=@Tenant AND m.StockRightId=@Right AND l.Code='THIRD'),0) AS Loaded,
+                            COALESCE((SELECT SUM(h.Quantity) FROM dbo.App03LotUnload h
+                                JOIN dbo.TripManifestLine m ON m.TenantId=h.TenantId AND m.Id=h.ManifestLineId
+                                JOIN dbo.F03Lot l ON l.TenantId=h.TenantId AND l.Id=h.LotId
+                                WHERE m.TenantId=@Tenant AND m.StockRightId=@Right AND l.Code='THIRD'),0) AS Returned;
+                        """, new { Tenant = tenant, Right = exitRight }, cancellationToken: ct));
+                string stage = "race-" + direction;
+                Compare(stage, "bHoldThird", 3, lotFacts.Held);
+                Compare(stage, "bLoadThird", loadFirst ? 3 : 0, lotFacts.Loaded);
+                Compare(stage, "bReturnThird", loadFirst ? 3 : 0, lotFacts.Returned);
+                await Check(stage, exitTrip, exitVehicle,
+                    [16,192000,0,0,16,13,3,aWins ? 13 : 7,3,0,0,0,0,0,0,3,loadFirst ? 0 : 3,0,0,0],
+                    [0,0,0,0,0,0,0,0,0,0,loadFirst ? 1 : 0,1,16,192000,1]);
+                steps.Add(new { stage, exitTrip, exitVehicle, exitRight, exitQuotaSource, exitReturnSource,
+                    exitQuotaCommandId = exitQuota.CommandId, exitLoadCommandId = exitLoad.CommandId,
+                    exitUnloadCommandId = exitUnload.CommandId, exitLoadResult, exitUnloadResult,
+                    lotFacts = new { lotFacts.Held, lotFacts.Loaded, lotFacts.Returned } });
+            }
             peerAfter = await Digest(peerCs);
             Assert.Equal(peerAfterIntentionalReceipt, peerAfter);
             completed = true;
@@ -380,14 +448,14 @@ public sealed partial class B01BCommandJourneyTests
     // or Task.WhenAll alone. Each invocation uses a new transaction-owned lock
     // holder and independent observer and service SQL connections.
     private async Task AtGate(string stage, string cs, string tenant, List<GateObservation> observations,
-        Func<Task>[] start, int[] expectedGateCounts, Func<Task>? peerWork = null)
+        Func<Task>[] start, int[] expectedGateCounts, Func<Task>? peerWork = null, string? resource = null)
     {
         await using var db = new SqlConnection(cs);
         await using var observer = new SqlConnection(cs);
         await db.OpenAsync(ct);
         await observer.OpenAsync(ct);
         await using var holder = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        string key = "APP03:GR:WRITE:" + tenant; // independent literal; not runtime lock helper
+        string key = resource ?? "APP03:GR:WRITE:" + tenant; // independent literal; not runtime lock helper
         int owner = await db.ExecuteScalarAsync<int>(new CommandDefinition("SELECT @@SPID",
             transaction: holder, cancellationToken: ct));
         int acquired = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
@@ -448,7 +516,7 @@ public sealed partial class B01BCommandJourneyTests
                 WITH GateWaiters AS (
                     SELECT DISTINCT CONVERT(int,w.request_session_id) AS SessionId,
                         w.resource_description AS ResourceDescription,w.request_status AS RequestStatus,
-                        CAST('RECEIPT_GATE' AS varchar(20)) AS Kind,w.request_mode AS RequestMode,
+                        CAST('APPLICATION_GATE' AS varchar(20)) AS Kind,w.request_mode AS RequestMode,
                         CONVERT(int,g.request_session_id) AS BlockedBySpid
                     FROM sys.dm_tran_locks w
                     JOIN sys.dm_tran_locks g ON g.resource_type=w.resource_type
@@ -457,7 +525,11 @@ public sealed partial class B01BCommandJourneyTests
                         AND g.resource_description=w.resource_description
                     WHERE g.request_session_id=@Owner AND w.request_session_id<>@Owner
                         AND w.resource_type=N'APPLICATION' AND w.resource_database_id=DB_ID()
-                        AND CHARINDEX(@Key,w.resource_description)>0
+                        -- SQL Server exposes only the first 32 clear-text
+                        -- characters of a long application lock resource.
+                        -- Equality with the exact granted resource above
+                        -- additionally binds its opaque hash.
+                        AND CHARINDEX(LEFT(@Key,32),w.resource_description)>0
                         AND w.request_owner_type=N'TRANSACTION' AND w.request_mode=N'X' AND w.request_status=N'WAIT'
                         AND g.request_owner_type=N'TRANSACTION' AND g.request_mode=N'X' AND g.request_status=N'GRANT'
                 )
@@ -482,7 +554,7 @@ public sealed partial class B01BCommandJourneyTests
                 ORDER BY SessionId;
                 """, new { Owner = owner, Key = key }, commandTimeout: 2, cancellationToken: ct))).ToArray();
             if (rows.Length == count && rows.Select(x => x.SessionId).Distinct().Count() == count &&
-                rows.Count(x => x.Kind == "RECEIPT_GATE") == directCount)
+                rows.Count(x => x.Kind == "APPLICATION_GATE") == directCount)
                 return rows;
             await Task.Delay(50, ct);
         }
