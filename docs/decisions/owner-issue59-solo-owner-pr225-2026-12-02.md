@@ -1,0 +1,20 @@
+# OWN-ISSUE59-SOLO-OWNER-PR225-20261202 — PR #225 exact-graph Solo-Owner Security Risk Acceptance
+
+**Decision date:** 2026-12-02. **Authority:** repository Owner, explicit user instruction. **PR:** [#225](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/225). **Issue:** #59. **Reviewed candidate:** `e85185dd092d8ce198148a2f96ff48bf4a3940bd`.
+
+Owner expressly stated:
+
+> Tôi phê duyệt phương án 1: Solo-Owner Security Risk Acceptance riêng cho PR #225 và lockfile mới 9b1c0ca7ffb1d16a8fe208cb99f198d81eff4c06. Giữ nguyên expiry, phạm vi synthetic/nonproduction và mọi technical gate. Hãy ghi nhận quyết định, cập nhật pin và kiểm chứng final HEAD.
+
+## Exact approval and limits
+
+- C59-B06 distinct-person Security review is NOT_OBTAINED. The new express exception applies only to PR #225's source-only review of this exact dependency graph. It is not independent human Security approval, does not inherit or broaden the PR #61 exception, and cannot be reused to authorize another PR's dependency or risk changes.
+- Manifest Git blob `2ed2fb8337d5c93bcb524ace36b5c2a06437fe54` (unchanged); previous lockfile `f6c909b2240df9cb25a10916dc4778d86ab4afe3`; approved lockfile `9b1c0ca7ffb1d16a8fe208cb99f198d81eff4c06`. The only difference is `node_modules/terser` version 5.51.2 -> 5.51.4, resolved and integrity, with the same dependencies and dev-only classification. SHA-512 `sha512-VPi1CkDvCWLGUVIToctNBG+NdHbSXwOPjHJnQ3pdB0XknaldnI76wSkAFOGxV2ZdkzOP5d6gpQ5c58XvDghRvw==`. No other package entry changed. The newly approved exact graph becomes the pinned baseline for source/ephemeral CI verification, including main after an authorized merge; this is not a standing separation-of-duties waiver for later changes.
+- The [original direction](owner-issue59-conditional-risk-reclassification-2026-11-19.md), [PR61 exception](owner-issue59-solo-owner-security-acceptance-2026-11-19.md) and [original machine-readable policy](../security/issue59-conditional-risk-policy.json) remain unchanged as historical decisions and retained technical controls. The [new exact-graph record](../security/issue59-pr225-graph-approval.json) records only the newly authorized scope.
+- Picomatch 4.0.7 remains official, exact-integrity, dev-only and NOT_PATCHED. Residual HIGH scanner divergence / technical ReDoS risk is accepted only within the inspected trusted literal glob boundary (APP00A_SYNTHETIC_CI_BUILD_TOOLS_ONLY). No claim that a withdrawn advisory or clean audit repairs the parser.
+- **Expiry: 2026-12-19T00:00:00Z**, unchanged; no automatic extension. Any other graph, version, integrity, advisory, threat-boundary or deployment change requires a new express reassessment. Untrusted glob ingress, aliases/forks, audit ignore/severity reductions, frontend artifact publication, physical PREPROD, production/Pilot admission and real business posting remain prohibited. NO_GO / NOT_VERIFIED outside scope.
+- C59-B01/B02/B03/B04/B05/B07/B08, exact final-HEAD Full CI including all Security aggregates, npm ci and both unchanged audits, Node 26, glob negative cases, frontend/PWA/Playwright and all SQL/tenant regressions remain mandatory. C59-B06 exception changes only reviewer separation, not technical acceptance. No merge or closeout based on this decision alone; verify exact source/integration SHAs and raw artifacts first. The request is to record/update/verify, not merge.
+
+## Evidence boundary
+
+Historical `e85185dd` [security run](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/46777422455) failed C59-B01 frozen lockfile equality as designed; the full audit worker actually installed the candidate and both audits returned zero findings. [APP-00A](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/46777422399) was still in progress at this decision; its result is historical, not acceptance of the amended HEAD. Preserve all prior failures and receipts. The new record and exact pins must pass their positive/negative tests, with no gate skipped. Do not treat the earlier PR61 scope as authorization for this graph. No independent Security APPROVED status asserted.

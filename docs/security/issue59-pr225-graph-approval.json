@@ -1,0 +1,57 @@
+{
+  "schema": "ISSUE59_SCOPED_GRAPH_REAPPROVAL_V1",
+  "decisionId": "OWN-ISSUE59-SOLO-OWNER-PR225-20261202",
+  "priorDecisionId": "OWN-ISSUE59-SOLO-OWNER-20261119",
+  "prNumber": 225,
+  "issueNumber": 59,
+  "reviewedSourceHead": "e85185dd092d8ce198148a2f96ff48bf4a3940bd",
+  "ownerDecision": "EXPLICIT_SOLO_OWNER_SECURITY_RISK_ACCEPTANCE",
+  "reviewSeparationException": {
+    "gate": "C59-B06",
+    "scope": "PR225_EXACT_GRAPH_SOURCE_ONLY",
+    "reviewType": "SOLO_OWNER_RISK_ACCEPTANCE_NOT_INDEPENDENT_SECURITY_REVIEW",
+    "independentApprovalRecorded": false,
+    "ownerAcceptsResidualHighScannerRisk": true,
+    "cannotAuthorizeDeployment": true,
+    "reusableForOtherPrs": false
+  },
+  "scope": "APP00A_SYNTHETIC_CI_BUILD_TOOLS_ONLY",
+  "expiresAtUtc": "2026-12-19T00:00:00Z",
+  "advisoryId": "GHSA-fc5q-39xc-vjpf",
+  "softwareState": "UNPATCHED_NO_PATCH_CLAIM",
+  "previousGraph": {
+    "manifest": "2ed2fb8337d5c93bcb524ace36b5c2a06437fe54",
+    "lockfile": "f6c909b2240df9cb25a10916dc4778d86ab4afe3"
+  },
+  "approvedGraph": {
+    "manifest": "2ed2fb8337d5c93bcb524ace36b5c2a06437fe54",
+    "lockfile": "9b1c0ca7ffb1d16a8fe208cb99f198d81eff4c06"
+  },
+  "dependencyDelta": {
+    "path": "node_modules/terser",
+    "from": "5.51.2",
+    "to": "5.51.4",
+    "changedFields": [
+      "integrity",
+      "resolved",
+      "version"
+    ],
+    "integrity": "sha512-VPi1CkDvCWLGUVIToctNBG+NdHbSXwOPjHJnQ3pdB0XknaldnI76wSkAFOGxV2ZdkzOP5d6gpQ5c58XvDghRvw=="
+  },
+  "permittedPackage": {
+    "path": "node_modules/picomatch",
+    "version": "4.0.7",
+    "resolved": "https://registry.npmjs.org/picomatch/-/picomatch-4.0.7.tgz",
+    "integrity": "sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA==",
+    "devOnly": true
+  },
+  "prohibitions": {
+    "dynamicOrUntrustedGlobPatterns": true,
+    "dependencyAliasOrUnreviewedFork": true,
+    "auditIgnoreOrSeverityReduction": true,
+    "frontendArtifactPublication": true,
+    "physicalPreprodDeployment": true,
+    "productionOrPilotAdmission": true
+  },
+  "finalHeadAcceptance": "REQUIRED_BEFORE_MERGE"
+}
