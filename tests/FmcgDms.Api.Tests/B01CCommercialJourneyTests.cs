@@ -71,8 +71,10 @@ public sealed partial class B01BCommandJourneyTests
             warehouse = Applied(await c1.SaveWarehouse(wh, new(Guid.NewGuid(), null, null, "B01C-MAIN"), ct));
             string version = (await c1.Warehouses(wh, ct)).Single(w => w.Id == warehouse).Version;
             Guid ready = Applied(await c1.PrepareReceipt(wh, new(Guid.NewGuid(), warehouse, version, sku, "EA", "1", true), ct));
-            Applied(await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01C-RECEIPT", null, true,
-                [new(sku, "10", "LOT", "2026-11-30", "12000")]), ct));
+            var receipt = await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01C-RECEIPT", "", true,
+                [new(sku, "10", "LOT", "2026-11-30", "12000")]), ct);
+            Assert.Equal("APPLIED", receipt.Code);
+            Assert.NotNull(receipt.Id);
             Applied(await c1.PromoteSalesStock(wh, new(Guid.NewGuid(), ready, warehouse, sku, version, "10", "120000", true), ct));
             customer = Applied(await c1.SaveCustomer(sales, new(Guid.NewGuid(), null, null, "B01C-C", "B01C customer"), ct));
             var (trip, _) = await PrepareTrip(db, tenant, "B01C-TRIP", new DateTime(2026,11,23));
