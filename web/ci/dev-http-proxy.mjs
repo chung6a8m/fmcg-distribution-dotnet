@@ -42,15 +42,21 @@ export function resumeProxyPort(args) {
 }
 
 export function resumeProxyWitness(enabled, write = console.log) {
+  const c7 = process.env.FMCG_REL755C7_MODE === 'sync' || process.env.FMCG_REL755C7_MODE === 'deferred'
+  const timings = new WeakMap()
   const marker = (req, phase, status, errorCode) => {
     if (!enabled) return
     const identity = resumeIdentity(req)
     if (!identity) return
     try {
+      const stamp = process.hrtime.bigint()
+      if (c7 && phase === 'ingress') timings.set(req, { start: stamp, writeMs: 0 })
+      const timing = c7 ? timings.get(req) : undefined
       write('DEV_HTTP_PROXY ' + JSON.stringify({
         schema: 'DEV_HTTP_PROXY_V1', ...identity, phase, vitePid: process.pid,
-        utc: new Date().toISOString(), ...(status === undefined ? {} : { status }), ...(errorCode === undefined ? {} : { errorCode })
+        utc: new Date().toISOString(), ...(timing ? { elapsedMs: Number(stamp - timing.start) / 1e6, priorLogCallMs: timing.writeMs } : {}), ...(status === undefined ? {} : { status }), ...(errorCode === undefined ? {} : { errorCode })
       }))
+      if (timing) timing.writeMs += Number(process.hrtime.bigint() - stamp) / 1e6
     } catch { /* Diagnostic logging cannot change the proxy outcome. */ }
   }
   const ingress = {

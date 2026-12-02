@@ -278,14 +278,25 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
         Exception? diagnosticFailure = null;
         try
         {
-            using var response=await client.SendAsync(request,ct);
+            using var response = ticket?.Trace is { } timing
+                ? await timing.Send(client, request, ct) : await client.SendAsync(request, ct);
             diagnosticStatus = (int)response.StatusCode;
+            ticket?.Trace?.Mark("read-enter");
             string body=await response.Content.ReadAsStringAsync(ct);
+            ticket?.Trace?.Mark("read-exit");
+            ticket?.Trace?.Mark("json-enter");
             var parsed=body.TrimStart().StartsWith('{')||body.TrimStart().StartsWith('[') ? JsonSerializer.Deserialize<JsonElement>(body) : default;
             var result=new Reply(response.StatusCode,parsed);
             Guid? sourceId=parsed.ValueKind==JsonValueKind.Object && parsed.TryGetProperty("sourceId",out var value) &&
                 value.ValueKind==JsonValueKind.String && value.TryGetGuid(out Guid id) ? id : null;
-            lock(http) http.Add(new(s.Tenant,role,method.Method,path,(int)response.StatusCode,result.Reason,sourceId));
+            ticket?.Trace?.Mark("json-exit");
+            ticket?.Trace?.Mark("observation-lock-enter");
+            lock (http)
+            {
+                ticket?.Trace?.Mark("observation-lock-acquired");
+                http.Add(new(s.Tenant,role,method.Method,path,(int)response.StatusCode,result.Reason,sourceId));
+            }
+            ticket?.Trace?.Mark("observation-lock-exit");
             return result;
         }
         catch (Exception ex) { diagnosticFailure = ex; throw; }

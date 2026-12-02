@@ -25,7 +25,7 @@ internal static class App03SettlementHttpWitness
 
     internal static async Task ObserveSession(Context? witness, string checkpoint, string tenant,
         string expectedSession, bool allowForbidden, int apiPid, int vitePid, TimeSpan timeout,
-        CancellationToken caller, Func<string?, Task<HttpResponseMessage>> send)
+        CancellationToken caller, Func<string?, Task<HttpResponseMessage>> send, Action<string>? mark = null)
     {
         if (witness is null)
         {
@@ -47,10 +47,17 @@ internal static class App03SettlementHttpWitness
             if (allowForbidden && response.StatusCode == System.Net.HttpStatusCode.Forbidden)
                 return "EXPECTED_FORBIDDEN";
             response.EnsureSuccessStatusCode();
-            using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync(caller));
+            mark?.Invoke("read-enter");
+            string body = await response.Content.ReadAsStringAsync(caller);
+            mark?.Invoke("read-exit");
+            mark?.Invoke("json-enter");
+            using var payload = JsonDocument.Parse(body);
+            mark?.Invoke("json-exit");
+            mark?.Invoke("assertion-enter");
             if (payload.RootElement.GetProperty("tenantId").GetString() != tenant ||
                 payload.RootElement.GetProperty("sessionId").GetString() != expectedSession)
                 throw new InvalidOperationException("C.1 proxy did not reach the expected tenant runtime.");
+            mark?.Invoke("assertion-exit");
             return "PASSED";
         }
     }

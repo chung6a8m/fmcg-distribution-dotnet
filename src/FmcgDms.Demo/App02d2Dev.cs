@@ -197,16 +197,27 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
         Exception? diagnosticFailure = null;
         try
         {
-            using var response = await client.SendAsync(request, ct);
+            using var response = ticket?.Trace is { } timing
+                ? await timing.Send(client, request, ct) : await client.SendAsync(request, ct);
             diagnosticStatus = (int)response.StatusCode;
+            ticket?.Trace?.Mark("read-enter");
             string body = await response.Content.ReadAsStringAsync(ct);
+            ticket?.Trace?.Mark("read-exit");
+            ticket?.Trace?.Mark("json-enter");
             JsonElement fields = body.TrimStart().StartsWith('{') ? JsonSerializer.Deserialize<JsonElement>(body) : default;
             string? Property(string name) => fields.ValueKind == JsonValueKind.Object &&
                 fields.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.String ? item.GetString() : null;
             var reply = new Reply((int)response.StatusCode, Property("status"), Property("reasonCode") ?? Property("code"),
                 Guid.TryParse(Property("sourceId"), out Guid parsed) ? parsed : null,
                 fields.ValueKind == JsonValueKind.Object && fields.TryGetProperty("replayed", out var replay) && replay.ValueKind == JsonValueKind.True);
-            lock (observations) observations.Add(new { tenant, role, method = method.Method, path, reply });
+            ticket?.Trace?.Mark("json-exit");
+            ticket?.Trace?.Mark("observation-lock-enter");
+            lock (observations)
+            {
+                ticket?.Trace?.Mark("observation-lock-acquired");
+                observations.Add(new { tenant, role, method = method.Method, path, reply });
+            }
+            ticket?.Trace?.Mark("observation-lock-exit");
             return reply;
         }
         catch (Exception ex) { diagnosticFailure = ex; throw; }
