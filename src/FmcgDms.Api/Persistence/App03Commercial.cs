@@ -139,7 +139,7 @@ internal sealed partial class App02c1Service
     {
         if (!connections.UsesApp03BusinessDay)
             throw new UnauthorizedAccessException("APP-03 business day required.");
-        if (b && (!connections.UsesApp05Successor || !connections.UsesApp03Field || !connections.UsesApp03Settlement || !connections.UsesDevF03))
+        if (b && !connections.UsesB01CCommercial)
             throw new UnauthorizedAccessException("Integrated B commercial profile required.");
     }
 

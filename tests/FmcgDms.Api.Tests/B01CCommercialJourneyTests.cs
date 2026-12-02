@@ -60,6 +60,14 @@ public sealed partial class B01BCommandJourneyTests
             cfg["App02D4:Origin"] = "http://127.0.0.1:51889";
             cfg["urls"] = "http://127.0.0.1:51889";
             var connections = new TenantConnections(cfg, new TestEnvironment());
+            Assert.True(connections.UsesB01CCommercial);
+            var finance = Configuration(scratch, clock);
+            finance["App03:Profile"] = App03A1Profile.FinanceName;
+            Assert.True(new TenantConnections(finance, new TestEnvironment()).UsesB01CCommercial);
+            var field = Configuration(scratch, clock);
+            field["App03:Profile"] = App03A1Profile.FieldName;
+            // The direct capability check deliberately avoids starting an incompatible test host.
+            Assert.False(new TenantConnections(field, new TestEnvironment()).UsesB01CCommercial);
             var c1 = new App02c1Service(connections);
             var commands = new App01a2CommandService(connections);
             var sales = Principal(tenant, SalesActor, "sales");
@@ -196,12 +204,42 @@ public sealed partial class B01BCommandJourneyTests
                 observations.Add(new { stage = "version-race", statuses = results.Select(x => (int)x.StatusCode).ToArray() });
             }
             finally { foreach (var response in results) response.Dispose(); }
-            Assert.Equal(20000m, (await Price(true))?.UnitPrice);
+            await ObservePrice("before-expiry", 20000m);
             await File.WriteAllTextAsync(clock, "2026-11-24T01:00:00.0000000Z", ct);
-            Assert.Null(await Price(true)); // half-open expiry; no fallback to A or future version
-            Assert.Equal(18000m, (await Price(false))?.UnitPrice);
+            await ObservePrice("half-open-expired", null);
             await File.WriteAllTextAsync(clock, "2026-11-25T01:00:00.0000000Z", ct);
-            Assert.Equal(22000m, (await Price(true))?.UnitPrice);
+            await ObservePrice("future-version-started", 22000m);
+
+            // An INSERT with the correct marker and plan link is not the maker's
+            // approved quote. Use a rolled-back owned scratch transaction so the
+            // final raw SQL remains the ordinary three approved versions.
+            var selected = Assert.IsType<App01a2CommandService.FieldBPrice>(await Price(true));
+            Guid driftId = Guid.NewGuid();
+            await using (var driftDb = await new TenantConnections(cfg, new TestEnvironment()).OpenApp02c1Async(sales, ct))
+            {
+                await using var driftTx = (SqlTransaction)await driftDb.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+                await driftDb.ExecuteAsync(new CommandDefinition("""
+                    INSERT dbo.C2CommercialPolicy(TenantId,Id,CustomerId,SkuId,Version,Decision,EffectiveFromUtc,EffectiveUntilUtc,
+                        Maker,Checker,ApprovedAtUtc,EvidenceRef,UnitPrice,DiscountPerUnit,TaxRate,TermsDays,CreditCap,SellerTimeZone)
+                    SELECT TenantId,@DriftId,CustomerId,SkuId,Version+1,Decision,EffectiveFromUtc,EffectiveUntilUtc,
+                        Maker,Checker,ApprovedAtUtc,EvidenceRef,UnitPrice+1,DiscountPerUnit,TaxRate,TermsDays,CreditCap,SellerTimeZone
+                    FROM dbo.C2CommercialPolicy WHERE TenantId=@Tenant AND Id=@Quote;
+                    INSERT dbo.F04PlanQuote(TenantId,PlanId,PolicyId) VALUES(@Tenant,@Plan,@DriftId);
+                    """, new { Tenant = tenant, DriftId = driftId, Quote = selected.QuotePolicyId, Plan = selected.PlanId }, driftTx, cancellationToken: ct));
+                decimal injectedPrice = await driftDb.QuerySingleAsync<decimal>(new CommandDefinition("""
+                    SELECT UnitPrice FROM dbo.C2CommercialPolicy WHERE TenantId=@Tenant AND Id=@DriftId
+                    """, new { Tenant = tenant, DriftId = driftId }, driftTx, cancellationToken: ct));
+                var refused = await App01a2CommandService.ReadB01CPrice(driftDb, driftTx, tenant, SalesActor, customer, sku, ct);
+                observations.Add(new { stage = "unapproved-linked-quote", injectedPrice, selected.PlanId, selected.QuotePolicyId,
+                    driftId, observed = refused });
+                Assert.Equal(22001m, injectedPrice);
+                Assert.Null(refused);
+                await driftTx.RollbackAsync(ct);
+            }
+            Assert.Equal(0, await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+                SELECT COUNT(*) FROM dbo.C2CommercialPolicy WHERE TenantId=@Tenant AND Id=@DriftId
+                """, new { Tenant = tenant, DriftId = driftId }, cancellationToken: ct)));
+            await ObservePrice("after-drift-rollback", 22000m);
             Assert.Equal(snapshot, await Confirmation(order));
             Assert.Equal(initialStock, await Stock());
             await db.ExecuteAsync(new CommandDefinition("""
@@ -246,6 +284,15 @@ public sealed partial class B01BCommandJourneyTests
             static Guid Id(JsonElement result) => result.GetProperty("id").GetGuid();
             async Task<App03CommercialCatalog> Catalog(HttpClient client, string route) =>
                 (await client.GetFromJsonAsync<App03CommercialCatalog>(route, ct))!;
+            async Task ObservePrice(string stage, decimal? expected)
+            {
+                var scoped = await Price(true);
+                var legacy = await Price(false);
+                observations.Add(new { stage, expected, scoped, legacy });
+                Assert.Equal(expected, scoped?.UnitPrice);
+                Assert.Equal(18000m, legacy?.UnitPrice);
+                Assert.Equal(aPlan, legacy?.PlanId);
+            }
             async Task<App01a2CommandService.FieldBPrice?> Price(bool scoped)
             {
                 await using var read = await new TenantConnections(cfg, new TestEnvironment()).OpenApp02c1Async(sales, ct);

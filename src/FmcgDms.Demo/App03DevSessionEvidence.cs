@@ -1785,7 +1785,7 @@ internal static class App03DevSessionEvidence
                 && bCommercialRecovered.Id == bCommercialResumed.PlanId && bCommercialRecovered.Replayed
                 && bCommercialReplay.Id == bCommercialRecovered.Id && bCommercialReplay.Replayed,
                 "B commercial approval or original command changed on Stop/Resume.");
-            await SaveReceiptCheckpoint("23-b01c-commercial-resume", new { bCommercialResumed, bCommercialRecovered, bCommercialReplay, runId = run.Id });
+            await SaveReceiptCheckpoint("24-b01c-commercial-resume", new { bCommercialResumed, bCommercialRecovered, bCommercialReplay, runId = run.Id });
             var journeyResumedCustody = await JourneyCustodyRead();
             var journeyResumedPosting = await JourneyPostingRead();
             var journeyResumedOpening = await JourneyOpeningRead();
@@ -1834,13 +1834,19 @@ internal static class App03DevSessionEvidence
                 HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
             await Expect(active, commercialApi + "/approve", HttpStatusCode.Forbidden,
                 commercialApproval, active.CommercialCheckerToken);
+            await Expect(active, bCommercialApi, HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, bCommercialApi + "/commands/" + bCommercialApproval.CommandId,
+                HttpStatusCode.Forbidden, token: active.CommercialCheckerToken);
+            await Expect(active, bCommercialApi + "/approve", HttpStatusCode.Forbidden,
+                bCommercialApproval, active.CommercialCheckerToken);
             var afterCheckerResume = await CapturePreservedRows(run);
             Ensure(revokedSnapshot.SequenceEqual(afterCheckerResume), "Revoked checker Resume changed rows or grants.");
             await SaveReceiptCheckpoint("18-commercial-revoked-resume", new
             {
                 commercialApproval.CommandId, checker = App03CommercialRules.CheckerActor,
                 sqlGrantActive = checkerGrant, readStatus = 403, lookupStatus = 403, replayStatus = 403,
-                before = revokedSnapshot, after = afterCheckerResume
+                before = revokedSnapshot, after = afterCheckerResume,
+                bCommandId = bCommercialApproval.CommandId, bReadStatus = 403, bLookupStatus = 403, bReplayStatus = 403
             });
             await Stop();
 
