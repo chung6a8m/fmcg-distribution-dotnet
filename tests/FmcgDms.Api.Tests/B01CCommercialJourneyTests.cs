@@ -1,0 +1,284 @@
+using System.Data;
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Dapper;
+using FmcgDms.Api.Persistence;
+using FmcgDms.Api.Tenancy;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Xunit;
+
+namespace FmcgDms.Api.Tests;
+
+public sealed partial class B01BCommandJourneyTests
+{
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public async Task B01C_signed_commercial_scope_and_immutable_A_B_versions(string tenant)
+    {
+        const string a = "/api/synthetic/app03/commercial-a";
+        const string b = "/api/synthetic/app03/commercial-b";
+        await using var scratch = new SqlScratchFixture();
+        await scratch.InitializeAsync();
+        string directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), scratch.Nonce)).FullName;
+        string clock = Path.Combine(directory, "clock.utc");
+        string peer = tenant == "tenant-a" ? "tenant-b" : "tenant-a";
+        string cs = tenant == "tenant-a" ? scratch.TenantAConnectionString : scratch.TenantBConnectionString;
+        string peerCs = tenant == "tenant-a" ? scratch.TenantBConnectionString : scratch.TenantAConnectionString;
+        var observations = new List<object>();
+        var sql = new Dictionary<string, object>();
+        bool completed = false;
+        Guid customer = Guid.Empty, sku = Guid.Empty, warehouse = Guid.Empty;
+        string? peerBefore = null, peerAfter = null;
+        try
+        {
+            await File.WriteAllTextAsync(clock, ClockStart, ct);
+            foreach (var (id, dbCs) in new[] { (tenant, cs), (peer, peerCs) })
+            {
+                await using var owned = new SqlConnection(dbCs);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    CREATE TABLE dbo.LocalDemoOwner(RunId char(32) NOT NULL PRIMARY KEY);
+                    INSERT dbo.LocalDemoOwner VALUES(@Nonce);
+                    """, new { scratch.Nonce }, cancellationToken: ct));
+                ScratchMigrator.MigrateApp03A1(dbCs, id, scratch.Nonce, field: true, settlement: true,
+                    finance: true, closeReadiness: true, tripClosure: true, successor: true);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    INSERT dbo.App02ActorRoleGrant(TenantId,ActorId,RoleCode,IsActive,ChangedBy) VALUES
+                        (@Tenant,@WarehouseActor,'warehouse',1,'B01C-fixture'),
+                        (@Tenant,@SalesActor,'sales',1,'B01C-fixture'),
+                        (@Tenant,@CashierActor,'cashier',1,'B01C-fixture'),
+                        (@Tenant,@Checker,'sales',1,'B01C-self-approval-fixture');
+                    """, new { Tenant = id, WarehouseActor, SalesActor, CashierActor, Checker }, cancellationToken: ct));
+            }
+            var cfg = Configuration(scratch, clock);
+            cfg["App02D4:Nonce"] = scratch.Nonce;
+            cfg["App02D4:PartnerKey"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            cfg["App02D4:Origin"] = "http://127.0.0.1:51889";
+            cfg["urls"] = "http://127.0.0.1:51889";
+            var connections = new TenantConnections(cfg, new TestEnvironment());
+            var c1 = new App02c1Service(connections);
+            var commands = new App01a2CommandService(connections);
+            var sales = Principal(tenant, SalesActor, "sales");
+            var wh = Principal(tenant, WarehouseActor, "warehouse");
+            var checker = Principal(tenant, Checker, App03CommercialRules.CheckerRole);
+            await using var db = new SqlConnection(cs);
+            await db.OpenAsync(ct);
+            sku = Applied(await c1.CreateSku(sales, new(Guid.NewGuid(), "B01C-SKU", "B01C lot SKU", "EA"), ct));
+            warehouse = Applied(await c1.SaveWarehouse(wh, new(Guid.NewGuid(), null, null, "B01C-MAIN"), ct));
+            string version = (await c1.Warehouses(wh, ct)).Single(w => w.Id == warehouse).Version;
+            Guid ready = Applied(await c1.PrepareReceipt(wh, new(Guid.NewGuid(), warehouse, version, sku, "EA", "1", true), ct));
+            Applied(await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01C-RECEIPT", null, true,
+                [new(sku, "10", "LOT", "2026-11-30", "12000")]), ct));
+            Applied(await c1.PromoteSalesStock(wh, new(Guid.NewGuid(), ready, warehouse, sku, version, "10", "120000", true), ct));
+            customer = Applied(await c1.SaveCustomer(sales, new(Guid.NewGuid(), null, null, "B01C-C", "B01C customer"), ct));
+            var (trip, _) = await PrepareTrip(db, tenant, "B01C-TRIP", new DateTime(2026,11,23));
+
+            foreach (var (id, dbCs) in new[] { (tenant, cs), (peer, peerCs) })
+            {
+                await using var owned = new SqlConnection(dbCs);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    CREATE TABLE dbo.LocalApp03Bootstrap(Slot int PRIMARY KEY CHECK(Slot=1), Version varchar(40) NOT NULL);
+                    INSERT dbo.LocalApp03Bootstrap VALUES(1,@DayVersion);
+                    CREATE TABLE dbo.LocalApp05Bootstrap(Slot int PRIMARY KEY CHECK(Slot=1), Version varchar(40) NOT NULL);
+                    INSERT dbo.LocalApp05Bootstrap VALUES(1,@CloseVersion);
+                    CREATE TABLE dbo.LocalApp05TripBootstrap(TripId uniqueidentifier PRIMARY KEY REFERENCES dbo.Trip(Id));
+                    INSERT dbo.LocalApp05TripBootstrap SELECT Id FROM dbo.Trip WHERE TenantId=@Tenant AND BusinessDate IS NOT NULL;
+                    """, new { Tenant = id, DayVersion = App03A1Profile.DayBootstrapVersion,
+                        CloseVersion = App03A1Profile.CloseReadinessBootstrapVersion }, cancellationToken: ct));
+            }
+            peerBefore = await Digest(peerCs);
+            using var baseFactory = scratch.CreateFactory();
+            using var factory = baseFactory.WithWebHostBuilder(builder =>
+                builder.ConfigureAppConfiguration((_, config) => config.AddConfiguration(cfg)));
+            using var makerHttp = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, SalesActor, ["sales"]);
+            using var checkerHttp = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, Checker, [App03CommercialRules.CheckerRole]);
+            using var dualHttp = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, Checker, ["sales",App03CommercialRules.CheckerRole]);
+            using var peerHttp = SqlScratchFixture.WithTenant(factory.CreateClient(), peer, Checker, [App03CommercialRules.CheckerRole]);
+            using var warehouseHttp = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, WarehouseActor, ["warehouse"]);
+            var from = DateTimeOffset.Parse(ClockStart);
+            var aInput = new App03CommercialProposalInput(Guid.NewGuid(), customer, 0, from, from.AddDays(7),
+                "EXCLUSIVE", "0", 7, "1000000", [new(sku, "18000", "0")], true);
+            Guid aProposal = Id(await Post(makerHttp, a + "/propose", aInput, 200));
+            var aView = (await Catalog(checkerHttp, a)).Proposals.Single(x => x.Id == aProposal);
+            Guid aPlan = Id(await Post(checkerHttp, a + "/approve", new App03CommercialApproveInput(Guid.NewGuid(), aProposal, aView.Hash, true), 200));
+            Assert.Null(await Price(true));
+            Guid order = await ConfirmA("first");
+            string snapshot = await Confirmation(order);
+            var initialStock = await Stock();
+            var bInput = aInput with { CommandId = Guid.NewGuid(), ExpectedVersion = 1,
+                TermsDays = 0, CreditCap = "0", EffectiveUntilUtc = from.AddDays(1), Quotes = [new(sku, "20000", "0")] };
+            await Post(makerHttp, b + "/propose", bInput with { CommandId = Guid.NewGuid(), TermsDays = 7 }, 400);
+            await Post(makerHttp, b + "/propose", bInput with { CommandId = Guid.NewGuid(), ExpectedVersion = 0 }, 409);
+            await Post(makerHttp, b + "/propose", bInput with { CommandId = Guid.NewGuid(), EffectiveFromUtc = from.AddDays(-1) }, 409);
+            await Post(checkerHttp, b + "/approve", new App03CommercialApproveInput(Guid.NewGuid(), aProposal, aView.Hash, true), 404);
+            using (var denied = await warehouseHttp.GetAsync(b, ct)) Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            Guid self = Id(await Post(dualHttp, b + "/propose", bInput with { CommandId = Guid.NewGuid() }, 200));
+            var selfView = (await Catalog(checkerHttp, b)).Proposals.Single(x => x.Id == self);
+            Assert.Equal("COMMERCIAL_SELF_APPROVAL", (await Post(dualHttp, b + "/approve",
+                new App03CommercialApproveInput(Guid.NewGuid(), self, selfView.Hash, true), 409)).GetProperty("code").GetString());
+
+            Guid bProposal = Id(await Post(makerHttp, b + "/propose", bInput, 200));
+            Assert.Equal(bProposal, Id(await Post(makerHttp, b + "/propose", bInput, 200)));
+            await Post(makerHttp, a + "/propose", bInput, 409);
+            await Post(makerHttp, b + "/propose", bInput with { Quotes = [new(sku, "21000", "0")] }, 409);
+            var bView = (await Catalog(checkerHttp, b)).Proposals.Single(x => x.Id == bProposal);
+            Assert.DoesNotContain((await Catalog(checkerHttp, a)).Proposals, x => x.Id == bProposal);
+            Assert.DoesNotContain((await Catalog(peerHttp, b)).Proposals, x => x.Id == bProposal);
+            Assert.Null(await Price(true));
+            var approve = new App03CommercialApproveInput(Guid.NewGuid(), bProposal, bView.Hash, true);
+            await Post(makerHttp, b + "/approve", approve, 403);
+            await Post(peerHttp, b + "/approve", approve, 404);
+            await Post(checkerHttp, a + "/approve", approve with { CommandId = Guid.NewGuid() }, 404);
+            await Post(checkerHttp, b + "/approve", approve with { CommandId = Guid.NewGuid(), ProposalHash = aView.Hash }, 409);
+            // Fail after C1, plan, quote and link insert; the whole SQL transaction must roll back.
+            await db.ExecuteAsync(new CommandDefinition("""
+                CREATE TRIGGER dbo.TR_B01C_Inject ON dbo.App03CommercialApproval AFTER INSERT AS
+                    THROW 51996, 'B01C controlled rollback', 1;
+                """, cancellationToken: ct));
+            try
+            {
+                var fault = await Assert.ThrowsAsync<SqlException>(() => c1.ApproveCommercial(checker, approve, ct, b: true));
+                Assert.Equal(51996, fault.Number);
+                Assert.Null(await c1.CommercialOutcome(checker, approve.CommandId, ct, b: true));
+                Assert.Null(await Price(true));
+                Assert.Equal(1, await db.ExecuteScalarAsync<int>(new CommandDefinition(
+                    "SELECT COUNT(*) FROM dbo.F04PricePlan WHERE TenantId=@Tenant AND CustomerId=@Customer",
+                    new { Tenant = tenant, Customer = customer }, cancellationToken: ct)));
+                observations.Add(new { stage = "rollback", sqlError = fault.Number, receiptAbsent = true, bPriceAbsent = true });
+            }
+            finally { await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_B01C_Inject", cancellationToken: ct)); }
+            Guid bPlan = Id(await Post(checkerHttp, b + "/approve", approve, 200));
+            Assert.Equal(bPlan, Id(await Post(checkerHttp, b + "/approve", approve, 200)));
+            using (var lookup = await checkerHttp.GetAsync(b + "/commands/" + approve.CommandId, ct))
+            {
+                Assert.Equal(HttpStatusCode.OK, lookup.StatusCode);
+                Assert.Equal(bPlan, Id((await lookup.Content.ReadFromJsonAsync<JsonElement>(ct))));
+            }
+            using (var lookup = await checkerHttp.GetAsync(a + "/commands/" + approve.CommandId, ct))
+                Assert.Equal(HttpStatusCode.NotFound, lookup.StatusCode);
+            Assert.Equal(20000m, (await Price(true))?.UnitPrice);
+            Assert.Equal(bPlan, (await Price(true))?.PlanId);
+            Assert.Equal(18000m, (await Price(false))?.UnitPrice);
+            Assert.Equal(aPlan, (await Price(false))?.PlanId);
+            Assert.Equal(snapshot, await Confirmation(order));
+            Assert.Equal(initialStock, await Stock());
+
+            // Two new proposals compete for the same expected customer version.
+            var future = bInput with { CommandId = Guid.NewGuid(), ExpectedVersion = 2,
+                EffectiveFromUtc = from.AddDays(2), EffectiveUntilUtc = from.AddDays(4), Quotes = [new(sku, "22000", "0")] };
+            Guid f1 = Id(await Post(makerHttp, b + "/propose", future, 200));
+            Guid f2 = Id(await Post(makerHttp, b + "/propose", future with { CommandId = Guid.NewGuid() }, 200));
+            var views = (await Catalog(checkerHttp, b)).Proposals;
+            var raceInputs = new[] { f1, f2 }.Select(id => new App03CommercialApproveInput(Guid.NewGuid(), id,
+                views.Single(x => x.Id == id).Hash, true)).ToArray();
+            var results = await Task.WhenAll(raceInputs.Select(x => checkerHttp.PostAsJsonAsync(b + "/approve", x, ct)));
+            try
+            {
+                Assert.Equal(new[] { 200, 409 }, results.Select(x => (int)x.StatusCode).Order().ToArray());
+                observations.Add(new { stage = "version-race", statuses = results.Select(x => (int)x.StatusCode).ToArray() });
+            }
+            finally { foreach (var response in results) response.Dispose(); }
+            Assert.Equal(20000m, (await Price(true))?.UnitPrice);
+            await File.WriteAllTextAsync(clock, "2026-11-24T01:00:00.0000000Z", ct);
+            Assert.Null(await Price(true)); // half-open expiry; no fallback to A or future version
+            Assert.Equal(18000m, (await Price(false))?.UnitPrice);
+            await File.WriteAllTextAsync(clock, "2026-11-25T01:00:00.0000000Z", ct);
+            Assert.Equal(22000m, (await Price(true))?.UnitPrice);
+            Assert.Equal(snapshot, await Confirmation(order));
+            Assert.Equal(initialStock, await Stock());
+            await db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.App03CommercialCheckerGrant SET IsActive=0 WHERE TenantId=@Tenant AND ActorId=@Checker
+                """, new { Tenant = tenant, Checker }, cancellationToken: ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new App02c1Service(new TenantConnections(cfg, new TestEnvironment()))
+                .CommercialOutcome(checker, approve.CommandId, ct, b: true));
+            await Post(checkerHttp, b + "/approve", approve, 403);
+            // Same database via fresh service instances is a service reopen, not actual OS/launcher Resume.
+            Assert.Equal(22000m, (await Price(true))?.UnitPrice);
+            peerAfter = await Digest(peerCs);
+            Assert.Equal(peerBefore, peerAfter);
+
+            foreach (var (name, query) in new[] {
+                ("plans","SELECT * FROM dbo.F04PricePlan WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Version"),
+                ("quotes","SELECT * FROM dbo.C2CommercialPolicy WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Version"),
+                ("links","SELECT l.* FROM dbo.F04PlanQuote l JOIN dbo.F04PricePlan p ON p.TenantId=l.TenantId AND p.Id=l.PlanId WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY p.Version"),
+                ("approvals","SELECT a.* FROM dbo.App03CommercialApproval a JOIN dbo.App03CommercialProposal p ON p.TenantId=a.TenantId AND p.Id=a.ProposalId WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY a.PlanId"),
+                ("proposals","SELECT * FROM dbo.App03CommercialProposal WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Id"),
+                ("commands","SELECT ActorId,CommandId,Kind,CONVERT(varchar(64),RequestHash,2) RequestHash,HttpStatus,Code,ResultId FROM dbo.C1Command WHERE TenantId=@Tenant AND Kind IN ('A_COMMERCIAL_PROPOSE','A_COMMERCIAL_APPROVE','B_COMMERCIAL_PROPOSE','B_COMMERCIAL_APPROVE') ORDER BY ActorId,CommandId") })
+                sql.Add(name, JsonSerializer.Deserialize<JsonElement>(await db.QuerySingleAsync<string>(new CommandDefinition(
+                    "SELECT (" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES)", new { Tenant = tenant, Customer = customer }, cancellationToken: ct))));
+            var rawPlans = (JsonElement)sql["plans"];
+            var rawQuotes = (JsonElement)sql["quotes"];
+            Assert.Equal(3, rawPlans.GetArrayLength());
+            Assert.Equal(3, rawQuotes.GetArrayLength());
+            Assert.Equal(new[] { 18000m, 20000m, 22000m }, rawQuotes.EnumerateArray().Select(q => q.GetProperty("UnitPrice").GetDecimal()).ToArray());
+            Assert.Equal(new[] { 1, 2, 3 }, rawPlans.EnumerateArray().Select(q => q.GetProperty("Version").GetInt32()).ToArray());
+            Assert.Equal(3, ((JsonElement)sql["links"]).GetArrayLength());
+            Assert.Equal(3, ((JsonElement)sql["approvals"]).GetArrayLength());
+            sql["aSnapshot"] = snapshot; sql["stockBefore"] = initialStock; sql["stockAfter"] = await Stock();
+            completed = true;
+
+            async Task<JsonElement> Post<T>(HttpClient http, string route, T body, int expected)
+            {
+                using var response = await http.PostAsJsonAsync(route, body, ct);
+                observations.Add(new { route, expected, actual = (int)response.StatusCode });
+                Assert.Equal(expected, (int)response.StatusCode);
+                if (expected == 403) return default;
+                return await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+            }
+            static Guid Id(JsonElement result) => result.GetProperty("id").GetGuid();
+            async Task<App03CommercialCatalog> Catalog(HttpClient client, string route) =>
+                (await client.GetFromJsonAsync<App03CommercialCatalog>(route, ct))!;
+            async Task<App01a2CommandService.FieldBPrice?> Price(bool scoped)
+            {
+                await using var read = await new TenantConnections(cfg, new TestEnvironment()).OpenApp02c1Async(sales, ct);
+                await using var tx = (SqlTransaction)await read.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+                var result = scoped ? await App01a2CommandService.ReadB01CPrice(read, tx, tenant, SalesActor, customer, sku, ct)
+                    : await App01a2CommandService.ReadFieldBPrice(read, tx, tenant, SalesActor, customer, sku, ct);
+                await tx.CommitAsync(ct);
+                return result;
+            }
+            async Task<Guid> ConfirmA(string label)
+            {
+                Guid selection = Applied(await c1.SelectAddress(sales, new(Guid.NewGuid(), customer, null, null, null,
+                    new C1Address("VN", "HN", "DEV", "B01C " + label, "Receiver")), ct));
+                Guid draft = Applied(await commands.DraftC2(sales, new(Guid.NewGuid(), customer, trip, selection, [new(sku, 1)]), ct));
+                Applied(await commands.ConfirmC2(sales, new(Guid.NewGuid(), draft), ct));
+                return draft;
+            }
+            async Task<string> Confirmation(Guid draft) => await db.QuerySingleAsync<string>(new CommandDefinition("""
+                SELECT (SELECT s.* FROM dbo.AConfirmedLineSnapshot s WHERE TenantId=@Tenant AND AOrderId=@Draft
+                    FOR JSON PATH, INCLUDE_NULL_VALUES)
+                """, new { Tenant = tenant, Draft = draft }, cancellationToken: ct));
+            async Task<decimal[]> Stock()
+            {
+                var row = (IDictionary<string,object>)await db.QuerySingleAsync(new CommandDefinition("""
+                    SELECT p.OnHandBaseQuantity AS quantity,p.AllocatedBaseQuantity AS allocated,b.OnHandCostAmount AS value,
+                        (SELECT COUNT(*) FROM dbo.BQuota) AS quota,
+                        (SELECT COUNT(*) FROM dbo.SaleDelivery) AS sales,
+                        (SELECT COUNT(*) FROM dbo.ReceivableOpenItem) AS ar,
+                        (SELECT COUNT(*) FROM dbo.LedgerEffect) AS ledger
+                    FROM dbo.StockPool p JOIN dbo.PhysicalStockBalance b
+                        ON b.TenantId=p.TenantId AND b.StockLocationId=p.StockLocationId AND b.SkuId=p.SkuId
+                    WHERE p.TenantId=@Tenant AND p.StockLocationId=@Warehouse AND p.SkuId=@Sku
+                    """, new { Tenant = tenant, Warehouse = warehouse, Sku = sku }, cancellationToken: ct));
+                return row.Values.Select(v => Convert.ToDecimal(v)).ToArray();
+            }
+        }
+        finally
+        {
+            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01c-{tenant}-commercial",
+                new { schema = "DEV_B01C_COMMERCIAL_SQL_V1", scope = "SIGNED_TESTSERVER_SQL",
+                    tenant, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
+                        Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
+                    workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
+                    runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                    customer, sku, warehouse, completed, peerBefore, peerAfter, observations, rawSql = sql }, CancellationToken.None);
+            File.Delete(clock);
+            Directory.Delete(directory);
+        }
+    }
+}
