@@ -213,7 +213,7 @@ public sealed partial class B01BCommandJourneyTests
                 using (var owner = RecoveryClient(first.BaseAddress, tenant, WarehouseActor, "warehouse", key))
                     await ExpectGet(owner, lookupPath, HttpStatusCode.NotFound, stage + "-unknown-before");
                 var previous = await ReadCommand(producer, commandId, stage);
-                Add(stage + "-before", "commandCount", 0, previous is null ? 0 : 1);
+                Add(stage + "-before", "commandCount", 0, previous?.CommandCount ?? 0);
                 string before = await RecoveryDigest(cs);
                 string transport;
                 string callerError;
@@ -251,7 +251,7 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Equal(sourceExpected, audit.SourceId.HasValue);
                 Assert.Matches("^[0-9A-F]{64}$", audit.PayloadHash);
                 Assert.True(audit.HashVersion > 0);
-                Add(stage + "-committed", "commandCount", 1, 1);
+                Add(stage + "-committed", "commandCount", 1, audit.CommandCount);
                 Add(stage + "-committed", "sourceCount", sourceExpected ? 1 : 0, audit.SourceCount);
                 Add(stage + "-committed", "scopeCount", 1, audit.ScopeCount);
                 await Check(stage + "-committed", expected);
@@ -269,10 +269,12 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.True(stopped.Exited);
                 Assert.NotNull(stopped.StoppedUtc);
                 host = null;
-                Assert.Equal(audit, await ReadCommand(producer, commandId, stage));
-                Assert.Equal(committed, await RecoveryDigest(cs));
+                var stoppedAudit = await ReadCommand(producer, commandId, stage);
+                string stoppedDigest = await RecoveryDigest(cs);
+                Assert.Equal(audit, stoppedAudit);
+                Assert.Equal(committed, stoppedDigest);
                 await Check(stage + "-stopped", expected);
-                steps.Add(new { stage = stage + "-stopped", process = stopped, committedDigest = committed });
+                steps.Add(new { stage = stage + "-stopped", process = stopped, audit = stoppedAudit, committedDigest = committed, stoppedDigest });
 
                 phase = stage + "-resume";
                 var resumed = await StartB01BProcess(scratch, key, ct);
@@ -281,17 +283,28 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.NotEqual(stopped.Pid, running.Pid);
                 Assert.True(running.StartedUtc >= stopped.StoppedUtc!.Value);
                 Assert.False(running.Exited);
-                Assert.Equal(mainIdentity, await RecoveryDbIdentity(cs));
-                Assert.Equal(peerIdentity, await RecoveryDbIdentity(peerCs));
-                Assert.Equal(clockHash, Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(clock, ct))));
-                Assert.Equal(committed, await RecoveryDigest(cs));
-                Assert.Equal(audit, await ReadCommand(producer, commandId, stage));
+                var resumedMain = await RecoveryDbIdentity(cs);
+                var resumedPeer = await RecoveryDbIdentity(peerCs);
+                string resumedClockHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(clock, ct)));
+                string resumedDigest = await RecoveryDigest(cs);
+                var resumedAudit = await ReadCommand(producer, commandId, stage);
+                Assert.Equal(mainIdentity, resumedMain);
+                Assert.Equal(peerIdentity, resumedPeer);
+                Assert.Equal(clockHash, resumedClockHash);
+                Assert.Equal(committed, resumedDigest);
+                Assert.Equal(audit, resumedAudit);
                 await Check(stage + "-resumed", expected);
                 using var restoredOwner = RecoveryClient(resumed.BaseAddress, tenant, WarehouseActor, "warehouse", key);
+                var session = await ExpectGet(restoredOwner, "/api/synthetic/app02d3/session", HttpStatusCode.OK, stage + "-signed-session");
+                Assert.Equal(tenant, session.GetProperty("tenantId").GetString());
+                Assert.Equal(WarehouseActor, session.GetProperty("actorId").GetString());
+                Assert.Equal(scratch.Nonce, session.GetProperty("sessionId").GetString());
+                Assert.Equal("warehouse", Assert.Single(session.GetProperty("roles").EnumerateArray()).GetString());
                 var recovered = await ExpectGet(restoredOwner, lookupPath, HttpStatusCode.OK, stage + "-lookup");
                 AssertOutcome(recovered, audit, replayed: true);
-                steps.Add(new { stage = stage + "-resumed", process = running, previousProcess = stopped, mainIdentity,
-                    peerIdentity, clockHash, recovered, committedDigest = committed });
+                steps.Add(new { stage = stage + "-resumed", process = running, previousProcess = stopped,
+                    mainIdentity = resumedMain, peerIdentity = resumedPeer, clockHash = resumedClockHash,
+                    session, recovered, audit = resumedAudit, committedDigest = committed, resumedDigest });
 
                 phase = stage + "-authorization";
                 using (var otherTenant = RecoveryClient(resumed.BaseAddress, peer, WarehouseActor, "warehouse", key))
@@ -324,17 +337,20 @@ public sealed partial class B01BCommandJourneyTests
                 phase = stage + "-replay";
                 var replay = await ExpectPost(restoredOwner, path, original, HttpStatusCode.OK, stage + "-replay");
                 AssertOutcome(replay, audit, replayed: true);
-                Assert.Equal(committed, await RecoveryDigest(cs));
+                string replayDigest = await RecoveryDigest(cs);
+                Assert.Equal(committed, replayDigest);
                 var changed = await ExpectPost(restoredOwner, path, conflict, HttpStatusCode.Conflict, stage + "-conflict");
                 Assert.Equal("CONFLICT", changed.GetProperty("status").GetString());
                 Assert.Equal("IDEMPOTENCY_PAYLOAD_MISMATCH", changed.GetProperty("reasonCode").GetString());
                 string after = await RecoveryDigest(cs);
                 Assert.Equal(committed, after);
-                Assert.Equal(audit, await ReadCommand(producer, commandId, stage));
+                var finalAudit = await ReadCommand(producer, commandId, stage);
+                Assert.Equal(audit, finalAudit);
                 await Check(stage + "-after-recovery", expected);
-                Assert.Equal(peerBefore, await RecoveryDigest(peerCs));
+                string peerDigest = await RecoveryDigest(peerCs);
+                Assert.Equal(peerBefore, peerDigest);
                 steps.Add(new { stage = stage + "-recovery-verified", original, conflict, recovered, replay, changed,
-                    audit, committedDigest = committed, afterDigest = after });
+                    audit = finalAudit, committedDigest = committed, replayDigest, afterDigest = after, peerDigest });
                 return audit;
             }
 
@@ -342,6 +358,7 @@ public sealed partial class B01BCommandJourneyTests
                 await db.QuerySingleOrDefaultAsync<RecoveryAudit>(new CommandDefinition("""
                     SELECT c.Id,c.Status,c.OutcomeCode,c.ReasonCode,
                         CONVERT(varchar(64),c.PayloadHash,2) AS PayloadHash,CONVERT(int,c.PayloadHashVersion) AS HashVersion,
+                        COUNT(*) OVER() AS CommandCount,
                         (SELECT s.Id FROM dbo.BusinessSource s WHERE s.TenantId=c.TenantId AND s.BusinessCommandId=c.Id) AS SourceId,
                         (SELECT COUNT(*) FROM dbo.BusinessSource s WHERE s.TenantId=c.TenantId AND s.BusinessCommandId=c.Id) AS SourceCount,
                         CASE WHEN @Stage='unload' THEN
@@ -438,7 +455,7 @@ public sealed partial class B01BCommandJourneyTests
     }
 
     private sealed record RecoveryAudit(Guid Id, string Status, string OutcomeCode, string? ReasonCode,
-        string PayloadHash, int HashVersion, Guid? SourceId, int SourceCount, int ScopeCount);
+        string PayloadHash, int HashVersion, int CommandCount, Guid? SourceId, int SourceCount, int ScopeCount);
     private sealed record RecoveryDb(string Name, int DatabaseId, DateTime CreatedAt, string Nonce,
         string Owner, string Tenant, string Versions);
 
@@ -520,6 +537,8 @@ public sealed partial class B01BCommandJourneyTests
         start.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
         start.Environment["ASPNETCORE_ENVIRONMENT"] = "IntegrationTest";
         start.Environment["DOTNET_ENVIRONMENT"] = "IntegrationTest";
+        start.Environment["ASPNETCORE_PREVENTHOSTINGSTARTUP"] = "true";
+        start.Environment["ASPNETCORE_HOSTINGSTARTUPASSEMBLIES"] = "";
         start.Environment["B01B_VERIFIER_KEY"] = key;
         start.Environment["DOTNET_NOLOGO"] = "1";
         var host = App01e4ApiProcess.Launch(start, port, workerEnabled: false, AppContext.BaseDirectory);
