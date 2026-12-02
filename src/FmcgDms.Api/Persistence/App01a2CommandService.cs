@@ -164,7 +164,8 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
             if (connections.UsesApp03BusinessDay &&
                 ((loadTrip.HasValue && kind is ("C3_LOAD_MANIFEST" or "D1_LOAD_MANIFEST" or "C3_OPEN_A_VEHICLE"
                     or "D1_LOAD_B_LOT_MANIFEST" or "D1_OPEN_B_VEHICLE"))
-                || kind is "D1_GRANT_B_LOT_QUOTA"))
+                || kind is "D1_GRANT_B_LOT_QUOTA"
+                || (connections.UsesB01BVerifier && kind is ("C2_RESERVE_A" or "D1_GRANT_B_QUOTA"))))
                 await App02a3Sql.Lock(db, tx, "APP03:GR:WRITE:" + tenant, ct);
             if (kind.StartsWith("F08_", StringComparison.Ordinal))
                 await RequireRefundScope(db, tx, tenant, actor, requiredRole, ct);
@@ -519,6 +520,11 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 if (held + delivered + request.BaseQuantity > line.BaseQuantity)
                     return BusinessCommandOutcome.Rejected("A_LINE_OVER_RESERVED");
 
+                if (connections.UsesB01BVerifier && connections.UsesApp05Successor &&
+                    !await B01BWarehouseCompatible(db, tx, tenant, order.TripId.Value, request.StockLocationId, token,
+                        requireD3: false))
+                    return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_MISMATCH");
+
                 IReadOnlyList<F03Pick>? lotPicks = null;
                 if (connections.UsesDevF03 && await IsLotTracked(db, tx, tenant, line.Id, byRight: false, token))
                 {
@@ -710,6 +716,10 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                     """, new { Tenant = tenant, request.SkuId }, tx, token)))
                     return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
                 IReadOnlyList<F03Pick>? bLots = null;
+                if (connections.UsesB01BVerifier && connections.UsesApp05Successor &&
+                    !await B01BWarehouseCompatible(db, tx, tenant, request.TripId, request.StockLocationId, token,
+                        requireD3: b01b))
+                    return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_OR_EXIT_SCOPE_INVALID");
                 if (b01b)
                 {
                     bLots = await PlanB01BQuota(db, tx, tenant, request.StockLocationId, request.SkuId,

@@ -109,7 +109,9 @@ public sealed partial class App01dCashierUnloadService
             mainBalance.OnHandBaseQuantity != mainBalance.SourceBaseQuantity ||
             mainBalance.OnHandCostAmount != mainBalance.SourceCostAmount)
             return (null, "PHYSICAL_SOURCE_DRIFT");
-        if (bLotExit && !await VerifyMainHeldPool(db, tx, tenant, new(warehouse, sku), ct, connections.UsesApp05Successor))
+        if (bLotExit && (!await VerifyMainHeldPool(db, tx, tenant, new(warehouse, sku), ct, connections.UsesApp05Successor)
+            || (truckBalance is not null &&
+                await B01BVehicleOpening.State(db, tx, tenant, vehicle, sku, ct) != "PRESENT")))
             return (null, "B01B_LOT_SOURCE_DRIFT");
         if (truckBalance is not null && (quantity > truckBalance.OnHandBaseQuantity ||
             (!connections.UsesApp03Settlement && quantity != truckBalance.OnHandBaseQuantity) ||

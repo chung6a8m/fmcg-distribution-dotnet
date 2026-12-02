@@ -31,10 +31,32 @@ public sealed partial class App01a2CommandService
         AND (SELECT COUNT(*) FROM dbo.F03Unit u WHERE u.TenantId=k.TenantId AND u.SkuId=k.Id)=1
         """;
 
+    // D3 has a single warehouse anchor for the entire trip. Do not create
+    // a right that its no-sale exit cannot release. A/legacy B allocations
+    // in verifier mode must respect the same anchor once a B lot is held.
+    private static Task<bool> B01BWarehouseCompatible(SqlConnection db, SqlTransaction tx,
+        string tenant, Guid trip, Guid warehouse, CancellationToken ct, bool requireD3) =>
+        db.ExecuteScalarAsync<bool>(Sql("""
+            SELECT CONVERT(bit,CASE WHEN (@RequireD3=0 OR EXISTS(
+                SELECT 1 FROM dbo.D3CashierTrip WHERE TenantId=@Tenant AND TripId=@Trip
+            )) AND ((@RequireD3=0 AND NOT EXISTS(
+                SELECT 1 FROM dbo.StockRight r
+                JOIN dbo.F03LotHold h ON h.TenantId=r.TenantId AND h.StockRightId=r.Id
+                WHERE r.TenantId=@Tenant AND r.TripId=@Trip AND r.RightKind='B'
+            )) OR (
+                NOT EXISTS(SELECT 1 FROM dbo.StockRight WHERE TenantId=@Tenant AND TripId=@Trip
+                    AND StockLocationId<>@Warehouse)
+                AND NOT EXISTS(SELECT 1 FROM dbo.TripManifest WHERE TenantId=@Tenant AND TripId=@Trip
+                    AND (WarehouseLocationId<>@Warehouse OR IsC3=0))
+            )) THEN 1 ELSE 0 END);
+            """, new { Tenant = tenant, Trip = trip, Warehouse = warehouse, RequireD3 = requireD3 }, tx, ct));
+
     internal Task<BusinessCommandOutcome> GrantB01BQuota(ClaimsPrincipal principal, GrantBQuotaCommand input,
         CancellationToken ct)
     {
         RequireB01BVerifier();
+        if (input.TripId == Guid.Empty)
+            return Task.FromResult(BusinessCommandOutcome.Rejected("INVALID_REFERENCE"));
         return GrantQuota(principal, input with { ProducerId = D1Producer(principal) }, d1: true, ct, b01b: true);
     }
 
