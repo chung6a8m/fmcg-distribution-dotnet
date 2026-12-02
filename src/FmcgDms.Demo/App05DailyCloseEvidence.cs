@@ -4,6 +4,7 @@ using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Dapper;
+using FmcgDms.Api.Persistence;
 using Microsoft.Data.SqlClient;
 
 namespace FmcgDms.Demo;
@@ -50,6 +51,20 @@ internal static class App05DailyCloseEvidence
                 throw new InvalidOperationException("Plain Resume did not recover both tenant upgrades at the same origin.");
             await Capture("after-upgrade");
             await Browser(next, "day-two");
+            // The browser has finished its real successor commands. Stop both hosts
+            // before the isolated relational reader witness; never change live custody.
+            await Stop();
+            var lineage = await VerifySuccessorReader(run, ct);
+            await Write("b01a-successor-reader.json", new
+            {
+                schema = "B01A_SUCCESSOR_READER_V1", source, runId = run.Id,
+                sourceHeadSha = Environment.GetEnvironmentVariable("APP00A_SOURCE_HEAD_SHA"),
+                workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+                workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                proof = lineage
+            });
+            if (!lineage.Match)
+                throw new InvalidOperationException("B01A successor reader regression failed; see b01a-successor-reader.json.");
 
             comparisons =
             [
@@ -244,6 +259,92 @@ internal static class App05DailyCloseEvidence
                 }
             }
         }
+    }
+
+    private sealed record SuccessorReaderRight(Guid RightId, Guid BindingId, Guid OrderLineId,
+        Guid OriginTripId, Guid DestinationTripId, Guid WarehouseId, Guid SkuId, Guid? HeldExecutorId, decimal Granted);
+    private sealed record SuccessorReaderProof(SuccessorReaderRight Held, SuccessorReaderRight Reserve,
+        bool HeldWithSuccessor, bool HeldWithoutSuccessor, bool ReserveWithoutLotEvidence,
+        bool ReserveWithSuccessor, bool ReserveWithoutSuccessor, int ReserveManifestCount,
+        decimal ReserveLoaded, int ScratchRowsAfterRollback, int PeerScratchRows, bool Match);
+
+    // Use APP-05.7's actual immutable successor reserve and held-execution chains.
+    // Held is genuinely lot-tracked. The reserve journey is deliberately non-lot;
+    // add only temporary exact lot/hold/load facts inside a nonce-owned transaction
+    // to exercise the reader's typed reserve branch, then roll back. This is NOT
+    // a public lot-promotion, stock write, or new business acceptance test.
+    private static async Task<SuccessorReaderProof> VerifySuccessorReader(DemoRun run, CancellationToken ct)
+    {
+        const string tenant = "tenant-a";
+        await run.Verify(tenant, app03Session: true);
+        await using var db = new SqlConnection(run.Connection(tenant));
+        await db.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        var rights = (await db.QueryAsync<SuccessorReaderRight>(new CommandDefinition("""
+            SELECT e.RightId,e.BindingId,e.OrderLineId,e.OriginTripId,e.DestinationTripId,
+                e.WarehouseId,e.SkuId,e.HeldExecutorId,r.GrantedBaseQuantity AS Granted
+            FROM dbo.App05AExecutionRight e
+            JOIN dbo.StockRight r ON r.TenantId=e.TenantId AND r.Id=e.RightId
+            WHERE e.TenantId=@Tenant;
+            """, new { Tenant = tenant }, tx, cancellationToken: ct))).ToArray();
+        var held = rights.Single(r => r.HeldExecutorId.HasValue);
+        var reserve = rights.Single(r => !r.HeldExecutorId.HasValue);
+        if (held.OriginTripId == held.DestinationTripId || reserve.OriginTripId == reserve.DestinationTripId
+            || held.SkuId == reserve.SkuId || held.HeldExecutorId != held.RightId)
+            throw new InvalidOperationException("B01A expected the two distinct APP-05.7 successor witnesses.");
+
+        Task<bool> Read(SuccessorReaderRight right, bool successor) =>
+            F03LotLineage.ValidWarehousePair(db, tx, tenant, right.WarehouseId, right.SkuId, successor, ct);
+        bool heldWith = await Read(held, true);
+        bool heldWithout = await Read(held, false);
+        bool reserveMissing = await Read(reserve, true);
+        Guid lot = Guid.NewGuid();
+        var fixture = new { Tenant = tenant, reserve.RightId, reserve.WarehouseId, reserve.SkuId, Lot = lot, reserve.Granted };
+        var manifest = await db.QuerySingleAsync<(int Count, decimal Loaded)>(new CommandDefinition("""
+            SELECT COUNT(*) AS Count,COALESCE(SUM(LoadedBaseQuantity),0) AS Loaded
+            FROM dbo.TripManifestLine WHERE TenantId=@Tenant AND StockRightId=@RightId AND IsC3=1
+                AND LoadedBaseQuantity>0;
+            """, fixture, tx, cancellationToken: ct));
+        int pairRights = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+            SELECT COUNT(*) FROM dbo.StockRight WHERE TenantId=@Tenant AND StockLocationId=@WarehouseId AND SkuId=@SkuId;
+            """, fixture, tx, cancellationToken: ct));
+        int existingLotFacts = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+            SELECT (SELECT COUNT(*) FROM dbo.F03LotHold WHERE TenantId=@Tenant AND StockRightId=@RightId)
+                +(SELECT COUNT(*) FROM dbo.F03LotLoad l JOIN dbo.TripManifestLine m
+                    ON m.TenantId=l.TenantId AND m.Id=l.ManifestLineId
+                    WHERE m.TenantId=@Tenant AND m.StockRightId=@RightId);
+            """, fixture, tx, cancellationToken: ct));
+        if (pairRights != 1 || existingLotFacts != 0 || manifest.Count == 0
+            || manifest.Loaded <= 0 || manifest.Loaded > reserve.Granted)
+            throw new InvalidOperationException("B01A reserve contrast must be one real non-lot successor right with committed load.");
+
+        await db.ExecuteAsync(new CommandDefinition("""
+            INSERT dbo.F03Lot(TenantId,Id,SkuId,Code,ExpiresOn)
+                VALUES(@Tenant,@Lot,@SkuId,'B01A-RESERVE-READER','2099-01-01');
+            INSERT dbo.F03LotHold(TenantId,StockRightId,LotId,Quantity)
+                VALUES(@Tenant,@RightId,@Lot,@Granted);
+            INSERT dbo.F03LotLoad(TenantId,ManifestLineId,LotId,Quantity)
+                SELECT TenantId,Id,@Lot,LoadedBaseQuantity FROM dbo.TripManifestLine
+                WHERE TenantId=@Tenant AND StockRightId=@RightId AND IsC3=1 AND LoadedBaseQuantity>0;
+            """, fixture, tx, cancellationToken: ct));
+        bool reserveWith = await Read(reserve, true);
+        bool reserveWithout = await Read(reserve, false);
+        await tx.RollbackAsync(ct);
+
+        const string scratchRowsSql = """
+            SELECT (SELECT COUNT(*) FROM dbo.F03Lot WHERE Id=@Lot)
+                +(SELECT COUNT(*) FROM dbo.F03LotHold WHERE LotId=@Lot)
+                +(SELECT COUNT(*) FROM dbo.F03LotLoad WHERE LotId=@Lot);
+            """;
+        int scratchRows = await db.ExecuteScalarAsync<int>(new CommandDefinition(scratchRowsSql,
+            new { Lot = lot }, cancellationToken: ct));
+        await run.Verify("tenant-b", app03Session: true);
+        await using var peer = new SqlConnection(run.Connection("tenant-b"));
+        int peerRows = await peer.ExecuteScalarAsync<int>(new CommandDefinition(scratchRowsSql,
+            new { Lot = lot }, cancellationToken: ct));
+        return new(held, reserve, heldWith, heldWithout, reserveMissing, reserveWith, reserveWithout,
+            manifest.Count, manifest.Loaded, scratchRows, peerRows,
+            heldWith && !heldWithout && !reserveMissing && reserveWith && !reserveWithout && scratchRows == 0 && peerRows == 0);
     }
 
     private static async Task AddDayOneTrips(DemoRun run, CancellationToken ct)

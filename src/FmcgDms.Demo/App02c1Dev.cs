@@ -63,7 +63,7 @@ internal static class App02c1Dev
         bool d4 = increment == "App02D4";
         bool d3 = d4 || increment == "App02D3";
         bool d2 = increment == "App02D2";
-        bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C4") && D2PeerWitness.Enabled;
+        bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C3" or "App02C4") && D2PeerWitness.Enabled;
         bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
         bool d1 = d3 || d2 || increment == "App02D1";
         if (d1 && mode != "Verify") throw new ArgumentException("D.1 requires Verify mode.");
@@ -339,11 +339,11 @@ internal static class App02c1Dev
             await WaitFor(viteProcess, client, webUrl + "/sales/customers", lifetime.Token);
 
             // Preserve the merged APP-03 resume/catalog path and its original session assertions.
-            // The initial-session witness is exclusive to standalone D2/F01/F06; C.4 observes the browser phase.
+            // Initial-session diagnostics are limited to standalone D2/F01/F06/C.3; C.4 observes the browser phase.
             {
                 await using var initialWitness = sharedHttpWitness && !c4ConnectWitness
                     ? await D2PeerWitness.TryStart(root, source, run,
-                        d2 ? "app02d2" : adjustments ? "dev-f06" : "dev-f01", "initial",
+                        d2 ? "app02d2" : adjustments ? "dev-f06" : increment == "App02C3" ? "app02c3" : "dev-f01", "initial",
                         () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
                 initialWitness?.SelectPhase("initial");
                 foreach (var (tenant, token) in new[] { ("tenant-a", tokenA), ("tenant-b", tokenB) })

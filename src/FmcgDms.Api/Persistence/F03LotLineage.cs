@@ -13,15 +13,10 @@ internal static class F03LotLineage
     {
         // A rights remain bound to the order's origin trip. Only the existing
         // APP-05 successor reserve or held-execution chain can authorize another trip.
-        // Do not reference successor tables in pre-APP-05 schemas.
+        // The canonical execution-right view also requires held child quantity to match
+        // immutable transferred quantity. Never reference it in pre-APP-05 schemas.
         string successorProof = successor ? """
-                            OR EXISTS(SELECT 1 FROM dbo.App05ASuccessorReserve sr
-                                JOIN dbo.App05ASuccessor b ON b.TenantId=sr.TenantId AND b.BindingId=sr.BindingId
-                                WHERE sr.TenantId=r.TenantId AND sr.RightId=r.Id AND sr.OrderLineId=al.Id
-                                    AND sr.DestinationTripId=r.TripId AND sr.WarehouseId=r.StockLocationId
-                                    AND sr.SkuId=r.SkuId AND b.OriginTripId=ao.TripId
-                                    AND b.DestinationTripId=r.TripId AND b.OrderLineId=al.Id AND b.SkuId=r.SkuId)
-                            OR EXISTS(SELECT 1 FROM dbo.App05AHeldExecution e
+                            OR EXISTS(SELECT 1 FROM dbo.App05AExecutionRight e
                                 WHERE e.TenantId=r.TenantId AND e.RightId=r.Id AND e.OrderLineId=al.Id
                                     AND e.OriginTripId=ao.TripId AND e.DestinationTripId=r.TripId
                                     AND e.WarehouseId=r.StockLocationId AND e.SkuId=r.SkuId)
