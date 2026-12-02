@@ -10,8 +10,8 @@ namespace FmcgDms.Demo;
 // Test-only browser driver and independent SQL witness, called by the existing owned DEV verifier.
 internal static class App03CommercialBrowserEvidence
 {
-    internal static async Task Run(string root, string source, DemoRun run, App03DevHost host,
-        Guid sku, Guid trip, CancellationToken ct)
+    internal static async Task<JsonElement> Run(string root, string source, DemoRun run, App03DevHost host,
+        Guid sku, Guid trip, Guid bSku, CancellationToken ct)
     {
         string folder = Directory.CreateDirectory(Path.Combine(root, "TestResults", "app03-2", run.Id,
             "commercial-browser")).FullName;
@@ -35,6 +35,7 @@ internal static class App03CommercialBrowserEvidence
             ?? throw new InvalidOperationException("Missing peer commercial checker credential.");
         start.Environment["APP03_COMMERCIAL_SKU_ID"] = sku.ToString("D");
         start.Environment["APP03_COMMERCIAL_TRIP_ID"] = trip.ToString("D");
+        start.Environment["APP03_B01C_SKU_ID"] = bSku.ToString("D");
         using (var browser = Process.Start(start) ?? throw new InvalidOperationException("Cannot start commercial browser."))
         {
             try
@@ -138,6 +139,57 @@ internal static class App03CommercialBrowserEvidence
             && price.GetProperty("TaxAmount").GetInt64() == 980
             && price.GetProperty("GrossAmount").GetInt64() == 13225,
             "Commercial browser Confirm snapshot/pricing differs from literal expectation.");
+        var bProof = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(
+            Path.Combine(folder, "commercial-b-browser.json"), ct));
+        Require(bProof.GetProperty("skuId").GetGuid() == bSku && bSku != sku, "B commercial fixture differs.");
+        var bArgs = new
+        {
+            Tenant = "tenant-a", Customer = bProof.GetProperty("customerId").GetGuid(),
+            Proposal = bProof.GetProperty("proposalId").GetGuid(), Plan = bProof.GetProperty("planId").GetGuid()
+        };
+        var bRows = new Dictionary<string, JsonElement>();
+        async Task ReadB(string name, string sql) => bRows.Add(name, JsonSerializer.Deserialize<JsonElement>(
+            await db.QuerySingleAsync<string>(new CommandDefinition("SELECT (" + sql
+                + " FOR JSON PATH, INCLUDE_NULL_VALUES)", bArgs, cancellationToken: ct))));
+        await ReadB("proposal", "SELECT * FROM dbo.App03CommercialProposal WHERE TenantId=@Tenant AND Id=@Proposal");
+        await ReadB("approval", "SELECT * FROM dbo.App03CommercialApproval WHERE TenantId=@Tenant AND ProposalId=@Proposal");
+        await ReadB("plan", "SELECT * FROM dbo.F04PricePlan WHERE TenantId=@Tenant AND CustomerId=@Customer");
+        await ReadB("quote", "SELECT * FROM dbo.C2CommercialPolicy WHERE TenantId=@Tenant AND CustomerId=@Customer");
+        await ReadB("link", "SELECT * FROM dbo.F04PlanQuote WHERE TenantId=@Tenant AND PlanId=@Plan");
+        await ReadB("commands", """
+            SELECT ActorId,CommandId,Kind,CONVERT(varchar(64),RequestHash,2) AS RequestHash,HttpStatus,Code,ResultId
+            FROM dbo.C1Command WHERE TenantId=@Tenant AND ResultId IN (@Proposal,@Plan) ORDER BY Kind
+            """);
+        Require(bRows.Where(x => x.Key != "commands").All(x => x.Value.GetArrayLength() == 1)
+            && bRows["commands"].GetArrayLength() == 2, "B approval/receipt cardinality differs.");
+        var bp = bRows["plan"][0];
+        var bq = bRows["quote"][0];
+        string expectedEvidence = "DEV-B-SALES-READY-01C:" + bArgs.Proposal.ToString("N");
+        string bHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            "B_COMMERCIAL_PROPOSE\n" + bRows["proposal"][0].GetProperty("Payload").GetString())));
+        Require(bHash == bProof.GetProperty("proposalHash").GetString()
+            && bp.GetProperty("Id").GetGuid() == bArgs.Plan
+            && bp.GetProperty("Version").GetInt32() == 1
+            && bp.GetProperty("EvidenceRef").GetString() == expectedEvidence
+            && bp.GetProperty("TaxMode").GetString() == "EXCLUSIVE"
+            && bp.GetProperty("OrderDiscount").GetInt64() == 0
+            && bq.GetProperty("SkuId").GetGuid() == bSku
+            && bq.GetProperty("Decision").GetString() == "APPROVED"
+            && bq.GetProperty("EvidenceRef").GetString() == expectedEvidence
+            && bq.GetProperty("UnitPrice").GetDecimal() == 21000
+            && bq.GetProperty("DiscountPerUnit").GetDecimal() == 0
+            && bq.GetProperty("TaxRate").GetDecimal() == 0
+            && bq.GetProperty("TermsDays").GetInt32() == 0
+            && bq.GetProperty("CreditCap").GetDecimal() == 0
+            && bRows["link"][0].GetProperty("PolicyId").GetGuid() == bq.GetProperty("Id").GetGuid()
+            && bRows["approval"][0].GetProperty("PlanId").GetGuid() == bArgs.Plan
+            && bRows["approval"][0].GetProperty("Maker").GetString() == "c1-dev-sales"
+            && bRows["approval"][0].GetProperty("Checker").GetString() == "app03-commercial-checker"
+            && bRows["commands"].EnumerateArray().Select(x => x.GetProperty("Kind").GetString()).SequenceEqual(
+                new[] { "B_COMMERCIAL_APPROVE", "B_COMMERCIAL_PROPOSE" })
+            && bRows["commands"].EnumerateArray().All(x => x.GetProperty("HttpStatus").GetInt32() == 200
+                && x.GetProperty("Code").GetString() == "APPLIED"),
+            "B commercial browser raw SQL differs from literal scope and cash-only expectation.");
         var after = await DevF01Evidence.Capture(run, fences);
         Require(before.SequenceEqual(after), "Commercial browser changed stock, quota, posting or peer facts.");
         await File.WriteAllTextAsync(Path.Combine(folder, "sql-result.json"), JsonSerializer.Serialize(new
@@ -150,6 +202,16 @@ internal static class App03CommercialBrowserEvidence
                 cap = 100000, quantity = 1, basis = 12346, net = 12245, tax = 980, gross = 13225 },
             proof, rawSql = rows, before, after
         }, new JsonSerializerOptions { WriteIndented = true }), ct);
+        await File.WriteAllTextAsync(Path.Combine(folder, "sql-result-b.json"), JsonSerializer.Serialize(new
+        {
+            schema = "DEV_B01C_BROWSER_SQL_V1", status = "PASS", source,
+            sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
+            workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+            workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"), runId = run.Id,
+            expected = new { unitPrice = 21000, taxRate = 0, discount = 0, terms = 0, cap = 0 },
+            proof = bProof, rawSql = bRows, before, after
+        }, new JsonSerializerOptions { WriteIndented = true }), ct);
+        return bProof;
     }
 
     private static void Require(bool condition, string message)
