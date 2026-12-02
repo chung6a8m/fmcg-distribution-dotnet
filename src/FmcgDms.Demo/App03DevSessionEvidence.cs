@@ -1258,7 +1258,8 @@ internal static class App03DevSessionEvidence
 
             await App03CommercialEvidence.Run(root, source, run, active, srSku, srBrowserPair.Command.SkuId,
                 next.Id, srCustomer, srPlan, srApprovedOrder, ct);
-            await App03CommercialBrowserEvidence.Run(root, source, run, active, srSku, next.Id, ct);
+            var bCommercialBrowser = await App03CommercialBrowserEvidence.Run(root, source, run, active, srSku, next.Id,
+                srBrowserPair.Command.SkuId, ct);
 
             var srRacePair = await NewSalesPair("RACE");
             var srRaceReceipt = srRacePair.Receipt with { CommandId = Guid.NewGuid(), SourceNumber = "SR-RACE-IN-02",
@@ -1771,6 +1772,20 @@ internal static class App03DevSessionEvidence
             Ensure(commercialResumed.PlanId == srPlan && commercialResumed.Hash == commercialView.Hash &&
                 commercialRecovered.Id == srPlan && commercialRecovered.Replayed, "Commercial approval did not survive Stop/Resume.");
             await SaveReceiptCheckpoint("17-commercial-resume", new { commercialResumed, commercialRecovered, runId = run.Id });
+            const string bCommercialApi = "/api/synthetic/app03/commercial-b";
+            var bCommercialApproval = bCommercialBrowser.GetProperty("approvalCommand").Deserialize<App03CommercialApproveInput>(
+                new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            var bCommercialCatalog = await Read<App03CommercialCatalog>(active, bCommercialApi, token: active.CommercialCheckerToken);
+            var bCommercialResumed = bCommercialCatalog.Proposals.Single(x => x.Id == bCommercialBrowser.GetProperty("proposalId").GetGuid());
+            var bCommercialRecovered = await Read<C1Outcome>(active, bCommercialApi + "/commands/" + bCommercialApproval.CommandId,
+                token: active.CommercialCheckerToken);
+            var bCommercialReplay = await Read<C1Outcome>(active, bCommercialApi + "/approve", bCommercialApproval, active.CommercialCheckerToken);
+            Ensure(bCommercialResumed.PlanId == bCommercialBrowser.GetProperty("planId").GetGuid()
+                && bCommercialResumed.Hash == bCommercialBrowser.GetProperty("proposalHash").GetString()
+                && bCommercialRecovered.Id == bCommercialResumed.PlanId && bCommercialRecovered.Replayed
+                && bCommercialReplay.Id == bCommercialRecovered.Id && bCommercialReplay.Replayed,
+                "B commercial approval or original command changed on Stop/Resume.");
+            await SaveReceiptCheckpoint("23-b01c-commercial-resume", new { bCommercialResumed, bCommercialRecovered, bCommercialReplay, runId = run.Id });
             var journeyResumedCustody = await JourneyCustodyRead();
             var journeyResumedPosting = await JourneyPostingRead();
             var journeyResumedOpening = await JourneyOpeningRead();
