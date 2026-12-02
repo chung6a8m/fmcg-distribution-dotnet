@@ -208,6 +208,9 @@ internal static partial class App05CloseReadiness
         }
         var right = state.Rights.SingleOrDefault(r => r.RightId == input.OriginalRightId);
         if (right is null) return await Record(new { Code = "A_HELD_RIGHT_INVALID" }, false);
+        if (!await App01a2CommandService.B01BWarehouseCompatible(db, tx, tenant,
+            destination.TripId, right.Warehouse, ct, requireD3: false))
+            return await Record(new { Code = "B01B_TRIP_WAREHOUSE_MISMATCH" }, false);
         if (input.Quantity > right.Held || input.Quantity > binding.Unfilled || input.Quantity > source.CurrentRemaining)
             return await Record(new { Code = "A_HELD_QUANTITY_EXCEEDED" }, false);
         if (!await App01dCashierUnloadService.VerifyMainHeldPool(db, tx, tenant,

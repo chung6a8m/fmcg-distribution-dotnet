@@ -124,6 +124,9 @@ public sealed partial class App01a2CommandService
             Quantity = row.Quantity + releasedB.GetValueOrDefault(row.LotId)
         }).ToArray();
         if (!eligibleOnly) return adjusted;
+        // Do not allocate from a different positive lot to mask a negative
+        // balance in a pair with committed B releases.
+        if (releasedB.Count > 0 && adjusted.Any(row => row.Quantity < 0)) return [];
         var date = await db.ExecuteScalarAsync<DateTime>(Sql($"SELECT {LotBusinessDate}", null, tx, ct));
         return adjusted.Where(row => row.Quantity > 0 && row.ExpiresOn.Date >= date.Date).ToArray();
     }

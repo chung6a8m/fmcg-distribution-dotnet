@@ -157,6 +157,34 @@ public sealed class B01BCommandJourneyTests
             Assert.Equal("CONFLICT", (await commands.GrantB01BQuota(wh, quota with { BaseQuantity = 4 }, ct)).Status);
             Assert.Equal("CONFLICT", (await commands.GrantD1Quota(wh, quota, ct)).Status);
             await Checkpoint("B-quota", trip, vehicle, 10, 120000, null, null, 8, 3, 5, 1, 4, 0, 0, 0, 0, 0, 0);
+            // A second legitimately promoted warehouse/SKU must not be
+            // admitted to the trip with existing B lot rights (D3 has one anchor).
+            Guid otherSku = Applied(await c1.CreateSku(sales,
+                new(Guid.NewGuid(), "B01B-ALT-SKU", "Alternate SKU", "EA"), ct));
+            Guid otherWarehouse = Applied(await c1.SaveWarehouse(wh,
+                new(Guid.NewGuid(), null, null, "B01B-ALT-MAIN"), ct));
+            string otherVersion = (await c1.Warehouses(wh, ct)).Single(w => w.Id == otherWarehouse).Version;
+            Guid otherReady = Applied(await c1.PrepareReceipt(wh,
+                new(Guid.NewGuid(), otherWarehouse, otherVersion, otherSku, "EA", "1", true), ct));
+            Assert.Equal("APPLIED", (await c1.PostReceipt(wh, new(Guid.NewGuid(), otherWarehouse,
+                "B01B-ALT-RECEIPT", null, true, [new(otherSku, "10", "ALT", "2026-11-30", "12000")]), ct)).Code);
+            Applied(await c1.PromoteSalesStock(wh,
+                new(Guid.NewGuid(), otherReady, otherWarehouse, otherSku, otherVersion, "10", "120000", true), ct));
+            var otherWarehouseRejection = await commands.GrantB01BQuota(wh, NewQuota(trip, otherWarehouse, otherSku, 1), ct);
+            Rejected(otherWarehouseRejection, "B01B_TRIP_WAREHOUSE_OR_EXIT_SCOPE_INVALID");
+            // Directly witness the shared guard called by successor reserve,
+            // transfer and materialization against the same real B right.
+            await using (var checkTx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct))
+            {
+                Assert.False(await App01a2CommandService.B01BWarehouseCompatible(db, checkTx, tenant,
+                    trip, otherWarehouse, ct, requireD3: false));
+                Assert.True(await App01a2CommandService.B01BWarehouseCompatible(db, checkTx, tenant,
+                    trip, warehouse, ct, requireD3: false));
+                Assert.True(await App01a2CommandService.B01BWarehouseCompatible(db, checkTx, tenant,
+                    quotaOnlyTrip, otherWarehouse, ct, requireD3: false));
+                await checkTx.CommitAsync(ct);
+            }
+            steps.Add(new { otherWarehouse, otherSku, warehouseRejection = otherWarehouseRejection.ReasonCode });
             var load = new C3LoadInput(Guid.NewGuid(), trip, [new(right, 5, 4)]);
             Rejected(await commands.LoadB01B(wh, load with { CommandId = Guid.NewGuid() }, ct), "PHYSICAL_OPENING_REQUIRED");
             Rejected(await commands.LoadD1(wh, load with { CommandId = Guid.NewGuid() }, ct), "D1_QUOTA_NOT_ELIGIBLE");
@@ -220,6 +248,27 @@ public sealed class B01BCommandJourneyTests
 
             // D3 unload returns only the loaded 4; it releases all B quota 5.
             var unload = NewUnload(trip);
+            // Real D3 fault after returned-lot and physical-ledger rows, during
+            // quota release. No source, lot, pool, right or command may survive.
+            string beforeReturnFault = await Digest(connectionString);
+            await db.ExecuteAsync(new CommandDefinition($"""
+                CREATE TRIGGER dbo.TR_B01B_TestReturnRollback ON dbo.D3BQuotaRelease AFTER INSERT AS
+                BEGIN
+                    SET NOCOUNT ON;
+                    IF EXISTS(SELECT 1 FROM inserted WHERE StockRightId='{right:D}')
+                        THROW 51997,'B01B controlled D3 release rollback.',1;
+                END;
+                """, cancellationToken: ct));
+            try
+            {
+                var fault = await Assert.ThrowsAsync<SqlException>(() => settlement.UnloadD3Async(wh, unload, ct));
+                Assert.Equal(51997, fault.Number);
+                Assert.Null(await settlement.D3Outcome(wh, trip, unload.ProducerId, unload.CommandId, ct));
+                string afterReturnFault = await Digest(connectionString);
+                Assert.Equal(beforeReturnFault, afterReturnFault);
+                steps.Add(new { rollbackSqlError = fault.Number, beforeReturnFault, afterReturnFault });
+            }
+            finally { await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_B01B_TestReturnRollback;", cancellationToken: ct)); }
             unloadSource = Applied(await settlement.UnloadD3Async(wh, unload, ct));
             Assert.Equal(unloadSource, (await settlement.D3Outcome(wh, trip, unload.ProducerId, unload.CommandId, ct))?.SourceId);
             Assert.True((await settlement.UnloadD3Async(wh, unload, ct)).Replayed);
@@ -256,6 +305,32 @@ public sealed class B01BCommandJourneyTests
             Assert.Equal(1m, expiry.Lots.Single(l => l.Code == "EARLY").FreeQuantity);
             Rejected(await commands.GrantB01BQuota(wh, NewQuota(newTrip, warehouse, sku, 7), ct));
             Rejected(await commands.GrantB01BQuota(wh, NewQuota(quotaOnlyTrip, warehouse, sku, 1), ct));
+
+            // Actual full-load D3 path after the very lot on the vehicle
+            // expires. Preserve returned quantity and value, not sellability.
+            Guid expiredTripVehicle = await db.QuerySingleAsync<Guid>(new CommandDefinition(
+                "SELECT VehicleLocationId FROM dbo.Trip WHERE TenantId=@Tenant AND Id=@Trip",
+                new { Tenant = tenant, Trip = newTrip }, cancellationToken: ct));
+            var fullQuota = NewQuota(newTrip, warehouse, sku, 6);
+            Guid fullQuotaSource = Applied(await commands.GrantB01BQuota(wh, fullQuota, ct));
+            Guid fullRight = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT r.Id FROM dbo.StockRight r JOIN dbo.BusinessSourceLine l
+                    ON l.TenantId=r.TenantId AND l.Id=r.BusinessSourceLineId
+                WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='B';
+                """, new { Tenant = tenant, Source = fullQuotaSource }, cancellationToken: ct));
+            Assert.Equal("APPLIED", (await commands.OpenB01BVehicle(wh, new(Guid.NewGuid(), newTrip, fullRight, true), ct)).Status);
+            Guid fullLoadSource = Applied(await commands.LoadB01B(wh, new(Guid.NewGuid(), newTrip, [new(fullRight, 6, 6)]), ct));
+            await Checkpoint("B-full-load", newTrip, expiredTripVehicle, 4, 48000, 6, 72000, 3, 3, 6, 0, 6, 0, 6, 0, 0, 0, 0);
+            await File.WriteAllTextAsync(clock, "2026-12-01T01:00:00.0000000Z", ct);
+            Guid expiredReturn = Applied(await settlement.UnloadD3Async(wh, NewUnload(newTrip), ct));
+            await Checkpoint("B-full-expired-return", newTrip, expiredTripVehicle, 10, 120000, 0, 0, 3, 3, 6, 0, 6, 0, 6, 0, 6, 6, 0);
+            var (afterExpiryTrip, _) = await PrepareTrip(db, tenant, "B01B-T5", new DateTime(2026, 12, 1));
+            var expiredPair = Assert.Single((await commands.BReadinessC3(wh, warehouse, afterExpiryTrip, ct))!.Pairs);
+            Assert.Equal(7m, expiredPair.PoolFree);
+            Assert.Equal(0m, expiredPair.EligibleFree);
+            Rejected(await commands.GrantB01BQuota(wh, NewQuota(afterExpiryTrip, warehouse, sku, 1), ct));
+            steps.Add(new { fullQuotaSource, fullRight, fullLoadSource, expiredReturn,
+                returnedAfterExpiryFree = expiredPair.PoolFree, returnedAfterExpiryEligible = expiredPair.EligibleFree });
             peerAfter = await Digest(peerConnection);
             Assert.Equal(peerBefore, peerAfter);
             steps.Add(new { onlySource, onlyReturn, loadSource, unloadSource, expiryFree = expiry.PoolFree,

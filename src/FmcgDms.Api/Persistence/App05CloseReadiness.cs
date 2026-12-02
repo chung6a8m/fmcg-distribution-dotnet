@@ -122,6 +122,11 @@ internal static partial class App05CloseReadiness
         // C.2/D.1 lock the warehouse grant before command and Trip locks.
         if (warehouse)
             await App02a3Sql.RequireRole(db, tx, tenant, actor, "warehouse", ct);
+        // Match B01B grant/load and receipt gate before identity/trip/stock
+        // locks for verifier-mode successor writes. Existing profiles do not
+        // acquire a new tenant gate for their ordinary APP-05 actions.
+        if (command.HasValue && destination.HasValue && connections.UsesB01BVerifier && connections.UsesApp05Successor)
+            await App02a3Sql.Lock(db, tx, "APP03:GR:WRITE:" + tenant, ct);
         if (command.HasValue)
             await App02a3Sql.Lock(db, tx, App02a3Sql.IdentityLock(tenant, "APP05:" + actor, command.Value.ToString("N")), ct);
         Guid[] trips = destination.HasValue ? [trip!.Value, destination.Value] : trip.HasValue ? [trip.Value] : [];

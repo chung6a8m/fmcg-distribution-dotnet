@@ -106,6 +106,9 @@ public sealed partial class App01a2CommandService
         Guid warehouse = rights[lines[0].RightId].WarehouseId;
         if (rights.Values.Any(r => r.WarehouseId != warehouse))
             return BusinessCommandOutcome.Rejected("C3_MIXED_WAREHOUSES");
+        // Includes pending A held execution materialized by this load.
+        if (successor && !await B01BWarehouseCompatible(db, tx, tenant, tripId, warehouse, ct, requireD3: b01b))
+            return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_MISMATCH");
 
         var manifest = new Manifest
         {

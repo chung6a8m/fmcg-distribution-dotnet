@@ -34,7 +34,7 @@ public sealed partial class App01a2CommandService
     // D3 has a single warehouse anchor for the entire trip. Do not create
     // a right that its no-sale exit cannot release. A/legacy B allocations
     // in verifier mode must respect the same anchor once a B lot is held.
-    private static Task<bool> B01BWarehouseCompatible(SqlConnection db, SqlTransaction tx,
+    internal static Task<bool> B01BWarehouseCompatible(SqlConnection db, SqlTransaction tx,
         string tenant, Guid trip, Guid warehouse, CancellationToken ct, bool requireD3) =>
         db.ExecuteScalarAsync<bool>(Sql("""
             SELECT CONVERT(bit,CASE WHEN (@RequireD3=0 OR EXISTS(
@@ -48,6 +48,11 @@ public sealed partial class App01a2CommandService
                     AND StockLocationId<>@Warehouse)
                 AND NOT EXISTS(SELECT 1 FROM dbo.TripManifest WHERE TenantId=@Tenant AND TripId=@Trip
                     AND (WarehouseLocationId<>@Warehouse OR IsC3=0))
+                AND NOT EXISTS(SELECT 1 FROM dbo.App05AHeldTransfer h
+                    JOIN dbo.App05ASuccessor a ON a.TenantId=h.TenantId AND a.BindingId=h.BindingId
+                    WHERE a.TenantId=@Tenant AND a.DestinationTripId=@Trip AND h.WarehouseId<>@Warehouse
+                        AND NOT EXISTS(SELECT 1 FROM dbo.App05AHeldExecution e
+                            WHERE e.TenantId=h.TenantId AND e.RightId=h.SuccessorRightId))
             )) THEN 1 ELSE 0 END);
             """, new { Tenant = tenant, Trip = trip, Warehouse = warehouse, RequireD3 = requireD3 }, tx, ct));
 

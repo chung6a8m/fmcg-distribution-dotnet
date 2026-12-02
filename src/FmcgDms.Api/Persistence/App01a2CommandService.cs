@@ -520,7 +520,7 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 if (held + delivered + request.BaseQuantity > line.BaseQuantity)
                     return BusinessCommandOutcome.Rejected("A_LINE_OVER_RESERVED");
 
-                if (connections.UsesB01BVerifier && connections.UsesApp05Successor &&
+                if (connections.UsesApp05Successor &&
                     !await B01BWarehouseCompatible(db, tx, tenant, order.TripId.Value, request.StockLocationId, token,
                         requireD3: false))
                     return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_MISMATCH");
@@ -716,7 +716,7 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                     """, new { Tenant = tenant, request.SkuId }, tx, token)))
                     return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
                 IReadOnlyList<F03Pick>? bLots = null;
-                if (connections.UsesB01BVerifier && connections.UsesApp05Successor &&
+                if (connections.UsesApp05Successor &&
                     !await B01BWarehouseCompatible(db, tx, tenant, request.TripId, request.StockLocationId, token,
                         requireD3: b01b))
                     return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_OR_EXIT_SCOPE_INVALID");
