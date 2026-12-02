@@ -11,6 +11,7 @@
     <PackageReference Include="Microsoft.Testing.Extensions.TrxReport" />
     <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
     <ProjectReference Include="../../src/FmcgDms.Api/FmcgDms.Api.csproj" />
+    <ProjectReference Include="../FmcgDms.B01B.Verifier/FmcgDms.B01B.Verifier.csproj" ReferenceOutputAssembly="false" />
     <Compile Include="../../src/FmcgDms.Demo/App02c6BrowserEvidence.cs" Link="App02c6BrowserEvidence.cs" />
     <Compile Include="../../src/FmcgDms.Demo/App03SettlementHttpWitness.cs" Link="App03SettlementHttpWitness.cs" />
     <Compile Include="../../src/FmcgDms.Demo/App03SettlementWitnessCoverage.cs" Link="App03SettlementWitnessCoverage.cs" />
