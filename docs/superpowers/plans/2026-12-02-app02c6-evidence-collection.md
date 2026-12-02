@@ -80,3 +80,12 @@ The TypeScript source passes the local Node 24 parser and `git diff --check` is
 clean. Pinned Node 26, the repository xUnit suite, LocalDB, the browser producer
 and complete C.6/PWA acceptance require hosted final-source verification. No
 local full-solution or business-database PASS is claimed.
+
+### First hosted execution
+
+Source `360836e4173ceb2fd59979869127b33ead356f14`, integration
+`f479768de590d1dedeb437b8f301447a28182d08`, [APP-00A run 46811437979](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/46811437979)
+failed at build: xUnit2031 requires the predicate overload of `Assert.Single`
+instead of filtering with `Where`. The follow-up changes that one test call,
+retaining the same assertion and all 52 cases. No analyzer suppression or gate
+change. No C.6 or new regression execution is claimed for that failed source.

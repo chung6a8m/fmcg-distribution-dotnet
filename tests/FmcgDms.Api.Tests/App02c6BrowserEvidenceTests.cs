@@ -52,7 +52,7 @@ public sealed class App02c6BrowserEvidenceTests : IDisposable
 
         var result = await App02c6BrowserEvidence.Read(BrowserDirectory, TestContext.Current.CancellationToken);
 
-        var failed = Assert.Single(result.Assertions.Where(row => row.GetProperty("diff").GetArrayLength() != 0));
+        var failed = Assert.Single(result.Assertions, row => row.GetProperty("diff").GetArrayLength() != 0);
         Assert.Equal("A", failed.GetProperty("slot").GetString());
         Assert.Equal("DEV-01", failed.GetProperty("caseId").GetString());
         Assert.Equal(40, failed.GetProperty("expected").GetProperty("main").GetInt32());
