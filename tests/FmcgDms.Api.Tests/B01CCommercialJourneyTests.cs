@@ -15,6 +15,30 @@ namespace FmcgDms.Api.Tests;
 
 public sealed partial class B01BCommandJourneyTests
 {
+    private static JsonElement ParseB01CEvidenceRows(string json)
+    {
+        var rows = JsonSerializer.Deserialize<JsonElement>(json);
+        if (rows.ValueKind != JsonValueKind.Array)
+            throw new JsonException("B01C evidence rowset must be a JSON array.");
+        return rows;
+    }
+
+    [Fact]
+    public void B01C_evidence_row_parser_preserves_arrays_and_rejects_invalid_json()
+    {
+        Assert.Equal(0, ParseB01CEvidenceRows("[]").GetArrayLength());
+        var rows = ParseB01CEvidenceRows("""[{"UnitPrice":15000,"Optional":null}]""");
+        Assert.Equal(1, rows.GetArrayLength());
+        Assert.Equal(15000m, rows[0].GetProperty("UnitPrice").GetDecimal());
+        Assert.Equal(JsonValueKind.Null, rows[0].GetProperty("Optional").ValueKind);
+        Assert.Throws<JsonException>(() => ParseB01CEvidenceRows("null"));
+        Assert.Throws<JsonException>(() => ParseB01CEvidenceRows("{}"));
+        Assert.Throws<JsonException>(() => ParseB01CEvidenceRows("1"));
+        Assert.ThrowsAny<JsonException>(() => ParseB01CEvidenceRows("[{"));
+        Assert.ThrowsAny<JsonException>(() => ParseB01CEvidenceRows(""));
+        Assert.Throws<ArgumentNullException>(() => ParseB01CEvidenceRows(null!));
+    }
+
     [Theory]
     [InlineData("tenant-a")]
     [InlineData("tenant-b")]
@@ -330,8 +354,7 @@ public sealed partial class B01BCommandJourneyTests
                 ("approvals","SELECT a.* FROM dbo.App03CommercialApproval a JOIN dbo.App03CommercialProposal p ON p.TenantId=a.TenantId AND p.Id=a.ProposalId WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY a.PlanId"),
                 ("proposals","SELECT * FROM dbo.App03CommercialProposal WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Id"),
                 ("commands","SELECT ActorId,CommandId,Kind,CONVERT(varchar(64),RequestHash,2) RequestHash,HttpStatus,Code,ResultId FROM dbo.C1Command WHERE TenantId=@Tenant AND Kind IN ('A_COMMERCIAL_PROPOSE','A_COMMERCIAL_APPROVE','B_COMMERCIAL_PROPOSE','B_COMMERCIAL_APPROVE') ORDER BY ActorId,CommandId") })
-                sql.Add(name, JsonSerializer.Deserialize<JsonElement>(await db.QuerySingleAsync<string>(new CommandDefinition(
-                    "SELECT (" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES)", new { Tenant = tenant, Customer = customer }, cancellationToken: ct))));
+                sql.Add(name, await ReadEvidenceRows(query, customer));
             foreach (var (label, id) in new[] { ("legacy", legacyCustomer), ("bOnly", bOnlyCustomer) })
             {
                 foreach (var (suffix, query) in new[] {
@@ -340,13 +363,24 @@ public sealed partial class B01BCommandJourneyTests
                     ("Links","SELECT l.* FROM dbo.F04PlanQuote l JOIN dbo.F04PricePlan p ON p.TenantId=l.TenantId AND p.Id=l.PlanId WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY p.Version"),
                     ("Approvals","SELECT a.* FROM dbo.App03CommercialApproval a JOIN dbo.App03CommercialProposal p ON p.TenantId=a.TenantId AND p.Id=a.ProposalId WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer"),
                     ("Proposals","SELECT * FROM dbo.App03CommercialProposal WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Id") })
-                    sql.Add(label + suffix, JsonSerializer.Deserialize<JsonElement>(await db.QuerySingleAsync<string>(new CommandDefinition(
-                        "SELECT (" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES)", new { Tenant = tenant, Customer = id }, cancellationToken: ct))));
+                    sql.Add(label + suffix, await ReadEvidenceRows(query, id));
             }
+            // Exercise the same SQL exporter with real empty and nonempty inventories.
             Assert.Equal(0, ((JsonElement)sql["legacyApprovals"]).GetArrayLength());
+            Assert.Equal(0, ((JsonElement)sql["legacyProposals"]).GetArrayLength());
             Assert.Equal(1, ((JsonElement)sql["legacyPlans"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["legacyQuotes"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["legacyLinks"]).GetArrayLength());
             Assert.Equal(1, ((JsonElement)sql["bOnlyApprovals"]).GetArrayLength());
             Assert.Equal(1, ((JsonElement)sql["bOnlyPlans"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["bOnlyProposals"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["bOnlyQuotes"]).GetArrayLength());
+            Assert.Equal(1, ((JsonElement)sql["bOnlyLinks"]).GetArrayLength());
+            Assert.Equal(legacyPlan, ((JsonElement)sql["legacyPlans"])[0].GetProperty("Id").GetGuid());
+            Assert.Equal(legacyQuote, ((JsonElement)sql["legacyQuotes"])[0].GetProperty("Id").GetGuid());
+            Assert.Equal(15000m, ((JsonElement)sql["legacyQuotes"])[0].GetProperty("UnitPrice").GetDecimal());
+            Assert.Equal(onlyPlan, ((JsonElement)sql["bOnlyPlans"])[0].GetProperty("Id").GetGuid());
+            Assert.Equal(20000m, ((JsonElement)sql["bOnlyQuotes"])[0].GetProperty("UnitPrice").GetDecimal());
             var rawPlans = (JsonElement)sql["plans"];
             var rawQuotes = (JsonElement)sql["quotes"];
             Assert.Equal(3, rawPlans.GetArrayLength());
@@ -357,6 +391,16 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(3, ((JsonElement)sql["approvals"]).GetArrayLength());
             sql["aSnapshot"] = snapshot; sql["stockBefore"] = initialStock; sql["stockAfter"] = await Stock();
             completed = true;
+
+            async Task<JsonElement> ReadEvidenceRows(string query, Guid customerId)
+            {
+                // A scalar FOR JSON PATH subquery can be SQL NULL for zero rows.
+                // Normalize only that empty rowset in SQL; do not swallow query or JSON errors.
+                string json = await db.QuerySingleAsync<string>(new CommandDefinition(
+                    "SELECT ISNULL((" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES), N'[]')",
+                    new { Tenant = tenant, Customer = customerId }, cancellationToken: ct));
+                return ParseB01CEvidenceRows(json);
+            }
 
             async Task<JsonElement> Post<T>(HttpClient http, string route, T body, int expected)
             {
