@@ -14,7 +14,7 @@ using Xunit;
 namespace FmcgDms.Api.Tests;
 
 [Collection("SqlScratch")]
-public sealed class B01BCommandJourneyTests
+public sealed partial class B01BCommandJourneyTests
 {
     private const string WarehouseActor = "b01b-warehouse";
     private const string SalesActor = "b01b-sales";
