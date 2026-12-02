@@ -309,6 +309,36 @@ internal static class App03DevSessionEvidence
             var afterReplay = await CapturePreservedRows(run);
             Ensure(snapshot.SequenceEqual(afterReplay), "Resume or replay changed seeded or posted rows.");
 
+            // B01A independent peer fixture on day one. Promotion is the existing A stock
+            // readiness command; no B writes. The short-dated lot expires naturally at NextDay.
+            const string peerReceiptApi = "/api/synthetic/app03/goods-receipts";
+            const string peerBApi = C3 + "/b-readiness";
+            var peerBSku = (await Read<C1Outcome>(active, SkuCatalog + "/create",
+                new App03SkuCreate(Guid.NewGuid(), "B01A-PEER-SKU", "B01A peer expiry witness", "EA"), active.PeerToken)).Id!.Value;
+            var peerBWarehouse = (await Read<C1Outcome>(active, warehouseSave,
+                new App03WarehouseSave(Guid.NewGuid(), null, null, "B01A-PEER-WH"), active.PeerToken)).Id!.Value;
+            var peerBVersion = (await Read<App03Warehouse[]>(active, WarehouseCatalog, token: active.PeerToken))
+                .Single(x => x.Id == peerBWarehouse).Version;
+            var peerBReady = (await Read<C1Outcome>(active, peerReceiptApi + "/readiness",
+                new App03PrepareReceipt(Guid.NewGuid(), peerBWarehouse, peerBVersion, peerBSku, "EA", "1", true), active.PeerToken)).Id!.Value;
+            var peerBReceipt = await Read<App03ReceiptOutcome>(active, peerReceiptApi + "/post",
+                new App03ReceiptInput(Guid.NewGuid(), peerBWarehouse, "B01A-PEER-IN", "", true,
+                    [new(peerBSku, "2", "B01A-EXPIRES-TODAY", "2026-11-23", "10000"),
+                     new(peerBSku, "3", "B01A-LATER", "2026-11-30", "10000")]), active.PeerToken);
+            Ensure(peerBReceipt.Code == "APPLIED", "B01A peer receipt failed.");
+            var peerBPromotion = await Read<C1Outcome>(active, peerReceiptApi + "/sales-readiness",
+                new App03PromoteSalesStock(Guid.NewGuid(), peerBReady, peerBWarehouse, peerBSku, peerBVersion,
+                    "5", "50000", true), active.PeerToken);
+            Ensure(peerBPromotion.Code == "APPLIED" && peerBPromotion.Id.HasValue, "B01A peer promotion failed.");
+            string peerBUrl = peerBApi + $"?warehouseId={peerBWarehouse}";
+            var peerBDayOne = await Read<App03BReadinessCatalog>(active, peerBUrl, token: active.PeerToken);
+            var peerBDayOneItem = peerBDayOne.Pairs.Single(x => x.ReadinessId == peerBReady);
+            Ensure(!peerBDayOne.BWriteEnabled && peerBDayOne.BusinessDate.Date == new DateTime(2026, 11, 23)
+                && peerBDayOneItem.PoolFree == 5 && peerBDayOneItem.EligibleFree == 5
+                && peerBDayOneItem.Lots.Select(x => x.Code).SequenceEqual(["B01A-EXPIRES-TODAY", "B01A-LATER"]),
+                "B01A expiry-day inclusion or FEFO order mismatch.");
+            await Expect(active, peerBUrl, HttpStatusCode.NotFound, token: active.ReceiverToken);
+
             var date = new DateOnly(2026, 11, 24);
             await Reject(() => Advance(date), "in use");
             var (_, secondDelivery) = await LoadOrder(catalog.Trips.Single(t => t.Label == "DEV-20261123-B").Id);
@@ -385,6 +415,50 @@ internal static class App03DevSessionEvidence
                     workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     proof
                 }, new JsonSerializerOptions { WriteIndented = true }), ct);
+            // Query the peer's actual rows independently after natural business-day rollover.
+            var peerBStock = await nextDayPeer.QuerySingleAsync<PeerBStockProof>("""
+                SELECT b.OnHandBaseQuantity AS Quantity,b.OnHandCostAmount AS Value,
+                    p.OnHandBaseQuantity AS Pool,p.AllocatedBaseQuantity AS Allocated
+                FROM dbo.PhysicalStockBalance b JOIN dbo.StockPool p
+                    ON p.TenantId=b.TenantId AND p.StockLocationId=b.StockLocationId AND p.SkuId=b.SkuId
+                WHERE b.TenantId='tenant-b' AND b.StockLocationId=@Warehouse AND b.SkuId=@Sku
+                """, new { Warehouse = peerBWarehouse, Sku = peerBSku });
+            var peerBLots = (await nextDayPeer.QueryAsync<SalesLotProof>("""
+                SELECT l.Code,l.ExpiresOn,SUM(i.Quantity) AS Quantity
+                FROM dbo.App03GoodsReceiptLine i JOIN dbo.F03Lot l ON l.TenantId=i.TenantId AND l.Id=i.LotId
+                WHERE i.TenantId='tenant-b' AND i.LocationId=@Warehouse AND l.SkuId=@Sku
+                GROUP BY l.Code,l.ExpiresOn ORDER BY l.ExpiresOn,l.Code
+                """, new { Warehouse = peerBWarehouse, Sku = peerBSku })).ToArray();
+            Ensure(peerBStock == new PeerBStockProof(5, 50000, 5, 0)
+                && peerBLots.SequenceEqual([new SalesLotProof("B01A-EXPIRES-TODAY", new DateTime(2026, 11, 23), 2),
+                    new SalesLotProof("B01A-LATER", new DateTime(2026, 11, 30), 3)]),
+                "B01A independent peer stock/receipt lots mismatch.");
+            string[] peerBFence = ["C1Command", "BusinessCommand", "BusinessSource", "BusinessSourceLine",
+                "LedgerEffect", "StockPool", "StockRight", "BQuota", "F03LotHold", "F03LotLoad",
+                "F03LotIssue", "PhysicalStockBalance", "App03GoodsReceipt", "App03GoodsReceiptLine"];
+            var peerBBeforeRead = await DevF01Evidence.Capture(run, peerBFence);
+            var peerBDayTwo = await Read<App03BReadinessCatalog>(active, peerBUrl, token: active.PeerToken);
+            var peerBDayTwoItem = peerBDayTwo.Pairs.Single(x => x.ReadinessId == peerBReady);
+            Ensure(!peerBDayTwo.BWriteEnabled && peerBDayTwo.BusinessDate.Date == new DateTime(2026, 11, 24)
+                && peerBDayTwoItem.Quantity == 5 && peerBDayTwoItem.Value == 50000
+                && peerBDayTwoItem.PoolFree == 5 && peerBDayTwoItem.EligibleFree == 3
+                && peerBDayTwoItem.Lots[0].FreeQuantity == 2 && peerBDayTwoItem.Lots[0].EligibleQuantity == 0
+                && peerBDayTwoItem.Lots[1].EligibleQuantity == 3
+                && peerBDayTwoItem.Reasons.SequenceEqual(["TRIP_NOT_SELECTED"]),
+                "B01A expired physical lot must remain in pool but not FEFO eligibility.");
+            await Expect(active, peerBUrl, HttpStatusCode.NotFound, token: active.ReceiverToken);
+            Guid qaWarehouse = await nextDayPeer.QuerySingleAsync<Guid>("""
+                SELECT Id FROM dbo.StockLocation WHERE TenantId='tenant-b' AND Code='F05-QA' AND Kind='QUARANTINE'
+                """);
+            await Expect(active, peerBApi + $"?warehouseId={qaWarehouse}", HttpStatusCode.NotFound, token: active.PeerToken);
+            var peerBAfterRead = await DevF01Evidence.Capture(run, peerBFence);
+            Ensure(peerBBeforeRead.SequenceEqual(peerBAfterRead), "B01A peer expiry/QA read changed rows.");
+            await SaveReceiptCheckpoint("23-b01a-peer-expiry", new
+            {
+                peerTenant = "tenant-b", peerBReceipt, peerBPromotion, peerBDayOne, peerBDayTwo,
+                peerBStock, peerBLots, qaWarehouse, qaReadStatus = 404, peerBBeforeRead, peerBAfterRead
+            });
+
             var receiptCatalog = await Read<App03ReceiptCatalog>(active, receiptApi + "/catalog", token: active.ReceiverToken);
             Ensure(receiptCatalog.Pairs.Any(p => p.WarehouseId == warehouse.Id && p.SkuId == sku.Id),
                 "Ready original warehouse/SKU pair missing.");
@@ -909,6 +983,20 @@ internal static class App03DevSessionEvidence
             Ensure(!srPeer.Pairs.Any(p => p.ReadinessId == srReadiness), "SR peer catalog leak.");
             string[] srTables = [.. fenceTables, "App03SalesStockReady", "Sku", "StockLocation", "C2CommercialPolicy", "F04PricePlan", "F04PlanQuote"];
             var srBefore = await DevF01Evidence.Capture(run, srTables);
+            const string bReadinessApi = C3 + "/b-readiness";
+            string bReadOnlyUrl = bReadinessApi + $"?warehouseId={srWarehouse}";
+            var bReceiveOnly = await Read<App03BReadinessCatalog>(active, bReadOnlyUrl, token: active.ReceiverToken);
+            var bReceiveItem = bReceiveOnly.Pairs.Single(x => x.ReadinessId == srReadiness);
+            Ensure(!bReceiveOnly.BWriteEnabled && bReceiveOnly.TripState == "TRIP_NOT_SELECTED"
+                && bReceiveItem.Status == "BLOCKED" && bReceiveItem.Reasons.Contains("COMMITTED_PAIR_REQUIRED")
+                && bReceiveItem.Quantity == 4 && bReceiveItem.Value == 54000
+                && bReceiveItem.PoolQuantity is null && bReceiveItem.EligibleFree is null,
+                "B01A receive-only stock must not admit B or invent pool/lot availability.");
+            await Expect(active, bReadOnlyUrl, HttpStatusCode.Forbidden, token: active.FinanceToken);
+            await Expect(active, bReadOnlyUrl, HttpStatusCode.NotFound, token: active.PeerToken);
+            await Expect(active, bReadinessApi + $"?warehouseId={Guid.Empty}", HttpStatusCode.NotFound, token: active.ReceiverToken);
+            var bReceiveAfter = await DevF01Evidence.Capture(run, srTables);
+            Ensure(srBefore.SequenceEqual(bReceiveAfter), "B01A precheck or denied read changed domain rows.");
             await Expect(active, salesReadyApi, HttpStatusCode.Conflict,
                 srCommand with { CommandId = Guid.NewGuid(), ExpectedQuantity = "3" }, active.ReceiverToken);
             await Expect(active, salesReadyApi, HttpStatusCode.Conflict,
@@ -1005,7 +1093,7 @@ internal static class App03DevSessionEvidence
             Ensure(srQuota.SourceId is null && await db.QuerySingleAsync<SalesStockProof>(srSql, srScope) == srFinal,
                 "SR negative B quota changed custody or rights.");
             await SaveReceiptCheckpoint("11-sales-readiness", new { srPrecheck, srCommand, srOther, srConcurrent,
-                srReplay, srStock, srFinal, srMore, srOrder, srQuota, srBefore, srAfter });
+                srReplay, srStock, srFinal, srMore, srOrder, srQuota, srBefore, srAfter, bReceiveOnly, bReceiveAfter });
 
             // Drive the existing C2/F04 contract through the 01B public write path, not a SQL price fixture.
             await run.Verify(Tenant, app03Session: true);
@@ -1136,6 +1224,7 @@ internal static class App03DevSessionEvidence
             srBrowserStart.Environment["APP03_RECEIVER_TOKEN"] = active.ReceiverToken;
             srBrowserStart.Environment["APP03_EVIDENCE_DIR"] = srBrowserFolder;
             srBrowserStart.Environment["APP03_SR_READINESS_ID"] = srBrowserPair.Command.ReadinessId.ToString("D");
+            srBrowserStart.Environment["APP03_B01A_TRIP_ID"] = next.Id.ToString("D");
             using (var browser = Process.Start(srBrowserStart) ?? throw new InvalidOperationException("Cannot start SR browser verification."))
             {
                 try
@@ -1261,6 +1350,22 @@ internal static class App03DevSessionEvidence
             var expectedBeforeOpen = new JourneyCustody(3, 36000, 3, 1, null, null, null, null, 0);
             var journeyBeforeOpen = await JourneyCustodyRead();
             Ensure(journeyBeforeOpen == expectedBeforeOpen, "01C initial physical/held balance mismatch.");
+            string bJourneyUrl = bReadinessApi + $"?warehouseId={journeyWarehouse}&tripId={next.Id}";
+            string[] bReadTables = [.. journeyTables, "C1Command", "App03SalesStockReady", "F03LotIssue",
+                "F03LotOpening", "App03ReceiptReadiness", "App03GoodsReceiptLine"];
+            var bHeldBefore = await DevF01Evidence.Capture(run, bReadTables);
+            var bHeld = await Read<App03BReadinessCatalog>(active, bJourneyUrl, token: active.ReceiverToken);
+            var bHeldItem = bHeld.Pairs.Single(x => x.SkuId == journeySku);
+            Ensure(!bHeld.BWriteEnabled && bHeld.TripState == "CURRENT_PREPARED"
+                && bHeldItem.Quantity == 3 && bHeldItem.Value == 36000 && bHeldItem.PoolQuantity == 3
+                && bHeldItem.Allocated == 1 && bHeldItem.PoolFree == 2 && bHeldItem.EligibleFree == 2
+                && bHeldItem.VehicleOpening == "MISSING" && bHeldItem.Reasons.SequenceEqual(["VEHICLE_OPENING_REQUIRED"])
+                && bHeldItem.Lots.Single().EligibleQuantity == 2,
+                "B01A precheck must exclude existing A-held quantity and require vehicle opening.");
+            await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.PeerToken);
+            await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.FinanceToken);
+            var bHeldAfter = await DevF01Evidence.Capture(run, bReadTables);
+            Ensure(bHeldBefore.SequenceEqual(bHeldAfter), "B01A held-lot precheck changed domain rows.");
             var journeyMissingOpening = await RequireFence(C3 + "/load",
                 new C3LoadInput(Guid.NewGuid(), next.Id, [new(journeyRight.Id, 1, 1)]), "PHYSICAL_OPENING_REQUIRED");
             var journeyOpening = new C3OpenAVehicleInput(Guid.NewGuid(), next.Id, journeyRight.Id, true);
@@ -1358,6 +1463,7 @@ internal static class App03DevSessionEvidence
                 unassignedReplayStatus = await ExpectOpeningStatus(C3 + "/open-a-vehicle", HttpStatusCode.Forbidden,
                     journeyOriginal, active.ReceiverToken);
                 unassignedLookupStatus = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.ReceiverToken);
+                await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             }
             finally
             {
@@ -1413,6 +1519,16 @@ internal static class App03DevSessionEvidence
             var expectedLoad = new JourneyCustody(2, 24000, 2, 0, 1, 12000, 0, 0, 0);
             var journeyLoadActual = await JourneyCustodyRead();
             Ensure(journeyLoadActual == expectedLoad, "01C Load changed custody/cost incorrectly.");
+            var bLoadedBefore = await DevF01Evidence.Capture(run, bReadTables);
+            var bLoaded = await Read<App03BReadinessCatalog>(active, bJourneyUrl, token: active.ReceiverToken);
+            var bLoadedItem = bLoaded.Pairs.Single(x => x.SkuId == journeySku);
+            Ensure(!bLoaded.BWriteEnabled && bLoadedItem.Status == "PRECHECK_PASSED" && bLoadedItem.Reasons.Count == 0
+                && bLoadedItem.VehicleOpening == "PRESENT" && bLoadedItem.Quantity == 2 && bLoadedItem.Value == 24000
+                && bLoadedItem.PoolQuantity == 2 && bLoadedItem.Allocated == 0 && bLoadedItem.PoolFree == 2
+                && bLoadedItem.EligibleFree == 2 && bLoadedItem.Lots.Single().EligibleQuantity == 2,
+                "B01A precheck after A load must match physical and free stock, not admit B.");
+            var bLoadedAfter = await DevF01Evidence.Capture(run, bReadTables);
+            Ensure(bLoadedBefore.SequenceEqual(bLoadedAfter), "B01A post-load precheck changed domain rows.");
             var financialAfterLoad = await DevF01Evidence.Capture(run, ["SaleDelivery", "ReceivableOpenItem", "BQuota"]);
             Ensure(financialBeforeLoad.SequenceEqual(financialAfterLoad), "01C Load posted AR, delivery or B quota.");
             var journeyManifest = await db.QuerySingleAsync<JourneyManifest>("""
@@ -1438,7 +1554,8 @@ internal static class App03DevSessionEvidence
             var journeyLoadEffects = await JourneyEffects(journeyLoaded.SourceId);
             Ensure(journeyLoadEffects.SequenceEqual(expectedLoadEffects), "01C Load ledger is not exclusively paired custody.");
             await SaveReceiptCheckpoint("20-01c-load", new { journeyLoadCommand, journeyLoaded, journeyLoadReplay,
-                expectedLoad, journeyLoadActual, journeyManifest, expectedLoadEffects, journeyLoadEffects, financialBeforeLoad, financialAfterLoad });
+                expectedLoad, journeyLoadActual, journeyManifest, expectedLoadEffects, journeyLoadEffects, financialBeforeLoad, financialAfterLoad,
+                bHeld, bHeldBefore, bHeldAfter, bLoaded, bLoadedBefore, bLoadedAfter });
 
             var journeyDeliveryLine = (await Read<C4WorkspaceLine[]>(active, C4 + $"/trips/{next.Id}/lines"))
                 .Single(x => x.Id == journeyManifest.ManifestLineId && x.OrderId == journeyOrder);
@@ -1492,6 +1609,100 @@ internal static class App03DevSessionEvidence
                 journeyPeerBefore, journeyPeerAfter, journeyReopenAfterDelivery, journeyAfterReopenCustody, journeyAfterReopenPosting,
                 journeyAfterReopenOpening });
 
+            // 01C's original delivery checkpoint above remains unchanged. B01A
+            // exercises the existing A customer return on this actual promoted SKU.
+            // Explicit scratch-only zero QA opening and scoped QA grant are infrastructure
+            // fixtures (not business receipts or a new application preparation path).
+            await run.Verify(Tenant, app03Session: true);
+            Guid bQaLocation = await db.QuerySingleAsync<Guid>("""
+                SELECT Id FROM dbo.StockLocation WHERE TenantId=@Tenant AND Code='F05-QA' AND Kind='QUARANTINE'
+                """, new { Tenant });
+            var bQaSetup = new { Tenant, Qa = bQaLocation, Sku = journeySku, Warehouse = journeyWarehouse, Actor = DevF05Evidence.Qa };
+            await db.ExecuteAsync("""
+                INSERT dbo.PhysicalStockOpening(TenantId,StockLocationId,SkuId,SnapshotCode,BaseQuantity,CostAmount)
+                VALUES(@Tenant,@Qa,@Sku,'B01A-VERIFIER-QA-ZERO',0,0);
+                INSERT dbo.PhysicalStockBalance(TenantId,StockLocationId,SkuId,OnHandBaseQuantity,OnHandCostAmount)
+                VALUES(@Tenant,@Qa,@Sku,0,0);
+                INSERT dbo.F05QaScope(TenantId,ActorId,WarehouseId) VALUES(@Tenant,@Actor,@Warehouse);
+                """, bQaSetup);
+            Guid bQaLot = await db.QuerySingleAsync<Guid>("""
+                SELECT LotId FROM dbo.F03LotIssue WHERE TenantId=@Tenant AND DeliveryId=@Delivery
+                """, new { Tenant, Delivery = journeyPosting.DeliveryId });
+            string[] qaFence = [.. journeyTables, "F05ReturnCase", "F05ReturnStage", "F05QaScope", "BusinessSourceLine"];
+            var qaPeerBefore = (await DevF01Evidence.Capture(run, qaFence)).Where(x => x.Tenant != Tenant).ToArray();
+            const string returnApi = "/api/synthetic/dev-f05/commands";
+            var bRequest = await Read<BusinessCommandOutcome>(active, returnApi,
+                new F05Command(Guid.NewGuid(), "REQUEST", null, journeyPosting.DeliveryId, bQaLot, 1,
+                    "B01A kiểm chứng cách ly", null));
+            Ensure(bRequest.Status == "APPLIED" && bRequest.SourceId.HasValue, "B01A return request failed.");
+            Guid bQaCase = bRequest.SourceId!.Value;
+            var bReceiveCommand = new F05Command(Guid.NewGuid(), "RECEIVE", bQaCase, null, null, 1,
+                "B01A thực nhận QA", "B01A-QA-RECEIVE");
+            var bQaReceive = await Read<BusinessCommandOutcome>(active, returnApi, bReceiveCommand, active.ReceiverToken);
+            Ensure(bQaReceive.Status == "APPLIED" && bQaReceive.SourceId.HasValue, "B01A QA receive failed.");
+            var bQaApprove = await Read<BusinessCommandOutcome>(active, returnApi,
+                new F05Command(Guid.NewGuid(), "APPROVE", bQaCase, null, null, null,
+                    "B01A finance approval", "B01A-QA-APPROVE"), active.FinanceToken);
+            Ensure(bQaApprove.Status == "APPLIED" && bQaApprove.SourceId.HasValue, "B01A QA approval failed.");
+            Task<QaLotProof> ReadQaLot() => db.QuerySingleAsync<QaLotProof>("""
+                SELECT b.OnHandBaseQuantity AS MainQuantity,b.OnHandCostAmount AS MainValue,
+                    p.OnHandBaseQuantity AS Pool,p.AllocatedBaseQuantity AS Allocated,
+                    q.OnHandBaseQuantity AS QaQuantity,q.OnHandCostAmount AS QaValue,
+                    (SELECT COUNT(*) FROM dbo.F05ReturnStage WHERE TenantId=@Tenant AND CaseId=@Case AND Stage='RECEIVE') AS Received,
+                    (SELECT COUNT(*) FROM dbo.F05ReturnStage WHERE TenantId=@Tenant AND CaseId=@Case AND Stage='APPROVE') AS Approved,
+                    (SELECT COUNT(*) FROM dbo.F05ReturnStage WHERE TenantId=@Tenant AND CaseId=@Case AND Stage='RELEASE') AS Released,
+                    (SELECT AcceptedCost FROM dbo.F05ReturnStage WHERE TenantId=@Tenant AND CaseId=@Case AND Stage='RELEASE') AS ReleasedCost
+                FROM dbo.PhysicalStockBalance b
+                JOIN dbo.StockPool p ON p.TenantId=b.TenantId AND p.StockLocationId=b.StockLocationId AND p.SkuId=b.SkuId
+                JOIN dbo.PhysicalStockBalance q ON q.TenantId=b.TenantId AND q.StockLocationId=@Qa AND q.SkuId=b.SkuId
+                WHERE b.TenantId=@Tenant AND b.StockLocationId=@Warehouse AND b.SkuId=@Sku
+                """, new { Tenant, Warehouse = journeyWarehouse, Sku = journeySku, Qa = bQaLocation, Case = bQaCase });
+            var bQaExpectedHeld = new QaLotProof(2, 24000, 2, 0, 1, 0, 1, 1, 0, null);
+            var bQaHeld = await ReadQaLot();
+            var qaReadBefore = await DevF01Evidence.Capture(run, qaFence);
+            var bQaPrecheckHeld = await Read<App03BReadinessCatalog>(active, bJourneyUrl, token: active.ReceiverToken);
+            var bQaHeldItem = bQaPrecheckHeld.Pairs.Single(x => x.SkuId == journeySku);
+            Ensure(bQaHeld == bQaExpectedHeld && !bQaPrecheckHeld.BWriteEnabled
+                && bQaHeldItem.Status == "PRECHECK_PASSED" && bQaHeldItem.Quantity == 2 && bQaHeldItem.PoolFree == 2
+                && bQaHeldItem.EligibleFree == 2 && bQaHeldItem.Lots.Single().EligibleQuantity == 2,
+                "B01A unreleased QA quantity leaked into FEFO availability.");
+            var qaReadAfter = await DevF01Evidence.Capture(run, qaFence);
+            Ensure(qaReadBefore.SequenceEqual(qaReadAfter), "B01A QA held read changed rows.");
+            var bReleaseCommand = new F05Command(Guid.NewGuid(), "RELEASE", bQaCase, null, null, null,
+                "B01A QA release", "B01A-QA-RELEASE");
+            var bQaRelease = await Read<BusinessCommandOutcome>(active, returnApi, bReleaseCommand, active.QaToken);
+            Ensure(bQaRelease.Status == "APPLIED" && bQaRelease.SourceId.HasValue, "B01A QA release failed.");
+            var bQaExpectedReleased = new QaLotProof(3, 36000, 3, 0, 0, 0, 1, 1, 1, 12000);
+            var bQaReleased = await ReadQaLot();
+            JourneyEffect[] bQaExpectedReleaseEffects = [new("RETURN-COGS", "COGS", 0, -12000),
+                new("RETURN-MAIN-IN", "PHYSICAL_STOCK", 1, 12000), new("RETURN-QA-OUT", "PHYSICAL_STOCK", -1, 0)];
+            var bQaReleaseEffects = await JourneyEffects(bQaRelease.SourceId);
+            var bQaReplay = await Read<BusinessCommandOutcome>(active, returnApi, bReleaseCommand, active.QaToken);
+            var qaReleasedReadBefore = await DevF01Evidence.Capture(run, qaFence);
+            var bQaPrecheckReleased = await Read<App03BReadinessCatalog>(active, bJourneyUrl, token: active.ReceiverToken);
+            var bQaReleasedItem = bQaPrecheckReleased.Pairs.Single(x => x.SkuId == journeySku);
+            Ensure(bQaReleased == bQaExpectedReleased && bQaReleaseEffects.SequenceEqual(bQaExpectedReleaseEffects)
+                && bQaReplay.Replayed && bQaReplay.SourceId == bQaRelease.SourceId
+                && await ReadQaLot() == bQaExpectedReleased && !bQaPrecheckReleased.BWriteEnabled
+                && bQaReleasedItem.Status == "PRECHECK_PASSED" && bQaReleasedItem.Quantity == 3
+                && bQaReleasedItem.PoolFree == 3 && bQaReleasedItem.EligibleFree == 3
+                && bQaReleasedItem.Lots.Single().EligibleQuantity == 3,
+                "B01A released QA lot not available exactly once.");
+            var qaReleasedReadAfter = await DevF01Evidence.Capture(run, qaFence);
+            Ensure(qaReleasedReadBefore.SequenceEqual(qaReleasedReadAfter), "B01A QA released read changed rows.");
+            var qaPeerAfter = qaReleasedReadAfter.Where(x => x.Tenant != Tenant).ToArray();
+            Ensure(qaPeerBefore.SequenceEqual(qaPeerAfter), "B01A QA witness changed peer rows.");
+            var expectedPostQaCustody = expectedDelivery with { WarehouseQuantity = 3, WarehouseValue = 36000, Pool = 3 };
+            Ensure(await JourneyCustodyRead() == expectedPostQaCustody && await JourneyPostingRead() == journeyPosting,
+                "B01A QA return changed original delivery/AR or wrong physical balance.");
+            await SaveReceiptCheckpoint("24-b01a-qa-release", new
+            {
+                bQaSetup, bQaCase, bQaLot, bRequest, bQaReceive, bQaApprove, bQaRelease, bQaReplay,
+                bQaExpectedHeld, bQaHeld, bQaPrecheckHeld, bQaExpectedReleased, bQaReleased, bQaPrecheckReleased,
+                bQaExpectedReleaseEffects, bQaReleaseEffects, qaReadBefore, qaReadAfter,
+                qaReleasedReadBefore, qaReleasedReadAfter, qaPeerBefore, qaPeerAfter, expectedPostQaCustody
+            });
+
             await Stop();
             string[] rolloverTables = [.. Tables, "Trip", "C3TripWriter", "C4DeliveryWriter",
                 "D3CashierTrip", "App03SettlementDay", "F06Period", "F08Treasury"];
@@ -1526,6 +1737,7 @@ internal static class App03DevSessionEvidence
             await Expect(active, receiptApi + "/readiness", HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, receiptApi + "/readiness", HttpStatusCode.Forbidden, readyCommand, active.ReceiverToken);
             await Expect(active, receiptApi + "/catalog", HttpStatusCode.Forbidden, token: active.ReceiverToken);
+            await Expect(active, bJourneyUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             await Expect(active, receiptApi + "/post", HttpStatusCode.Forbidden, receipt, active.ReceiverToken);
             await Expect(active, receiptOutcomeUrl, HttpStatusCode.Forbidden, token: active.ReceiverToken);
             var receiptAfterResume = await Read<App03ReceiptOutcome>(active, receiptOutcomeUrl);
@@ -1564,7 +1776,7 @@ internal static class App03DevSessionEvidence
             var journeyResumedOpening = await JourneyOpeningRead();
             var journeyResumedLoadEffects = await JourneyEffects(journeyLoaded.SourceId);
             var journeyResumedDeliveryEffects = await JourneyEffects(journeyDelivered.SourceId);
-            Ensure(journeyResumedCustody == expectedDelivery && journeyResumedPosting == journeyPosting
+            Ensure(journeyResumedCustody == expectedPostQaCustody && journeyResumedPosting == journeyPosting
                 && journeyResumedOpening == journeyOpeningRow
                 && journeyResumedLoadEffects.SequenceEqual(expectedLoadEffects)
                 && journeyResumedDeliveryEffects.SequenceEqual(expectedDeliveryEffects),
@@ -1573,7 +1785,7 @@ internal static class App03DevSessionEvidence
                 journeyOriginal, active.ReceiverToken);
             int openingLookupDeniedAfterRevocation = await ExpectOpeningStatus(journeyLookupPath, HttpStatusCode.Forbidden, null, active.ReceiverToken);
             await SaveReceiptCheckpoint("22-01c-resume", new { journeyResumedCustody, journeyResumedPosting, journeyResumedOpening,
-                journeyResumedLoadEffects, journeyResumedDeliveryEffects,
+                journeyResumedLoadEffects, journeyResumedDeliveryEffects, expectedPostQaCustody,
                 openingReplayDeniedAfterRevocation, openingLookupDeniedAfterRevocation, runId = run.Id });
             Ensure(await db.QuerySingleAsync<App03Warehouse>(new CommandDefinition(warehouseSql,
                 warehouseScope, cancellationToken: ct)) == (expectedWarehouse with { CanEdit = false }),
@@ -1978,6 +2190,9 @@ internal static class App03DevSessionEvidence
     private sealed record JourneyPosting(Guid DeliveryId, Guid SourceId, decimal Quantity, decimal Payable, decimal Cost,
         decimal OriginalAr, decimal Outstanding, DateTime BusinessDate, DateTime DueDate, string Status, string Lot,
         decimal LotQuantity, long GrossAmount);
+    private sealed record QaLotProof(decimal MainQuantity, decimal MainValue, decimal Pool, decimal Allocated,
+        decimal QaQuantity, decimal QaValue, int Received, int Approved, int Released, decimal? ReleasedCost);
+    private sealed record PeerBStockProof(decimal Quantity, decimal Value, decimal Pool, decimal Allocated);
     private sealed record SalesLotProof(string Code, DateTime ExpiresOn, decimal Quantity);
     private sealed record SalesStockProof(decimal Quantity, decimal Value, decimal Pool, decimal Allocated,
         decimal OpeningQuantity, decimal OpeningValue, bool SkuActive, bool WarehouseActive, decimal Factor, decimal Step,

@@ -18,6 +18,12 @@ const soloOwnerDecision = readFileSync(
   new URL('../../docs/decisions/owner-issue59-solo-owner-security-acceptance-2026-11-19.md', import.meta.url),
   'utf8')
 
+const graphApproval = JSON.parse(readFileSync(
+  new URL('../../docs/security/issue59-pr225-graph-approval.json', import.meta.url), 'utf8'))
+const graphDecision = readFileSync(
+  new URL('../../docs/decisions/owner-issue59-solo-owner-pr225-2026-12-02.md', import.meta.url), 'utf8')
+const GRAPH_DECISION = 'OWN-ISSUE59-SOLO-OWNER-PR225-20261202'
+
 const DECISION = 'OWN-ISSUE59-B-20261119'
 const SOLO_DECISION = 'OWN-ISSUE59-SOLO-OWNER-20261119'
 const EXPIRY_UTC = '2026-12-19T00:00:00Z'
@@ -32,15 +38,14 @@ const OFFICIAL = {
 
 /**
  * C59-B01: Owner B accepts a reviewed, exact dependency graph, not merely
- * the picomatch node in isolation. Git blob IDs below are for the two
- * unchanged files at the independently inspected main base.
- *
- * Any manifest OR transitive lockfile byte drift invalidates this conditional
- * classification until a new security review explicitly updates these pins.
+ * the picomatch node in isolation. PR225 has a separate explicit Owner
+ * exception for the exact Terser-only lockfile update. PR61 remains historical.
+ * Any manifest OR transitive lockfile byte drift still fails closed; a future
+ * graph/risk change requires a new express security reassessment.
  */
 const FROZEN_GIT_BLOBS = {
   manifest: '2ed2fb8337d5c93bcb524ace36b5c2a06437fe54',
-  lockfile: 'f6c909b2240df9cb25a10916dc4778d86ab4afe3'
+  lockfile: '9b1c0ca7ffb1d16a8fe208cb99f198d81eff4c06'
 }
 
 function gitBlobSha(text) {
@@ -50,9 +55,9 @@ function gitBlobSha(text) {
 
 function verifyFrozenDependencyGraph(manifestText, lockText) {
   assert.equal(gitBlobSha(manifestText), FROZEN_GIT_BLOBS.manifest,
-    'Any web/package.json drift requires independent reclassification review')
+    'Any web/package.json drift requires new explicit security reclassification review')
   assert.equal(gitBlobSha(lockText), FROZEN_GIT_BLOBS.lockfile,
-    'Any web/package-lock.json drift (including transitive changes) requires independent review')
+    'Any web/package-lock.json drift (including transitive changes) requires new explicit security review')
 }
 
 test('C59-B01: the entire reviewed manifest and transitive lockfile are immutable', () => {
@@ -66,6 +71,93 @@ test('C59-B01 negative cases: unrelated transitive and manifest drift DENIED', (
   assert.throws(() => verifyFrozenDependencyGraph(pkgSource, JSON.stringify(shifted)))
   assert.throws(() => verifyFrozenDependencyGraph(pkgSource, lockSource + '\n'))
   assert.throws(() => verifyFrozenDependencyGraph(pkgSource.replace('"19.3.1"', '"19.3.2"'), lockSource))
+})
+
+function verifyGraphApproval(record, nowMs = Date.now()) {
+  assert.equal(record.schema, 'ISSUE59_SCOPED_GRAPH_REAPPROVAL_V1')
+  assert.equal(record.decisionId, GRAPH_DECISION)
+  assert.equal(record.priorDecisionId, SOLO_DECISION)
+  assert.equal(record.prNumber, 225)
+  assert.equal(record.issueNumber, 59)
+  assert.equal(record.reviewedSourceHead, 'e85185dd092d8ce198148a2f96ff48bf4a3940bd')
+  assert.equal(record.ownerDecision, 'EXPLICIT_SOLO_OWNER_SECURITY_RISK_ACCEPTANCE')
+  assert.equal(record.scope, 'APP00A_SYNTHETIC_CI_BUILD_TOOLS_ONLY')
+  assert.equal(record.expiresAtUtc, EXPIRY_UTC, 'No automatic expiry extension')
+  assert.ok(Number.isFinite(nowMs) && nowMs < Date.parse(EXPIRY_UTC), 'PR225 risk acceptance EXPIRED')
+  assert.equal(record.advisoryId, 'GHSA-fc5q-39xc-vjpf')
+  assert.equal(record.softwareState, 'UNPATCHED_NO_PATCH_CLAIM')
+  assert.deepEqual(record.reviewSeparationException, {
+    gate: 'C59-B06',
+    scope: 'PR225_EXACT_GRAPH_SOURCE_ONLY',
+    reviewType: 'SOLO_OWNER_RISK_ACCEPTANCE_NOT_INDEPENDENT_SECURITY_REVIEW',
+    independentApprovalRecorded: false,
+    ownerAcceptsResidualHighScannerRisk: true,
+    cannotAuthorizeDeployment: true,
+    reusableForOtherPrs: false
+  })
+  assert.deepEqual(record.previousGraph, {
+    manifest: '2ed2fb8337d5c93bcb524ace36b5c2a06437fe54',
+    lockfile: 'f6c909b2240df9cb25a10916dc4778d86ab4afe3'
+  })
+  assert.deepEqual(record.approvedGraph, FROZEN_GIT_BLOBS)
+  assert.deepEqual(record.dependencyDelta, {
+    path: 'node_modules/terser',
+    from: '5.51.2',
+    to: '5.51.4',
+    changedFields: ['integrity', 'resolved', 'version'],
+    integrity: 'sha512-VPi1CkDvCWLGUVIToctNBG+NdHbSXwOPjHJnQ3pdB0XknaldnI76wSkAFOGxV2ZdkzOP5d6gpQ5c58XvDghRvw=='
+  })
+  assert.deepEqual(record.permittedPackage, OFFICIAL)
+  assert.deepEqual(record.prohibitions, {
+    dynamicOrUntrustedGlobPatterns: true,
+    dependencyAliasOrUnreviewedFork: true,
+    auditIgnoreOrSeverityReduction: true,
+    frontendArtifactPublication: true,
+    physicalPreprodDeployment: true,
+    productionOrPilotAdmission: true
+  })
+  assert.equal(record.finalHeadAcceptance, 'REQUIRED_BEFORE_MERGE')
+}
+
+test('C59-B01/B03/B06: PR225 exact graph and separate scoped Owner exception', () => {
+  verifyGraphApproval(graphApproval)
+  assert.ok(graphDecision.includes(GRAPH_DECISION))
+  assert.ok(graphDecision.includes(FROZEN_GIT_BLOBS.lockfile))
+  assert.match(graphDecision, /PR #225/)
+  assert.match(graphDecision, /NOT_OBTAINED/)
+  assert.match(graphDecision, /NOT_PATCHED/)
+  assert.match(graphDecision, /NO_GO/)
+  assert.equal(lock.packages['node_modules/terser']?.version, '5.51.4')
+  assert.equal(lock.packages['node_modules/terser']?.integrity, graphApproval.dependencyDelta.integrity)
+  assert.equal(lock.packages['node_modules/terser']?.dev, true)
+  verifyFrozenDependencyGraph(pkgSource, lockSource)
+})
+
+test('C59-B01/B03/B06: missing, different or widened PR225 approval DENIED', () => {
+  assert.throws(() => verifyGraphApproval(undefined))
+  assert.throws(() => verifyGraphApproval(graphApproval, Date.parse(EXPIRY_UTC)))
+  assert.throws(() => verifyGraphApproval(graphApproval, NaN))
+  const mutate = fn => {
+    const candidate = structuredClone(graphApproval)
+    fn(candidate)
+    assert.throws(() => verifyGraphApproval(candidate, Date.parse('2026-12-02T00:00:00Z')))
+  }
+  mutate(p => { p.prNumber = 226 })
+  mutate(p => { p.decisionId = SOLO_DECISION })
+  mutate(p => { p.approvedGraph.lockfile = p.previousGraph.lockfile })
+  mutate(p => { p.approvedGraph.manifest = 'UNREVIEWED' })
+  mutate(p => { p.dependencyDelta.to = '5.51.5' })
+  mutate(p => { p.permittedPackage.version = '4.0.8' })
+  mutate(p => { p.expiresAtUtc = '2026-12-20T00:00:00Z' })
+  mutate(p => { p.scope = 'PRODUCTION' })
+  mutate(p => { p.softwareState = 'PATCH_VERIFIED' })
+  mutate(p => { p.reviewSeparationException.reusableForOtherPrs = true })
+  mutate(p => { p.reviewSeparationException.scope = 'ALL_PRS' })
+  mutate(p => { p.reviewSeparationException.independentApprovalRecorded = true })
+  mutate(p => { p.reviewSeparationException.cannotAuthorizeDeployment = false })
+  mutate(p => { p.prohibitions.auditIgnoreOrSeverityReduction = false })
+  mutate(p => { p.finalHeadAcceptance = 'WAIVED' })
+  mutate(p => { delete p.reviewSeparationException })
 })
 
 function verifyConditionalPolicy(record, nowMs = Date.now()) {

@@ -12,6 +12,10 @@ internal static class App02c3Routes
             context.HttpContext.Response.Headers.CacheControl = "no-store";
             return await next(context);
         });
+        routes.MapGet("/b-readiness", async (Guid warehouseId, Guid? tripId, ClaimsPrincipal user,
+            App01a2CommandService service, CancellationToken ct) =>
+            await service.BReadinessC3(user, warehouseId, tripId, ct) is { } result
+                ? Results.Ok(result) : Results.NotFound());
         routes.MapGet("/trips", async (ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
             Results.Ok(await service.LoadTripsC3(user, ct)));
         routes.MapGet("/trips/{tripId:guid}/rights",

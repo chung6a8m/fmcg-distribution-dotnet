@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button, Field } from '../ui/controls'
 import { ReceiptReadiness } from './ReceiptReadiness'
 import { SalesReadinessPrecheck } from './SalesReadinessPrecheck'
+import { BReadinessPrecheck } from './BReadinessPrecheck'
 import { forgetPending, pendingJson, rememberPending, requestSalesApi, type Identity } from '../sales/customer-api'
 
 const api = '/api/synthetic/app03/goods-receipts'
@@ -176,6 +177,8 @@ export function GoodsReceiptWorkspace({ token, identity, offline }: { token: str
       <SalesReadinessPrecheck key={JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])}
         token={token} identity={identity} offline={offline} disabled={busy || pending !== null || readinessBlocked}
         refresh={refresh} onApplied={reload} onPendingChange={setSalesReadinessBlocked} />
+      <BReadinessPrecheck key={JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId, refresh, offline])}
+        token={token} offline={offline} warehouses={catalog?.pairs ?? []} refresh={refresh} />
       <form className="panel-content" onSubmit={submit}>
         <Field label="Mã chứng từ nguồn" required maxLength={80} disabled={disabled} value={fields.sourceNumber}
           onChange={e => patch({ sourceNumber: e.currentTarget.value })} />
