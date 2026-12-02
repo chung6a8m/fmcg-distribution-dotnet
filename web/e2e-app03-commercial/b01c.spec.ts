@@ -124,7 +124,13 @@ test('B cash-only maker/checker lost ACK, exact replay, and A scope isolation', 
   expect(await (await lookupResponse).json()).toMatchObject({ id: planId, code: 'APPLIED', replayed: true })
   await expect(pending).toHaveCount(0)
   await page.getByLabel('Chọn đề xuất để xem chi tiết').selectOption(proposalId)
-  await expect(page.getByRole('region', { name: 'Giá bán B — thu đủ tiền' })).toContainText(planId)
+  // Both the workspace shell and the commercial section have this region
+  // name. Assert the exact selected approval's Plan ID in its details.
+  const details = page.locator('section[aria-label="Giá bán B — thu đủ tiền"]')
+  await expect(details).toHaveCount(1)
+  await expect(details.locator('dt').filter({ hasText: /^Plan ID$/ }).locator('+ dd')).toHaveText(planId)
+  await expect(details).toContainText('Đang hiệu lực')
+  await expect(approve).toHaveCount(0)
   expect(approvePosts).toBe(1)
   await writeFile(join(folder, 'commercial-b-browser.json'), JSON.stringify({ customerId, skuId,
     proposalCommand, proposalId, proposalHash: proposal.hash, approvalCommand, planId, proposePosts, approvePosts }, null, 2))

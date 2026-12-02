@@ -229,7 +229,14 @@ public sealed partial class B01BCommandJourneyTests
             var legacyScopeDenied = await Post(makerHttp, b + "/propose", bInput with
                 { CommandId = Guid.NewGuid(), CustomerId = legacyCustomer, ExpectedVersion = 1 }, 404);
             Assert.Equal("COMMERCIAL_CUSTOMER_UNAVAILABLE", legacyScopeDenied.GetProperty("code").GetString());
-            var legacySkuDenied = await Post(makerHttp, b + "/propose", bInput with
+            // Version 3 starts two days later. The old window must fail at
+            // the stale-version gate before reaching SKU eligibility.
+            var staleLegacyProbe = await Post(makerHttp, b + "/propose", bInput with
+                { CommandId = Guid.NewGuid(), ExpectedVersion = 3, Quotes = [new(legacySku,"20000","0")] }, 409);
+            Assert.Equal("COMMERCIAL_VERSION_STALE", staleLegacyProbe.GetProperty("code").GetString());
+            // Use the already-approved latest start with a valid half-open
+            // window and current version so this probe reaches the SKU guard.
+            var legacySkuDenied = await Post(makerHttp, b + "/propose", future with
                 { CommandId = Guid.NewGuid(), ExpectedVersion = 3, Quotes = [new(legacySku,"20000","0")] }, 404);
             Assert.Equal("COMMERCIAL_SKU_UNAVAILABLE", legacySkuDenied.GetProperty("code").GetString());
             Assert.DoesNotContain((await Catalog(makerHttp,b)).Skus, x => x.Id == legacySku);
@@ -354,10 +361,21 @@ public sealed partial class B01BCommandJourneyTests
             async Task<JsonElement> Post<T>(HttpClient http, string route, T body, int expected)
             {
                 using var response = await http.PostAsJsonAsync(route, body, ct);
-                observations.Add(new { route, expected, actual = (int)response.StatusCode });
+                // Retain the durable rejection code even when an HTTP status
+                // assertion fails. Do not record arbitrary response bodies.
+                JsonElement result = default;
+                string? code = null;
+                if (response.Content.Headers.ContentType?.MediaType == "application/json")
+                {
+                    result = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+                    if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("code", out var value)
+                        && value.ValueKind == JsonValueKind.String)
+                        code = value.GetString();
+                }
+                observations.Add(new { route, expected, actual = (int)response.StatusCode, code });
                 Assert.Equal(expected, (int)response.StatusCode);
                 if (expected == 403) return default;
-                return await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+                return result;
             }
             static Guid Id(JsonElement result) => result.GetProperty("id").GetGuid();
             async Task<App03CommercialCatalog> Catalog(HttpClient client, string route) =>
