@@ -43,7 +43,7 @@ public sealed partial class App01a2CommandService
     }
 
     private Task<BusinessCommandOutcome> LoadManifest(ClaimsPrincipal principal, C3LoadInput input,
-        CancellationToken ct, bool d1Load)
+        CancellationToken ct, bool d1Load, bool b01b = false)
     {
         const int maxLines = 100;
         if (input.Lines is { Length: > maxLines })
@@ -51,7 +51,7 @@ public sealed partial class App01a2CommandService
         var lines = (input.Lines ?? []).OfType<C3LoadLine>().OrderBy(l => l.RightId).ToArray();
         bool validShape = input.Lines is { Length: > 0 } && input.Lines.Length == lines.Length;
         var key = C2Key(principal, input.CommandId);
-        return ExecuteAsync(principal, key, d1Load ? "D1_LOAD_MANIFEST" : "C3_LOAD_MANIFEST",
+        return ExecuteAsync(principal, key, b01b ? "D1_LOAD_B_LOT_MANIFEST" : d1Load ? "D1_LOAD_MANIFEST" : "C3_LOAD_MANIFEST",
             [("Trip", input.TripId.ToString("N")),
              ("SubmittedLines", input.Lines?.Length.ToString(CultureInfo.InvariantCulture) ?? "missing"),
              ..lines.SelectMany((l, i) => new[]
@@ -64,14 +64,14 @@ public sealed partial class App01a2CommandService
                 validShape
                     ? ApplyPartialLoad(db, tx, tenant, actor, command, key.SourceNumber, input.TripId, lines, d1Load,
                         connections.UsesDevF03, connections.UsesApp03Field, connections.UsesApp03Settlement,
-                        connections.UsesApp05Successor, token)
+                        connections.UsesApp05Successor, token, b01b)
                     : Task.FromResult(BusinessCommandOutcome.Rejected("INVALID_LOAD_LINES")),
             ct, "warehouse", input.TripId, d1Load: d1Load);
     }
 
     private static async Task<BusinessCommandOutcome> ApplyPartialLoad(SqlConnection db, SqlTransaction tx,
         string tenant, string actor, Guid command, string number, Guid tripId, C3LoadLine[] lines, bool d1Load, bool lots,
-        bool field, bool settlement, bool successor, CancellationToken ct)
+        bool field, bool settlement, bool successor, CancellationToken ct, bool b01b = false)
     {
         if (lines.Select(l => l.RightId).Distinct().Count() != lines.Length
             || lines.Any(l => l.RightId == Guid.Empty || !ValidQuantity(l.Quantity)
@@ -90,7 +90,7 @@ public sealed partial class App01a2CommandService
         Guid[] rightIds = lines.Select(l => l.RightId).ToArray();
         if (successor && !d1Load) await LockC3Fulfillment(db, tx, tenant, tripId, rightIds, ct);
         var rights = (d1Load
-                ? await EligibleD1Rights(db, tx, tenant, tripId, rightIds, field, settlement, ct)
+                ? await EligibleD1Rights(db, tx, tenant, tripId, rightIds, field, settlement, ct, b01b)
                 : await EligibleC3Rights(db, tx, tenant, [tripId], rightIds, ct, successor))
             .ToDictionary(right => right.Id);
         var pendingHeld = successor && !d1Load
@@ -106,6 +106,9 @@ public sealed partial class App01a2CommandService
         Guid warehouse = rights[lines[0].RightId].WarehouseId;
         if (rights.Values.Any(r => r.WarehouseId != warehouse))
             return BusinessCommandOutcome.Rejected("C3_MIXED_WAREHOUSES");
+        // Includes pending A held execution materialized by this load.
+        if (successor && !await B01BWarehouseCompatible(db, tx, tenant, tripId, warehouse, ct, requireD3: b01b))
+            return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_MISMATCH");
 
         var manifest = new Manifest
         {
@@ -117,6 +120,20 @@ public sealed partial class App01a2CommandService
             Id = Guid.NewGuid(), LineNumber = i + 1, SkuId = rights[l.RightId].SkuId,
             StockRightId = l.RightId, RightKind = d1Load ? "B" : "A", PlannedBaseQuantity = l.Quantity
         }).ToArray();
+        if (b01b)
+        {
+            foreach (Guid sku in manifestLines.Select(l => l.SkuId).Distinct().Order())
+            {
+                await LockStockAllocation(db, tx, tenant, warehouse, sku, ct);
+                await App02a3Sql.Lock(db, tx, $"DEVF03:RESERVE:{sku:N}:{warehouse:N}", ct);
+                if (!await F03LotLineage.ValidWarehousePair(db, tx, tenant, warehouse, sku, successor, ct)
+                    || !await App01dCashierUnloadService.VerifyMainHeldPool(db, tx, tenant, new(warehouse, sku), ct, successor))
+                    return BusinessCommandOutcome.Rejected("B01B_LOT_SOURCE_DRIFT");
+                if (await B01BVehicleOpening.State(db, tx, tenant, manifest.VehicleLocationId, sku, ct) != "PRESENT")
+                    return BusinessCommandOutcome.Rejected("PHYSICAL_OPENING_REQUIRED");
+            }
+        }
+
         var transfers = new List<SkuTransfer>();
         foreach (var group in manifestLines.GroupBy(l => l.SkuId).OrderBy(g => g.Key))
         {
@@ -147,9 +164,18 @@ public sealed partial class App01a2CommandService
             {
                 var pendingRight = pendingHeld.GetValueOrDefault(line.StockRightId);
                 Guid lotBasis = pendingRight?.OriginalRightId ?? line.StockRightId;
-                if (!await IsLotTracked(db, tx, tenant, lotBasis, byRight: true, ct)) continue;
+                if (!b01b && !await IsLotTracked(db, tx, tenant, lotBasis, byRight: true, ct)) continue;
                 IReadOnlyList<F03Pick> picks;
-                if (pendingRight is null)
+                if (b01b)
+                {
+                    var right = rights[line.StockRightId];
+                    var plan = await B01BLotExit.ReadPlan(db, tx, tenant, warehouse, line.SkuId,
+                        right.Id, right.Granted, right.Loaded, successor, ct);
+                    if (plan is null) return BusinessCommandOutcome.Rejected("B01B_LOT_SOURCE_DRIFT");
+                    var held = await ReadHeldLots(db, tx, tenant, [right.Id], ct);
+                    picks = PickLots(held.Select(lot => lot.ToPick()), line.PlannedBaseQuantity);
+                }
+                else if (pendingRight is null)
                     picks = await PlanLotLoad(db, tx, tenant, line.StockRightId, line.PlannedBaseQuantity, ct);
                 else
                 {

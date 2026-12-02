@@ -8,4 +8,5 @@
   <Project Path="src/FmcgDms.Preprod.TenantTool/FmcgDms.Preprod.TenantTool.csproj" />
   <Project Path="src/FmcgDms.Preprod.Worker/FmcgDms.Preprod.Worker.csproj" />
   <Project Path="tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj" />
+  <Project Path="tests/FmcgDms.B01B.Verifier/FmcgDms.B01B.Verifier.csproj" />
 </Solution>

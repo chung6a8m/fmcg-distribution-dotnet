@@ -60,7 +60,7 @@ public sealed partial class App01a2CommandService
             """, new { Tenant = tenant, Id = id }, tx, ct));
 
     private static async Task<IReadOnlyList<F03Pick>> PlanLotHold(SqlConnection db, SqlTransaction tx,
-        string tenant, Guid orderLine, Guid sku, Guid location, decimal quantity, bool returns, CancellationToken ct, bool successor = false, bool inbound = false)
+        string tenant, Guid orderLine, Guid sku, Guid location, decimal quantity, bool returns, CancellationToken ct, bool successor = false, bool inbound = false, bool bRelease = false)
     {
         await App02a3Sql.Lock(db, tx, $"DEVF03:RESERVE:{sku:N}:{location:N}", ct);
         decimal? step = await db.QuerySingleOrDefaultAsync<decimal?>(Sql("""
@@ -70,7 +70,7 @@ public sealed partial class App01a2CommandService
             """, new { Tenant = tenant, OrderLine = orderLine }, tx, ct));
         if (step is null || quantity % step.Value != 0) return [];
         var eligible = await ReadWarehouseLotAvailability(db, tx, tenant, sku, location,
-            returns, successor, inbound, eligibleOnly: true, ct);
+            returns, successor, inbound, eligibleOnly: true, ct, bRelease);
         return PickLots(eligible.Select(lot => lot.ToPick()), quantity);
     }
 
@@ -78,16 +78,17 @@ public sealed partial class App01a2CommandService
     // witness. Never include unreleased QA returns. Historical holds remain subtracted
     // unless the existing APP-05 release/transfer source accounts for them.
     // The allocator retains its original lock and positive/unexpired SQL filter.
-    private static Task<IEnumerable<F03LotAvailability>> ReadWarehouseLotAvailability(
+    private static async Task<IEnumerable<F03LotAvailability>> ReadWarehouseLotAvailability(
         SqlConnection db, SqlTransaction tx, string tenant, Guid sku, Guid location,
-        bool returns, bool successor, bool inbound, bool eligibleOnly, CancellationToken ct)
+        bool returns, bool successor, bool inbound, bool eligibleOnly, CancellationToken ct,
+        bool bRelease = false)
     {
         string releases = returns ? """
             SELECT CONVERT(decimal(28,3),COALESCE(SUM(r.Quantity),0)) AS Quantity FROM dbo.F05ReturnCase r
             JOIN dbo.F05ReturnStage s ON s.TenantId=r.TenantId AND s.CaseId=r.Id AND s.Stage='RELEASE'
             WHERE r.TenantId=o.TenantId AND r.LotId=o.LotId AND s.DestinationId=o.LocationId
             """ : "SELECT 0 AS Quantity";
-        return db.QueryAsync<F03LotAvailability>(Sql($"""
+        var raw = (await db.QueryAsync<F03LotAvailability>(Sql($"""
             SELECT o.LocationId AS SourceId,o.LotId,l.Code,l.ExpiresOn,
                 o.Quantity+released.Quantity+closed.Quantity-used.Quantity AS Quantity
             FROM dbo.{(inbound ? "App03LotReceiptBasis" : "F03LotOpening")} o
@@ -108,9 +109,26 @@ public sealed partial class App01a2CommandService
                 """ : "SELECT 0 AS Quantity")}) closed
             WHERE o.TenantId=@Tenant AND o.LocationId=@Location AND l.SkuId=@Sku
                 AND loc.Kind='WAREHOUSE' AND loc.IsActive=1
-                {(eligibleOnly ? $"AND l.ExpiresOn>={LotBusinessDate} AND o.Quantity+released.Quantity+closed.Quantity>used.Quantity" : "")}
+                {(eligibleOnly && !bRelease ? $"AND l.ExpiresOn>={LotBusinessDate} AND o.Quantity+released.Quantity+closed.Quantity>used.Quantity" : "")}
             ORDER BY l.ExpiresOn,l.Code COLLATE Latin1_General_100_BIN2,l.Id
-            """, new { Tenant = tenant, Location = location, Sku = sku }, tx, ct));
+            """, new { Tenant = tenant, Location = location, Sku = sku }, tx, ct))).ToArray();
+        if (!bRelease) return raw;
+        // Only committed full no-sale B releases may undo immutable holds.
+        // An invalid release or a returned lot outside the receipt basis blocks
+        // allocation/readiness rather than silently becoming free inventory.
+        var releasedB = await B01BLotExit.ReadCommittedReleaseLots(db, tx, tenant, location, sku, successor, ct);
+        if (releasedB is null || releasedB.Keys.Any(id => !raw.Any(row => row.LotId == id)))
+            return [];
+        var adjusted = raw.Select(row => row with
+        {
+            Quantity = row.Quantity + releasedB.GetValueOrDefault(row.LotId)
+        }).ToArray();
+        if (!eligibleOnly) return adjusted;
+        // Do not allocate from a different positive lot to mask a negative
+        // balance in a pair with committed B releases.
+        if (releasedB.Count > 0 && adjusted.Any(row => row.Quantity < 0)) return [];
+        var date = await db.ExecuteScalarAsync<DateTime>(Sql($"SELECT {LotBusinessDate}", null, tx, ct));
+        return adjusted.Where(row => row.Quantity > 0 && row.ExpiresOn.Date >= date.Date).ToArray();
     }
 
     private static async Task<IReadOnlyList<F03Pick>> PlanLotLoad(SqlConnection db, SqlTransaction tx,

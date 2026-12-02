@@ -62,6 +62,11 @@ public sealed partial class App01a2CommandService
         string tenant, string actor, Guid binding, Guid destination, Guid orderId, Guid lineId, Guid confirmSource,
         Guid warehouse, Guid sku, decimal quantity, byte[] hash, CancellationToken ct)
     {
+        // A successor reservation must not strand a B-lot quota on the
+        // destination trip at a different warehouse. No B lots => unchanged.
+        if (!await B01BWarehouseCompatible(db, tx, tenant, destination, warehouse, ct, requireD3: false))
+            return new("B01B_TRIP_WAREHOUSE_MISMATCH");
+
         var customer = await db.ExecuteScalarAsync<Guid?>(Sql("""
             SELECT s.CustomerId FROM dbo.AConfirmedLineSnapshot s
             JOIN dbo.Customer c ON c.TenantId=s.TenantId AND c.Id=s.CustomerId AND c.IsActive=1
@@ -77,7 +82,7 @@ public sealed partial class App01a2CommandService
         IReadOnlyList<F03Pick>? lots = null;
         if (await IsLotTracked(db, tx, tenant, lineId, byRight: false, ct))
         {
-            lots = await PlanLotHold(db, tx, tenant, lineId, sku, warehouse, quantity, returns: true, ct, successor: true, inbound: true);
+            lots = await PlanLotHold(db, tx, tenant, lineId, sku, warehouse, quantity, returns: true, ct, successor: true, inbound: true, bRelease: true);
             if (lots.Count == 0) return new(LotUnavailable);
         }
 

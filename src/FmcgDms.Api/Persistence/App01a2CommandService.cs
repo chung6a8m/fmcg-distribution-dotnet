@@ -161,8 +161,11 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
             // custody/pool/source tables, so enter the same domain before trip
             // authorization, command lookup/insert or business-row locks.
             // Do not retry a failed command or change isolation/legacy profiles.
-            if (connections.UsesApp03BusinessDay && loadTrip.HasValue &&
-                kind is ("C3_LOAD_MANIFEST" or "D1_LOAD_MANIFEST" or "C3_OPEN_A_VEHICLE"))
+            if (connections.UsesApp03BusinessDay &&
+                ((loadTrip.HasValue && kind is ("C3_LOAD_MANIFEST" or "D1_LOAD_MANIFEST" or "C3_OPEN_A_VEHICLE"
+                    or "D1_LOAD_B_LOT_MANIFEST" or "D1_OPEN_B_VEHICLE"))
+                || kind is "D1_GRANT_B_LOT_QUOTA"
+                || (connections.UsesB01BVerifier && kind is ("C2_RESERVE_A" or "D1_GRANT_B_QUOTA"))))
                 await App02a3Sql.Lock(db, tx, "APP03:GR:WRITE:" + tenant, ct);
             if (kind.StartsWith("F08_", StringComparison.Ordinal))
                 await RequireRefundScope(db, tx, tenant, actor, requiredRole, ct);
@@ -517,12 +520,18 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 if (held + delivered + request.BaseQuantity > line.BaseQuantity)
                     return BusinessCommandOutcome.Rejected("A_LINE_OVER_RESERVED");
 
+                if (connections.UsesApp05Successor &&
+                    !await B01BWarehouseCompatible(db, tx, tenant, order.TripId.Value, request.StockLocationId, token,
+                        requireD3: false))
+                    return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_MISMATCH");
+
                 IReadOnlyList<F03Pick>? lotPicks = null;
                 if (connections.UsesDevF03 && await IsLotTracked(db, tx, tenant, line.Id, byRight: false, token))
                 {
                     lotPicks = await PlanLotHold(db, tx, tenant, line.Id, line.SkuId,
                         request.StockLocationId, request.BaseQuantity, connections.UsesDevF05, token, connections.UsesApp05Successor,
-                        inbound: connections.UsesApp03BusinessDay);
+                        inbound: connections.UsesApp03BusinessDay,
+                        bRelease: connections.UsesApp03BusinessDay && connections.UsesApp03Settlement);
                     if (lotPicks.Count == 0) return BusinessCommandOutcome.Rejected(LotUnavailable);
                 }
                 string? stockError = await AllocateStock(db, tx, tenant,
@@ -669,8 +678,8 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
         GrantQuota(principal, request, d1: false, ct);
 
     private Task<BusinessCommandOutcome> GrantQuota(
-        ClaimsPrincipal principal, GrantBQuotaCommand request, bool d1, CancellationToken ct) =>
-        ExecuteAsync(principal, request, d1 ? "D1_GRANT_B_QUOTA" : "GRANT_B_QUOTA",
+        ClaimsPrincipal principal, GrantBQuotaCommand request, bool d1, CancellationToken ct, bool b01b = false) =>
+        ExecuteAsync(principal, request, b01b ? "D1_GRANT_B_LOT_QUOTA" : d1 ? "D1_GRANT_B_QUOTA" : "GRANT_B_QUOTA",
             [
                 ("TripId", request.TripId.ToString("N")),
                 ("StockLocationId", request.StockLocationId.ToString("N")),
@@ -694,18 +703,29 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 if (d1 && connections.UsesApp03Field && trip!.BusinessDate.Date !=
                     await db.ExecuteScalarAsync<DateTime>(Sql($"SELECT {App03FieldB.BusinessDate}", null, tx, token)))
                     return BusinessCommandOutcome.Rejected("APP03_B_TRIP_DAY_CLOSED");
-                if (d1 && connections.UsesApp03Field && (request.BaseQuantity != decimal.Truncate(request.BaseQuantity)
+                if (!b01b && d1 && connections.UsesApp03Field && (request.BaseQuantity != decimal.Truncate(request.BaseQuantity)
                     || !await db.ExecuteScalarAsync<bool>(Sql($"""
                         SELECT CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM dbo.Sku k WITH (HOLDLOCK)
                             WHERE k.TenantId=@Tenant AND k.Id=@SkuId AND k.IsActive=1 AND {App03FieldB.EligibleSku(connections.UsesApp03Settlement)})
                             THEN 1 ELSE 0 END);
                         """, new { Tenant = tenant, request.SkuId }, tx, token))))
                     return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
-                if (connections.UsesApp03BusinessDay && await db.ExecuteScalarAsync<bool>(Sql("""
+                if (!b01b && connections.UsesApp03BusinessDay && await db.ExecuteScalarAsync<bool>(Sql("""
                     SELECT CONVERT(bit,CASE WHEN EXISTS(SELECT 1 FROM dbo.App03SalesStockReady
                         WHERE TenantId=@Tenant AND SkuId=@SkuId) THEN 1 ELSE 0 END)
                     """, new { Tenant = tenant, request.SkuId }, tx, token)))
                     return BusinessCommandOutcome.Rejected("APP03_B_SKU_OR_QUANTITY_UNSUPPORTED");
+                IReadOnlyList<F03Pick>? bLots = null;
+                if (connections.UsesApp05Successor &&
+                    !await B01BWarehouseCompatible(db, tx, tenant, request.TripId, request.StockLocationId, token,
+                        requireD3: b01b))
+                    return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_OR_EXIT_SCOPE_INVALID");
+                if (b01b)
+                {
+                    bLots = await PlanB01BQuota(db, tx, tenant, request.StockLocationId, request.SkuId,
+                        trip!.VehicleLocationId!.Value, request.BaseQuantity, token);
+                    if (bLots.Count == 0) return BusinessCommandOutcome.Rejected("B01B_QUOTA_NOT_ELIGIBLE");
+                }
                 string? stockError = await AllocateStock(db, tx, tenant, request.StockLocationId,
                     request.SkuId, request.BaseQuantity, token);
                 if (stockError is not null) return BusinessCommandOutcome.Rejected(stockError);
@@ -729,6 +749,8 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                     INSERT dbo.BQuota(Id,TenantId,StockRightId)
                     VALUES(@Id,@Tenant,@Right)
                     """, new { Id = Guid.NewGuid(), Tenant = tenant, Right = rightId }, tx, token));
+                if (bLots is not null)
+                    await RecordLotPicks(db, tx, tenant, rightId, bLots, "F03LotHold", "StockRightId", token);
                 await AddRightEffect(db, tx, tenant, sourceLine, "RIGHT_B", null,
                     request.SkuId, request.StockLocationId, request.BaseQuantity, 0, token);
                 return BusinessCommandOutcome.Applied("B_QUOTA_GRANTED", source);

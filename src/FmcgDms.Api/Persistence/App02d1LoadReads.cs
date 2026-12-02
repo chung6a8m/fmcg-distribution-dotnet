@@ -33,7 +33,7 @@ public sealed partial class App01a2CommandService
     }
 
     private static Task<IEnumerable<C3RightView>> EligibleD1Rights(SqlConnection db, SqlTransaction tx,
-        string tenant, Guid trip, Guid[]? rightIds, bool field, bool settlement, CancellationToken ct)
+        string tenant, Guid trip, Guid[]? rightIds, bool field, bool settlement, CancellationToken ct, bool b01b = false)
     {
         const string sql = """
             SELECT r.Id,CAST(NULL AS uniqueidentifier) AS OrderId,r.StockLocationId AS WarehouseId,
@@ -65,7 +65,7 @@ public sealed partial class App01a2CommandService
                 AND r.ReleasedBaseQuantity=0 AND r.ConsumedBaseQuantity=0 AND totals.Loaded<=r.GrantedBaseQuantity
             """;
         string rightFilter = rightIds is null ? "" : " AND r.Id IN @Ids";
-        string fieldFilter = field ? " AND " + App03FieldB.EligibleSku(settlement) + $"""
+        string fieldFilter = field ? " AND " + (b01b ? B01BCommittedSku : App03FieldB.EligibleSku(settlement)) + $"""
              AND EXISTS (SELECT 1 FROM dbo.Trip t WHERE t.TenantId=r.TenantId AND t.Id=r.TripId
                 AND t.BusinessDate={App03FieldB.BusinessDate})
             """ : "";

@@ -169,6 +169,8 @@ public sealed partial class App01dCashierUnloadService(TenantConnections connect
                     """, new { Tenant = tenant, TripId = tripId, Actor = actor }, tx, ct)) != 1)
                     throw new UnauthorizedAccessException("Current C.4 trip assignment required.");
             }
+            if (d3 && kind == "D3_TRIP_UNLOAD" && connections.UsesApp03BusinessDay && connections.UsesApp03Settlement)
+                await App02a3Sql.Lock(db, tx, "APP03:GR:WRITE:" + tenant, ct);
             string commandLock = "APP01A2:" + Convert.ToHexString(SHA256.HashData(
                 Encoding.UTF8.GetBytes(tenant + "\0" + request.ProducerId + "\0" + request.CommandId)));
             await LockAsync(db, tx, commandLock, ct);

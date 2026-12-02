@@ -75,27 +75,53 @@ public sealed partial class App01dCashierUnloadService
                 return (null, "REMAINDER_RIGHT_SOURCE_DRIFT");
             if (right.Kind == "A")
                 neverLoadedA += right.Granted - loaded;
-            else if (right.Granted > issued)
-                releases.Add(new(right, right.Granted - issued, right.Granted - loaded));
+            else
+            {
+                IReadOnlyList<B01BLotExitItem>? lotExit = null;
+                if (connections.UsesApp03BusinessDay && connections.UsesApp03Settlement &&
+                    await B01BLotExit.IsTracked(db, tx, tenant, right.Id, ct))
+                {
+                    // B01D owns lot issue/sales. Until then, never treat a
+                    // tracked right as the legacy non-lot B release.
+                    if (issued != 0)
+                        return (null, "B01B_LOT_SALE_UNSUPPORTED");
+                    lotExit = await B01BLotExit.ReadPlan(db, tx, tenant, warehouse, sku,
+                        right.Id, right.Granted, loaded, connections.UsesApp05Successor, ct);
+                    if (lotExit is null)
+                        return (null, "B01B_LOT_REMAINDER_SOURCE_DRIFT");
+                }
+                if (right.Granted > issued)
+                    releases.Add(new(right, right.Granted - issued, right.Granted - loaded, lotExit));
+            }
         }
 
         decimal quantity = lines.Sum(l => l.Remaining);
         var mainBalance = await ReadD3Physical(db, tx, tenant, warehouse, sku, ct);
         var truckBalance = await ReadD3Physical(db, tx, tenant, vehicle, sku, ct);
-        if (truckBalance is null || mainBalance is null ||
-            truckBalance.OnHandBaseQuantity != truckBalance.SourceBaseQuantity ||
-            truckBalance.OnHandCostAmount != truckBalance.SourceCostAmount ||
+        bool bLotExit = releases.Any(r => r.Lots is not null);
+        // A quota-only B lot trip may exit before opening the vehicle.
+        // Missing custody must be proven absent, never manufactured as 0/0.
+        bool unopenedQuotaOnly = bLotExit && truckBalance is null && lines.Length == 0 && quantity == 0 &&
+            await B01BVehicleOpening.State(db, tx, tenant, vehicle, sku, ct) == "MISSING";
+        if (mainBalance is null || (truckBalance is null && !unopenedQuotaOnly) ||
+            (truckBalance is not null && (truckBalance.OnHandBaseQuantity != truckBalance.SourceBaseQuantity ||
+                truckBalance.OnHandCostAmount != truckBalance.SourceCostAmount)) ||
             mainBalance.OnHandBaseQuantity != mainBalance.SourceBaseQuantity ||
             mainBalance.OnHandCostAmount != mainBalance.SourceCostAmount)
             return (null, "PHYSICAL_SOURCE_DRIFT");
-        if (quantity > truckBalance.OnHandBaseQuantity ||
+        if (bLotExit && (!await VerifyMainHeldPool(db, tx, tenant, new(warehouse, sku), ct, connections.UsesApp05Successor)
+            || (truckBalance is not null &&
+                await B01BVehicleOpening.State(db, tx, tenant, vehicle, sku, ct) != "PRESENT")))
+            return (null, "B01B_LOT_SOURCE_DRIFT");
+        if (truckBalance is not null && (quantity > truckBalance.OnHandBaseQuantity ||
             (!connections.UsesApp03Settlement && quantity != truckBalance.OnHandBaseQuantity) ||
-            (truckBalance.OnHandBaseQuantity == 0 && truckBalance.OnHandCostAmount != 0))
+            (truckBalance.OnHandBaseQuantity == 0 && truckBalance.OnHandCostAmount != 0)))
             return (null, "VEHICLE_REMAINDER_MISMATCH");
 
         // A successor trip can already occupy the same physical vehicle. Move only
         // the original trip's source quantity at the vehicle's carrying unit cost.
-        decimal value = D3CarryingCost(truckBalance.OnHandCostAmount, truckBalance.OnHandBaseQuantity, quantity);
+        decimal value = truckBalance is null ? 0 :
+            D3CarryingCost(truckBalance.OnHandCostAmount, truckBalance.OnHandBaseQuantity, quantity);
         if (mainBalance.OnHandBaseQuantity + quantity > MaximumQuantity ||
             mainBalance.OnHandCostAmount + value > MaximumAmount)
             return (null, "VEHICLE_REMAINDER_MISMATCH");
