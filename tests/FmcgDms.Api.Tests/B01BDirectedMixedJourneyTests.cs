@@ -355,9 +355,108 @@ public sealed partial class B01BCommandJourneyTests
                     exitUnloadCommandId = exitUnload.CommandId, exitLoadResult, exitUnloadResult,
                     lotFacts = new { lotFacts.Held, lotFacts.Loaded, lotFacts.Returned } });
             }
+            // Targeted F227-02 fault: introduce a deliberately invalid lot
+            // distribution on a disposable scratch pair, after every clean
+            // scenario. Keep the right/source/ledger/pool totals valid so a
+            // mere aggregate proof cannot reject for the wrong reason.
+            // Never disable an immutable trigger or mutate an existing hold.
+            var (driftTrip, driftVehicle) = await PrepareTrip(db, tenant, "B01B-MIX-T6", new DateTime(2026, 11, 23));
+            var driftReserve = await NewAReserve(driftTrip, 2);
+            Guid earlyId = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT Id FROM dbo.F03Lot WHERE TenantId=@Tenant AND SkuId=@Sku AND Code='EARLY';
+                """, new { Tenant = tenant, Sku = sku }, cancellationToken: ct));
+            Guid thirdId = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT Id FROM dbo.F03Lot WHERE TenantId=@Tenant AND SkuId=@Sku AND Code='THIRD';
+                """, new { Tenant = tenant, Sku = sku }, cancellationToken: ct));
+            await db.ExecuteAsync(new CommandDefinition($"""
+                CREATE TRIGGER dbo.TR_B01B_TestNegativeLot ON dbo.F03LotHold INSTEAD OF INSERT AS
+                BEGIN
+                    SET NOCOUNT ON;
+                    IF (SELECT COUNT(*) FROM inserted)<>1 OR NOT EXISTS(
+                        SELECT 1 FROM inserted i JOIN dbo.StockRight r
+                            ON r.TenantId=i.TenantId AND r.Id=i.StockRightId
+                        WHERE r.TripId='{driftTrip:D}' AND r.SkuId='{sku:D}'
+                            AND r.StockLocationId='{warehouse:D}' AND r.RightKind='A'
+                            AND i.LotId='{thirdId:D}' AND i.Quantity=2)
+                        THROW 51996,'B01B negative-lot fixture scope mismatch.',1;
+                    INSERT dbo.F03LotHold(TenantId,StockRightId,LotId,Quantity)
+                        SELECT TenantId,StockRightId,'{earlyId:D}',Quantity FROM inserted;
+                END;
+                """, cancellationToken: ct));
+            Guid driftSource;
+            try
+            {
+                driftSource = Applied(await commands.ReserveC2(wh, driftReserve, ct));
+            }
+            finally { await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_B01B_TestNegativeLot;", cancellationToken: ct)); }
+            await using (var proof = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct))
+            {
+                Assert.True(await F03LotLineage.ValidWarehousePair(db, proof, tenant, warehouse, sku, true, ct));
+                Assert.True(await App01dCashierUnloadService.VerifyMainHeldPool(db, proof, tenant,
+                    new(warehouse, sku), ct, successor: true));
+                await proof.CommitAsync(ct);
+            }
+            // Independent raw calculation in this deliberately constrained
+            // no-sale fixture (no QA, A transfers, or partial B release).
+            var rawFree = (await db.QueryAsync<(string Code, decimal Free)>(new CommandDefinition("""
+                SELECT l.Code,receipt.Q-held.Q+released.Q AS Free
+                FROM dbo.F03Lot l
+                CROSS APPLY(SELECT COALESCE(SUM(x.Quantity),0) Q FROM dbo.App03GoodsReceiptLine x
+                    WHERE x.TenantId=l.TenantId AND x.LotId=l.Id AND x.LocationId=@Warehouse) receipt
+                CROSS APPLY(SELECT COALESCE(SUM(h.Quantity),0) Q FROM dbo.F03LotHold h
+                    JOIN dbo.StockRight r ON r.TenantId=h.TenantId AND r.Id=h.StockRightId
+                    WHERE h.TenantId=l.TenantId AND h.LotId=l.Id AND r.StockLocationId=@Warehouse) held
+                CROSS APPLY(SELECT COALESCE(SUM(h.Quantity),0) Q FROM dbo.F03LotHold h
+                    JOIN dbo.StockRight r ON r.TenantId=h.TenantId AND r.Id=h.StockRightId
+                    JOIN dbo.D3BQuotaRelease q ON q.TenantId=r.TenantId AND q.StockRightId=r.Id
+                    WHERE h.TenantId=l.TenantId AND h.LotId=l.Id AND r.StockLocationId=@Warehouse
+                        AND r.RightKind='B' AND r.ConsumedBaseQuantity=0
+                        AND r.ReleasedBaseQuantity=r.GrantedBaseQuantity AND q.ReleasedBaseQuantity=r.GrantedBaseQuantity) released
+                WHERE l.TenantId=@Tenant AND l.SkuId=@Sku ORDER BY l.Code;
+                """, new { Tenant = tenant, Warehouse = warehouse, Sku = sku }, cancellationToken: ct))).ToArray();
+            Compare("negative-lot-fault", "rawFreeEarly", -2, rawFree.Single(x => x.Code == "EARLY").Free);
+            Compare("negative-lot-fault", "rawFreeLate", 0, rawFree.Single(x => x.Code == "LATE").Free);
+            Compare("negative-lot-fault", "rawFreeThird", 3, rawFree.Single(x => x.Code == "THIRD").Free);
+            Compare("negative-lot-fault", "rawFreeTotal", 1, rawFree.Sum(x => x.Free));
+            var blockedPair = Assert.Single((await commands.BReadinessC3(wh, warehouse, driftTrip, ct))!.Pairs);
+            Assert.Equal("BLOCKED", blockedPair.Status);
+            Assert.Contains("LOT_POOL_MISMATCH", blockedPair.Reasons);
+            Assert.Equal(-2m, blockedPair.Lots.Single(l => l.Code == "EARLY").FreeQuantity);
+            Assert.Equal(3m, blockedPair.Lots.Single(l => l.Code == "THIRD").FreeQuantity);
+            var shouldRejectA = await NewAReserve(driftTrip, 1);
+            var shouldRejectB = NewQuota(driftTrip, warehouse, sku, 1);
+            await Check("negative-lot-before-denials", driftTrip, driftVehicle,
+                [16,192000,null,null,16,15,1,aWins ? 15 : 9,0,0,0,0,0,0,0,0,0,0,0,0],
+                [2,0,0,0,0,0,0,0,0,0,0,0,16,192000,0]);
+            var beforeCounts = await EffectCounts();
+            var deniedA = await commands.ReserveC2(wh, shouldRejectA, ct);
+            var deniedB = await commands.GrantB01BQuota(wh, shouldRejectB, ct);
+            Rejected(deniedA, "F03_LOT_STOCK_INSUFFICIENT");
+            Rejected(deniedB, "B01B_QUOTA_NOT_ELIGIBLE");
+            var afterCounts = await EffectCounts();
+            Assert.Equal(beforeCounts, afterCounts);
+            Assert.Null(deniedA.SourceId);
+            Assert.Null(deniedB.SourceId);
+            steps.Add(new { stage = "intentional-negative-lot-fixture", driftSource, driftTrip, earlyId, thirdId,
+                injectedQuantity = 2, lineageProof = true, poolProof = true,
+                rawFree = rawFree.Select(x => new { x.Code, x.Free }).ToArray(),
+                reasons = blockedPair.Reasons, deniedA, deniedB,
+                deniedACommandId = shouldRejectA.CommandId, deniedBCommandId = shouldRejectB.CommandId,
+                beforeCounts, afterCounts });
+            await Check("negative-lot-after-denials", driftTrip, driftVehicle,
+                [16,192000,null,null,16,15,1,aWins ? 15 : 9,0,0,0,0,0,0,0,0,0,0,0,0],
+                [2,0,0,0,0,0,0,0,0,0,0,0,16,192000,0]);
             peerAfter = await Digest(peerCs);
             Assert.Equal(peerAfterIntentionalReceipt, peerAfter);
             completed = true;
+
+            Task<EffectCount> EffectCounts() => db.QuerySingleAsync<EffectCount>(new CommandDefinition("""
+                SELECT (SELECT COUNT(*) FROM dbo.BusinessSource WHERE TenantId=@Tenant) AS Sources,
+                    (SELECT COUNT(*) FROM dbo.LedgerEffect WHERE TenantId=@Tenant) AS Effects,
+                    (SELECT COUNT(*) FROM dbo.StockRight WHERE TenantId=@Tenant) AS Rights,
+                    (SELECT COUNT(*) FROM dbo.F03LotHold WHERE TenantId=@Tenant) AS Holds,
+                    (SELECT COUNT(*) FROM dbo.PhysicalStockMovement WHERE TenantId=@Tenant) AS Movements;
+                """, new { Tenant = tenant }, cancellationToken: ct));
 
             async Task<C2ReserveInput> NewAReserve(Guid targetTrip, decimal quantity)
             {
@@ -443,6 +542,7 @@ public sealed partial class B01BCommandJourneyTests
         int ExpectedWaiters, int ExpectedDirectGateWaiters, bool PeerCompletedWhileHeld, string ReleasedBy);
     private sealed record ManifestLot(Guid LoadSource, Guid ManifestLineId, Guid ReturnSource, Guid RightId,
         string Kind, Guid LotId, string LotCode, decimal Loaded, decimal Returned, decimal LineReturnCost);
+    private sealed record EffectCount(int Sources, int Effects, int Rights, int Holds, int Movements);
 
     // Use real DMV wait observation, never infer concurrency from elapsed time
     // or Task.WhenAll alone. Each invocation uses a new transaction-owned lock
