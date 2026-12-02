@@ -24,16 +24,8 @@ internal sealed partial class App02c6Dev
         var cases = new List<CaseResult>();
         string browserDirectory = Path.Combine(root, "web", "test-results-app02c6", run.Id);
         string browserReport = Path.Combine(browserDirectory, "junit.xml");
-        var browserAssertions = new List<JsonElement>();
-        string browserOutputs = Path.Combine(browserDirectory, "browser");
-        if (Directory.Exists(browserOutputs))
-        {
-            foreach (string file in Directory.EnumerateFiles(browserOutputs, "sql-assertions.json", SearchOption.AllDirectories))
-            {
-                using var evidence = JsonDocument.Parse(await File.ReadAllTextAsync(file, ct));
-                browserAssertions.AddRange(evidence.RootElement.EnumerateArray().Select(element => element.Clone()));
-            }
-        }
+        var browserProof = await App02c6BrowserEvidence.Read(browserDirectory, ct);
+        var browserAssertions = browserProof.Assertions;
 
         foreach (string caseId in new[] { "DEV-01", "DEV-03", "DEV-05", "DEV-06", "DEV-11" })
         {
@@ -65,7 +57,7 @@ internal sealed partial class App02c6Dev
             }
         }
         await Record("DEV-09", "A/B", () => Security(client, baseUrl, tokenA, tokenB, systemAdminToken, warehouseToken, actor, ct));
-        await Record("DEV-10", "A", () => Recovery(client, baseUrl, tokenA, newSession, restart, ct));
+        await Record("DEV-10", "A", () => Recovery(client, baseUrl, tokenA, browserProof.LostAckCommand, newSession, restart, ct));
 
         try
         {
@@ -101,6 +93,7 @@ internal sealed partial class App02c6Dev
             observedUtc = DateTimeOffset.UtcNow, matrixSha256 = MatrixSha,
             tenantDatabases = DemoRun.Tenants.Select(t => new { tenant = t, database = new SqlConnectionStringBuilder(run.Connection(t)).InitialCatalog }),
             browserReportSha256 = File.Exists(browserReport) ? Hash(browserReport) : null,
+            browserEvidence = browserProof.Files,
             browserFixtureSha256 = Hash(Path.Combine(root, "web", "e2e-app02c6", "sales.spec.ts")),
             webLockSha256 = Hash(Path.Combine(root, "web", "package-lock.json")),
             checkpoints = Directory.GetFiles(CheckpointPath, "*.response.json").Order()
@@ -206,7 +199,7 @@ internal sealed partial class App02c6Dev
 
     private sealed record Receipt(Guid CommandId, Guid TripId, Guid ManifestLineId, int ShipToVersion,
         decimal Quantity, Guid? SourceId);
-    private async Task<CaseResult> Recovery(HttpClient client, string baseUrl, string token, Func<string> newSession, Func<Task> restart,
+    private async Task<CaseResult> Recovery(HttpClient client, string baseUrl, string token, Guid lostAck, Func<string> newSession, Func<Task> restart,
         CancellationToken ct)
     {
         await using var reader = await ReadOnly(run, "tenant-a");
@@ -215,14 +208,6 @@ internal sealed partial class App02c6Dev
             FROM dbo.C4DeliveryEvidence e LEFT JOIN dbo.SaleDelivery d ON d.TenantId=e.TenantId AND d.C4EvidenceId=e.Id
             WHERE e.Quantity IN (13,25) ORDER BY e.OccurredAtUtc,e.Id
             """)).ToArray();
-        string browserEvidence = Path.Combine(root, "web", "test-results-app02c6", run.Id, "browser");
-        Guid lostAck = Guid.Empty;
-        foreach (string file in Directory.EnumerateFiles(browserEvidence, "browser-evidence.json", SearchOption.AllDirectories))
-        {
-            using var evidence = JsonDocument.Parse(await File.ReadAllTextAsync(file, ct));
-            if (evidence.RootElement.GetProperty("slot").GetString() == "A")
-                lostAck = evidence.RootElement.GetProperty("deliveryCommandId").GetGuid();
-        }
         var applied = receipts.Single(r => r.CommandId == lostAck && r.SourceId is not null);
         var pending = receipts.First(r => r.Quantity == 13 && r.SourceId is null);
         var before = await Observe(run, "tenant-a");
