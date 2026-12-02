@@ -255,7 +255,10 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Contains("LOT_FACTS_MISSING", blocked.Reasons);
                 Add("pool-drift", "poolFree", 7, blocked.PoolFree);
                 Add("pool-drift", "eligibleFree", null, blocked.EligibleFree);
-                steps.Add(new { stage = "pool-drift-read", blocked });
+                var rawPool = await RawFreeLots();
+                Add("pool-drift-sql", "poolFree", 7, rawPool.Pool);
+                Add("pool-drift-sql", "lotFree", 8, rawPool.Early + rawPool.Late);
+                steps.Add(new { stage = "pool-drift-read", blocked, rawPool });
                 await DenyQuota("pool-drift-denial", badTrip, warehouse, sku, 1);
             }
             finally
@@ -307,7 +310,7 @@ public sealed partial class B01BCommandJourneyTests
             var badPair = await Pair(warehouse, badTrip);
             Assert.Equal("INCONSISTENT", badPair.VehicleOpening);
             Assert.Contains("VEHICLE_OPENING_INCONSISTENT", badPair.Reasons);
-            var beforeBad = await Counts(cs);
+            var beforeBad = await DenialSnapshot();
             var badGrant = NewQuota(badTrip, warehouse, sku, 1);
             var badOpen = new B01BOpenVehicleInput(Guid.NewGuid(), badTrip, badRight, true);
             var badLoad = new C3LoadInput(Guid.NewGuid(), badTrip, [new(badRight, 1, 1)]);
@@ -362,11 +365,49 @@ public sealed partial class B01BCommandJourneyTests
                 Add(stage, "eligibleFree", eligible, pair.EligibleFree);
                 Add(stage, "earlyFree", early, pair.Lots.Single(l => l.Code == "EARLY").FreeQuantity);
                 Add(stage, "lateFree", late, pair.Lots.Single(l => l.Code == "LATE").FreeQuantity);
+                var raw = await RawFreeLots();
+                Add(stage + "-sql", "poolFree", poolFree, raw.Pool);
+                Add(stage + "-sql", "eligibleFree", eligible, raw.Eligible);
+                Add(stage + "-sql", "earlyFree", early, raw.Early);
+                Add(stage + "-sql", "lateFree", late, raw.Late);
             }
+
+            // Independent equation for this fixed scene: one receipt basis,
+            // one A issue with F05 QA stages, no APP05 transfers or closures,
+            // and only full no-sale B release. Do not call the runtime lot
+            // helper to construct actual SQL facts.
+            Task<(decimal Pool, decimal Eligible, decimal Early, decimal Late)> RawFreeLots() =>
+                db.QuerySingleAsync<(decimal, decimal, decimal, decimal)>(new CommandDefinition("""
+                    WITH FreeLots AS (
+                        SELECT l.Code,l.ExpiresOn,receipt.Q-hold.Q+qaRelease.Q+bRelease.Q AS Free
+                        FROM dbo.F03Lot l
+                        CROSS APPLY(SELECT COALESCE(SUM(x.Quantity),0) Q FROM dbo.App03GoodsReceiptLine x
+                            WHERE x.TenantId=l.TenantId AND x.LotId=l.Id AND x.LocationId=@Warehouse) receipt
+                        CROSS APPLY(SELECT COALESCE(SUM(h.Quantity),0) Q FROM dbo.F03LotHold h
+                            JOIN dbo.StockRight r ON r.TenantId=h.TenantId AND r.Id=h.StockRightId
+                            WHERE h.TenantId=l.TenantId AND h.LotId=l.Id AND r.StockLocationId=@Warehouse) hold
+                        CROSS APPLY(SELECT COALESCE(SUM(x.Quantity),0) Q FROM dbo.F05ReturnCase x
+                            JOIN dbo.F05ReturnStage st ON st.TenantId=x.TenantId AND st.CaseId=x.Id AND st.Stage='RELEASE'
+                            WHERE x.TenantId=l.TenantId AND x.LotId=l.Id AND st.DestinationId=@Warehouse) qaRelease
+                        CROSS APPLY(SELECT COALESCE(SUM(h.Quantity),0) Q FROM dbo.F03LotHold h
+                            JOIN dbo.StockRight r ON r.TenantId=h.TenantId AND r.Id=h.StockRightId
+                            JOIN dbo.D3BQuotaRelease q ON q.TenantId=r.TenantId AND q.StockRightId=r.Id
+                            WHERE h.TenantId=l.TenantId AND h.LotId=l.Id AND r.StockLocationId=@Warehouse
+                                AND r.RightKind='B' AND r.ConsumedBaseQuantity=0
+                                AND r.ReleasedBaseQuantity=r.GrantedBaseQuantity AND q.ReleasedBaseQuantity=r.GrantedBaseQuantity) bRelease
+                        WHERE l.TenantId=@Tenant AND l.SkuId=@Sku
+                    )
+                    SELECT (SELECT OnHandBaseQuantity-AllocatedBaseQuantity FROM dbo.StockPool
+                                WHERE TenantId=@Tenant AND StockLocationId=@Warehouse AND SkuId=@Sku),
+                        SUM(CASE WHEN ExpiresOn>=@Day AND Free>0 THEN Free ELSE 0 END),
+                        SUM(CASE WHEN Code='EARLY' THEN Free ELSE 0 END),
+                        SUM(CASE WHEN Code='LATE' THEN Free ELSE 0 END)
+                    FROM FreeLots;
+                    """, new { Tenant = tenant, Warehouse = warehouse, Sku = sku, Day = day }, cancellationToken: ct));
 
             async Task DenyQuota(string stage, Guid targetTrip, Guid location, Guid product, decimal quantity)
             {
-                var before = await Counts(cs);
+                var before = await DenialSnapshot();
                 var input = NewQuota(targetTrip, location, product, quantity);
                 var outcome = await commands.GrantB01BQuota(wh, input, ct);
                 Rejected(outcome, "B01B_QUOTA_NOT_ELIGIBLE");
@@ -375,12 +416,35 @@ public sealed partial class B01BCommandJourneyTests
                 await NoEffects(stage, before);
             }
 
-            async Task NoEffects(string stage, int[] before)
+            async Task NoEffects(string stage, (int[] Counts, string Hash) before)
             {
-                var after = await Counts(cs);
-                steps.Add(new { stage, before, after });
-                for (int i = 0; i < before.Length; i++)
-                    Add(stage, CountNames[i], 0, after[i] - before[i]);
+                var after = await DenialSnapshot();
+                steps.Add(new { stage, before = before.Counts, after = after.Counts,
+                    beforeDigest = before.Hash, afterDigest = after.Hash });
+                Assert.Equal(before.Hash, after.Hash);
+                for (int i = 0; i < before.Counts.Length; i++)
+                    Add(stage, CountNames[i], 0, after.Counts[i] - before.Counts[i]);
+            }
+
+            async Task<(int[] Counts, string Hash)> DenialSnapshot()
+            {
+                // Rejected commands may have durable command outcomes. Exclude
+                // those rows, but compare mutable balances, rights, trip, and
+                // source-owned business evidence as actual ordered row images.
+                string json = string.Concat(await db.QueryAsync<string>(new CommandDefinition("""
+                    SELECT
+                        (SELECT * FROM dbo.StockPool ORDER BY TenantId,StockLocationId,SkuId FOR JSON PATH, INCLUDE_NULL_VALUES) AS pools,
+                        (SELECT * FROM dbo.PhysicalStockBalance ORDER BY TenantId,StockLocationId,SkuId FOR JSON PATH, INCLUDE_NULL_VALUES) AS balances,
+                        (SELECT * FROM dbo.PhysicalStockOpening ORDER BY TenantId,StockLocationId,SkuId FOR JSON PATH, INCLUDE_NULL_VALUES) AS openings,
+                        (SELECT * FROM dbo.StockRight ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES) AS rights,
+                        (SELECT * FROM dbo.Trip ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES) AS trips,
+                        (SELECT * FROM dbo.BusinessSource ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES) AS sources,
+                        (SELECT * FROM dbo.LedgerEffect ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES) AS ledger,
+                        (SELECT * FROM dbo.App03LotUnload ORDER BY TenantId,ManifestLineId,LotId FOR JSON PATH, INCLUDE_NULL_VALUES) AS returns,
+                        (SELECT * FROM dbo.F05ReturnStage ORDER BY TenantId,CaseId,Stage FOR JSON PATH, INCLUDE_NULL_VALUES) AS qa
+                    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES;
+                    """, cancellationToken: ct)));
+                return (await Counts(cs), Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json))));
             }
 
             async Task<string> FinancialDigest()
