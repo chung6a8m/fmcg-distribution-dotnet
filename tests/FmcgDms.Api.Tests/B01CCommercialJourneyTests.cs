@@ -90,7 +90,7 @@ public sealed partial class B01BCommandJourneyTests
                     """, new { Tenant = id, DayVersion = App03A1Profile.DayBootstrapVersion,
                         CloseVersion = App03A1Profile.CloseReadinessBootstrapVersion }, cancellationToken: ct));
             }
-            peerBefore = await Digest(peerCs);
+            peerBefore = await PeerFacts();
             using var baseFactory = scratch.CreateFactory();
             using var factory = baseFactory.WithWebHostBuilder(builder =>
                 builder.ConfigureAppConfiguration((_, config) => config.AddConfiguration(cfg)));
@@ -132,6 +132,14 @@ public sealed partial class B01BCommandJourneyTests
             var approve = new App03CommercialApproveInput(Guid.NewGuid(), bProposal, bView.Hash, true);
             await Post(makerHttp, b + "/approve", approve, 403);
             await Post(peerHttp, b + "/approve", approve, 404);
+            await using (var peerDb = new SqlConnection(peerCs))
+            {
+                Assert.Equal(1, await peerDb.ExecuteScalarAsync<int>(new CommandDefinition("""
+                    SELECT COUNT(*) FROM dbo.C1Command WHERE TenantId=@Tenant AND ActorId=@Checker
+                        AND CommandId=@Command AND Kind='B_COMMERCIAL_APPROVE' AND HttpStatus=404 AND ResultId IS NULL
+                    """, new { Tenant = peer, Checker, Command = approve.CommandId }, cancellationToken: ct)));
+            }
+            Assert.Equal(peerBefore, await PeerFacts());
             await Post(checkerHttp, a + "/approve", approve with { CommandId = Guid.NewGuid() }, 404);
             await Post(checkerHttp, b + "/approve", approve with { CommandId = Guid.NewGuid(), ProposalHash = aView.Hash }, 409);
             // Fail after C1, plan, quote and link insert; the whole SQL transaction must roll back.
@@ -164,6 +172,10 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(bPlan, (await Price(true))?.PlanId);
             Assert.Equal(18000m, (await Price(false))?.UnitPrice);
             Assert.Equal(aPlan, (await Price(false))?.PlanId);
+            var afterOrder = await ConfirmA("after-B");
+            var afterLine = JsonSerializer.Deserialize<JsonElement>(await Confirmation(afterOrder))[0];
+            Assert.Equal(18000m, afterLine.GetProperty("UnitPriceSnapshot").GetDecimal());
+            sql["aConfirmAfterB"] = afterLine;
             Assert.Equal(snapshot, await Confirmation(order));
             Assert.Equal(initialStock, await Stock());
 
@@ -198,7 +210,7 @@ public sealed partial class B01BCommandJourneyTests
             await Post(checkerHttp, b + "/approve", approve, 403);
             // Same database via fresh service instances is a service reopen, not actual OS/launcher Resume.
             Assert.Equal(22000m, (await Price(true))?.UnitPrice);
-            peerAfter = await Digest(peerCs);
+            peerAfter = await PeerFacts();
             Assert.Equal(peerBefore, peerAfter);
 
             foreach (var (name, query) in new[] {
@@ -253,6 +265,17 @@ public sealed partial class B01BCommandJourneyTests
                 SELECT (SELECT s.* FROM dbo.AConfirmedLineSnapshot s WHERE TenantId=@Tenant AND AOrderId=@Draft
                     FOR JSON PATH, INCLUDE_NULL_VALUES)
                 """, new { Tenant = tenant, Draft = draft }, cancellationToken: ct));
+            async Task<string> PeerFacts()
+            {
+                await using var other = new SqlConnection(peerCs);
+                var facts = new Dictionary<string, string>();
+                foreach (var table in new[] { "Customer", "Sku", "StockLocation", "F04PricePlan", "C2CommercialPolicy",
+                    "F04PlanQuote", "App03CommercialProposal", "App03CommercialApproval", "BusinessSource", "LedgerEffect",
+                    "PhysicalStockBalance", "StockPool", "StockRight", "BQuota", "SaleDelivery", "ReceivableOpenItem" })
+                    facts[table] = await other.QuerySingleAsync<string>(new CommandDefinition(
+                        "SELECT (SELECT * FROM dbo." + table + " FOR JSON PATH, INCLUDE_NULL_VALUES)", cancellationToken: ct));
+                return JsonSerializer.Serialize(facts);
+            }
             async Task<decimal[]> Stock()
             {
                 var row = (IDictionary<string,object>)await db.QuerySingleAsync(new CommandDefinition("""
