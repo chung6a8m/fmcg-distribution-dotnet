@@ -99,6 +99,7 @@ public sealed partial class B01BCommandJourneyTests
             var (otherOrigin, _) = await PrepareTrip(db, tenant, "B01B-SUCC-ALT-ORIGIN", new DateTime(2026, 11, 23));
             (mixedTrip, mixedVehicle) = await PrepareTrip(db, tenant, "B01B-SUCC-MIX", new DateTime(2026, 11, 24));
             (pendingTrip, _) = await PrepareTrip(db, tenant, "B01B-SUCC-PENDING", new DateTime(2026, 11, 24));
+            var (defensiveTrip, _) = await PrepareTrip(db, tenant, "B01B-SUCC-DEF", new DateTime(2026, 11, 24));
 
             foreach (var (id, dbCs) in new[] { (tenant, cs), (peer, peerCs) })
             {
@@ -254,6 +255,121 @@ public sealed partial class B01BCommandJourneyTests
             steps.Add(new { stage = "immutable-closures", origin, otherOrigin,
                 firstSnapshotSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(firstSnapshot))),
                 alternateSnapshotSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(altSnapshot))) });
+            // Both ordinary command orders have already been denied above.
+            // Now use a real pending alternate HELD binding and a separate
+            // legitimate B quota on a prepared trip. Inject only the binding
+            // destination in a nonce-owned DB, with its immutable trigger
+            // re-enabled before any signed runtime request can execute.
+            var defensiveQuota = NewQuota(defensiveTrip, warehouse, sku, 1);
+            Guid defensiveSource = Applied(await commands.GrantB01BQuota(wh, defensiveQuota, ct));
+            Guid defensiveBRight = await Right(defensiveSource, "B");
+            string cleanEffects = await DefensiveEffectDigest(cs);
+            await InjectScratchDrift(db, scratch, tenant, ScratchDrift.SuccessorDestination,
+                pendingBinding, pendingTrip, defensiveTrip, restore: false);
+            try
+            {
+                string route = $"/api/synthetic/app02c3/trips/{defensiveTrip}";
+                var candidates = await Get(kho, route + "/rights");
+                var candidate = Assert.Single(candidates.EnumerateArray(), x => x.GetProperty("id").GetGuid() == pendingRight);
+                Assert.Equal(otherWarehouse, candidate.GetProperty("warehouseId").GetGuid());
+                var loadInput = new C3LoadInput(Guid.NewGuid(), defensiveTrip, [new(pendingRight, 2, 2)]);
+                string outcomeRoute = route + $"/commands/{loadInput.CommandId}";
+                string effects = await DefensiveEffectDigest(cs);
+                before = await Counts(cs);
+                var deniedLoad = await Post(kho, "/api/synthetic/app02c3/load", loadInput, HttpStatusCode.UnprocessableEntity);
+                Assert.Equal("B01B_TRIP_WAREHOUSE_MISMATCH", deniedLoad.GetProperty("reasonCode").GetString());
+                Assert.Equal(JsonValueKind.Null, deniedLoad.GetProperty("sourceId").ValueKind);
+                var deniedReplay = await Post(kho, "/api/synthetic/app02c3/load", loadInput, HttpStatusCode.UnprocessableEntity);
+                Assert.True(deniedReplay.GetProperty("replayed").GetBoolean());
+                Assert.Equal("B01B_TRIP_WAREHOUSE_MISMATCH", deniedReplay.GetProperty("reasonCode").GetString());
+                var stored = await Get(kho, outcomeRoute);
+                Assert.Equal("REJECTED", stored.GetProperty("status").GetString());
+                Assert.Equal("B01B_TRIP_WAREHOUSE_MISMATCH", stored.GetProperty("reasonCode").GetString());
+                Assert.Equal(JsonValueKind.Null, stored.GetProperty("sourceId").ValueKind);
+                steps.Add(new { stage = "defensive-outcome", outcomeRoute, stored });
+                await Post(kho, "/api/synthetic/app02c3/load", loadInput with { Lines = [new(pendingRight, 2, 1)] }, HttpStatusCode.Conflict);
+
+                using var peerWarehouseClient = SqlScratchFixture.WithTenant(factory.CreateClient(), peer, WarehouseActor, ["warehouse"]);
+                using (var response = await peerWarehouseClient.PostAsJsonAsync("/api/synthetic/app02c3/load", loadInput, ct))
+                {
+                    steps.Add(new { stage = "defensive-cross-tenant-write", actualStatus = (int)response.StatusCode, loadInput.CommandId });
+                    Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+                }
+                using (var response = await peerWarehouseClient.GetAsync(outcomeRoute, ct))
+                {
+                    steps.Add(new { stage = "defensive-cross-tenant-lookup", actualStatus = (int)response.StatusCode, loadInput.CommandId });
+                    Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+                }
+
+                var revokedInput = loadInput with { CommandId = Guid.NewGuid() };
+                Assert.Equal(1, await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                    WHERE TenantId=@Tenant AND ActorId=@WarehouseActor AND RoleCode='warehouse' AND IsActive=1
+                    """, new { Tenant = tenant, WarehouseActor }, cancellationToken: ct)));
+                try
+                {
+                    foreach (var input in new[] { loadInput, revokedInput })
+                    {
+                        using var response = await kho.PostAsJsonAsync("/api/synthetic/app02c3/load", input, ct);
+                        steps.Add(new { stage = "defensive-revoked-write", actualStatus = (int)response.StatusCode, input.CommandId });
+                        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+                    }
+                    using var lookup = await kho.GetAsync(outcomeRoute, ct);
+                    steps.Add(new { stage = "defensive-revoked-lookup", actualStatus = (int)lookup.StatusCode, loadInput.CommandId });
+                    Assert.Equal(HttpStatusCode.Forbidden, lookup.StatusCode);
+                }
+                finally
+                {
+                    Assert.Equal(1, await db.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App02ActorRoleGrant SET IsActive=1
+                        WHERE TenantId=@Tenant AND ActorId=@WarehouseActor AND RoleCode='warehouse' AND IsActive=0
+                        """, new { Tenant = tenant, WarehouseActor }, cancellationToken: CancellationToken.None)));
+                }
+                var afterRestoreLookup = await Get(kho, outcomeRoute);
+                Assert.Equal("B01B_TRIP_WAREHOUSE_MISMATCH", afterRestoreLookup.GetProperty("reasonCode").GetString());
+                string after = await DefensiveEffectDigest(cs);
+                Assert.Equal(effects, after);
+                steps.Add(new { stage = "defensive-materialization-denials", pendingBinding, pendingRight, defensiveTrip,
+                    defensiveSource, defensiveBRight, loadInput, revokedInput, beforeDigest = effects, afterDigest = after,
+                    afterRestoreLookup });
+                await NoChange("defensive-materialization-denials", before);
+
+                var facts = (IDictionary<string, object>)await db.QuerySingleAsync(new CommandDefinition("""
+                    SELECT
+                        (SELECT COUNT(*) FROM dbo.App05ASuccessor WHERE TenantId=@Tenant AND BindingId=@Binding
+                            AND DestinationTripId=@Trip) AS pendingAtAnchor,
+                        (SELECT SUM(NeverLoaded+Returned) FROM dbo.App05AHeldTransfer WHERE TenantId=@Tenant
+                            AND SuccessorRightId=@Pending AND WarehouseId=@OtherWarehouse) AS pendingHeld,
+                        (SELECT GrantedBaseQuantity FROM dbo.StockRight WHERE TenantId=@Tenant AND Id=@BRight
+                            AND TripId=@Trip AND StockLocationId=@Warehouse AND RightKind='B') AS anchorBGranted,
+                        (SELECT SUM(Quantity) FROM dbo.F03LotHold WHERE TenantId=@Tenant AND StockRightId=@BRight) AS anchorBLotHeld,
+                        (SELECT ReleasedBaseQuantity FROM dbo.StockRight WHERE TenantId=@Tenant AND Id=@Original) AS originalAReleased,
+                        (SELECT COUNT(*) FROM dbo.StockRight WHERE TenantId=@Tenant AND Id=@Pending) AS childStockRight,
+                        (SELECT COUNT(*) FROM dbo.App05AHeldExecution WHERE TenantId=@Tenant AND RightId=@Pending) AS childExecution,
+                        (SELECT COUNT(*) FROM dbo.TripManifest WHERE TenantId=@Tenant AND TripId=@Trip) AS anchorManifestCount,
+                        (SELECT COUNT(*) FROM dbo.BusinessCommand WHERE TenantId=@Tenant AND ActorId=@Actor
+                            AND CommandId=@Command AND Status='REJECTED' AND ReasonCode='B01B_TRIP_WAREHOUSE_MISMATCH') AS rejectedReceiptCount,
+                        (SELECT COUNT(*) FROM dbo.BusinessCommand WHERE TenantId=@Tenant AND ActorId=@Actor
+                            AND CommandId=@RevokedCommand) AS revokedReceiptCount
+                    """, new { Tenant = tenant, Binding = pendingBinding, Trip = defensiveTrip,
+                        Pending = pendingRight, OtherWarehouse = otherWarehouse, BRight = defensiveBRight,
+                        Warehouse = warehouse, Original = alternate.Right, Actor = WarehouseActor,
+                        Command = loadInput.CommandId.ToString("N"), RevokedCommand = revokedInput.CommandId.ToString("N") },
+                    cancellationToken: ct));
+                string[] metrics = ["pendingAtAnchor","pendingHeld","anchorBGranted","anchorBLotHeld","originalAReleased",
+                    "childStockRight","childExecution","anchorManifestCount","rejectedReceiptCount","revokedReceiptCount"];
+                decimal[] expected = [1,2,1,1,0,0,0,0,1,0];
+                for (int i = 0; i < metrics.Length; i++)
+                    Add("defensive-materialization-sql", metrics[i], expected[i], Convert.ToDecimal(facts[metrics[i]]));
+            }
+            finally
+            {
+                await InjectScratchDrift(db, scratch, tenant, ScratchDrift.SuccessorDestination,
+                    pendingBinding, pendingTrip, defensiveTrip, restore: true);
+            }
+            Assert.Equal(cleanEffects, await DefensiveEffectDigest(cs));
+            Assert.Equal(firstSnapshot, await Snapshot(origin));
+            Assert.Equal(altSnapshot, await Snapshot(otherOrigin));
             peerAfter = await Digest(peerCs);
             Assert.Equal(peerBefore, peerAfter);
             var peerAfterCounts = await Counts(peerCs);

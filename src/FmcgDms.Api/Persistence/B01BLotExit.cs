@@ -58,6 +58,15 @@ internal static class B01BLotExit
         if (!valid || !await F03LotLineage.ValidWarehousePair(db, tx, tenant, warehouse, sku, successor, ct))
             return null;
 
+        // A held right may have been granted using capacity restored by an
+        // earlier B no-sale exit. Aggregate pool/ledger proof alone cannot
+        // establish that the earlier manifest returned its exact lots.
+        // Revalidate committed historical releases before Open, Load or D3
+        // plans a new effect. The historical reader calls ReadQuantities,
+        // not ReadPlan, so this does not recurse or inspect an uncommitted exit.
+        if (await ReadCommittedReleaseLots(db, tx, tenant, warehouse, sku, successor, ct) is null)
+            return null;
+
         return await ReadQuantities(db, tx, tenant, right, granted, loaded, ct);
     }
 

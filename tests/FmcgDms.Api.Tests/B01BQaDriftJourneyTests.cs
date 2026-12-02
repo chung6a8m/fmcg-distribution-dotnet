@@ -258,7 +258,7 @@ public sealed partial class B01BCommandJourneyTests
                 var rawPool = await RawFreeLots();
                 Add("pool-drift-sql", "poolFree", 7, rawPool.Pool);
                 Add("pool-drift-sql", "lotFree", 8, rawPool.Early + rawPool.Late);
-                steps.Add(new { stage = "pool-drift-read", blocked, rawPool });
+                steps.Add(new { stage = "pool-drift-read", blocked, rawPool = new { rawPool.Pool, rawPool.Eligible, rawPool.Early, rawPool.Late } });
                 await DenyQuota("pool-drift-denial", badTrip, warehouse, sku, 1);
             }
             finally
@@ -338,6 +338,119 @@ public sealed partial class B01BCommandJourneyTests
             Add("forged-opening", "manifestCount", 0, badFacts.Loads);
             steps.Add(new { stage = "forged-opening", badTrip, badVehicle, badRight, badSource, badPair,
                 badGrant, badOpen, badLoad, badUnload, deniedGrant, deniedOpen, deniedLoad, deniedUnload });
+            // Historical return drift and active hold drift are separate
+            // persisted fault arms, not failed writes inside the D3 transaction.
+            // Real held rights and one real opening predate the fault.
+            var (heldTrip, heldVehicle) = await PrepareTrip(db, tenant, "B01B-QA-DEF-LOAD", day);
+            var (unopenedTrip, _) = await PrepareTrip(db, tenant, "B01B-QA-DEF-OPEN", day);
+            var heldQuota = NewQuota(heldTrip, warehouse, sku, 1);
+            Guid heldRight = await Right(Applied(await commands.GrantB01BQuota(wh, heldQuota, ct)), "B");
+            var unopenedQuota = NewQuota(unopenedTrip, warehouse, sku, 1);
+            Guid unopenedRight = await Right(Applied(await commands.GrantB01BQuota(wh, unopenedQuota, ct)), "B");
+            var existingOpen = new B01BOpenVehicleInput(Guid.NewGuid(), heldTrip, heldRight, true);
+            Assert.Equal("APPLIED", (await commands.OpenB01BVehicle(wh, existingOpen, ct)).Status);
+            var cleanPair = await Pair(warehouse, heldTrip);
+            Assert.Equal("PRECHECK_PASSED", cleanPair.Status);
+            Assert.Equal(5m, cleanPair.EligibleFree);
+            Guid selection2 = Applied(await c1.SelectAddress(sales, new(Guid.NewGuid(), customer, null, null, null,
+                new C1Address("VN", "HN", "DEV", "02 B01B drift", "Receiver")), ct));
+            Guid order2 = Applied(await commands.DraftC2(sales, new(Guid.NewGuid(), customer, unopenedTrip, selection2, [new(sku, 1)]), ct));
+            Guid confirm2 = Applied(await commands.ConfirmC2(sales, new(Guid.NewGuid(), order2), ct));
+            Guid line2 = await db.QuerySingleAsync<Guid>(new CommandDefinition(
+                "SELECT Id FROM dbo.AOrderLine WHERE TenantId=@Tenant AND AOrderId=@Order",
+                new { Tenant = tenant, Order = order2 }, cancellationToken: ct));
+            Guid activeLot = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT LotId FROM dbo.F03LotHold WHERE TenantId=@Tenant AND StockRightId=@Right AND Quantity=1
+                """, new { Tenant = tenant, Right = unopenedRight }, cancellationToken: ct));
+            string cleanDigest = await DefensiveEffectDigest(cs);
+
+            foreach (var fault in new[] { ScratchDrift.HistoricalReturn, ScratchDrift.ActiveHold })
+            {
+                bool isReturn = fault == ScratchDrift.HistoricalReturn;
+                string stage = isReturn ? "persisted-return-drift" : "persisted-hold-drift";
+                Guid key = isReturn ? bManifest : unopenedRight;
+                Guid first = isReturn ? issued.LotId : activeLot;
+                Guid second = isReturn ? late : Guid.Empty;
+                var grantInput = NewQuota(unopenedTrip, warehouse, sku, 1);
+                var reserveInput = new C2ReserveInput(Guid.NewGuid(), order2, line2, warehouse, 1, confirm2);
+                var openInput = new B01BOpenVehicleInput(Guid.NewGuid(), unopenedTrip, unopenedRight, true);
+                var loadInput = new C3LoadInput(Guid.NewGuid(), heldTrip, [new(heldRight, 1, 1)]);
+                var exitInput = NewUnload(unopenedTrip);
+                string expectedLoadDenial = "B01B_LOT_SOURCE_DRIFT";
+                await InjectScratchDrift(db, scratch, tenant, fault, key, first, second, restore: false);
+                try
+                {
+                    var facts = (IDictionary<string, object>)await db.QuerySingleAsync(new CommandDefinition("""
+                        SELECT m.OnHandBaseQuantity AS mainQ,m.OnHandCostAmount AS mainV,
+                            p.AllocatedBaseQuantity AS allocated,p.OnHandBaseQuantity-p.AllocatedBaseQuantity AS free,
+                            (SELECT Quantity FROM dbo.App03LotUnload WHERE TenantId=@Tenant AND ManifestLineId=@Manifest AND LotId=@Early) AS oldReturnEarly,
+                            (SELECT Quantity FROM dbo.App03LotUnload WHERE TenantId=@Tenant AND ManifestLineId=@Manifest AND LotId=@Late) AS oldReturnLate,
+                            (SELECT SUM(Quantity) FROM dbo.App03LotUnload WHERE TenantId=@Tenant AND ManifestLineId=@Manifest) AS oldReturnTotal,
+                            (SELECT SUM(Quantity) FROM dbo.F03LotHold WHERE TenantId=@Tenant AND StockRightId=@Unopened) AS activeHeld,
+                            (SELECT COUNT(*) FROM dbo.TripManifest WHERE TenantId=@Tenant AND TripId=@HeldTrip) AS activeManifestCount,
+                            (SELECT BaseQuantity FROM dbo.PhysicalStockOpening WHERE TenantId=@Tenant AND StockLocationId=@HeldVehicle AND SkuId=@Sku) AS activeOpeningQ
+                        FROM dbo.PhysicalStockBalance m JOIN dbo.StockPool p
+                            ON p.TenantId=m.TenantId AND p.StockLocationId=m.StockLocationId AND p.SkuId=m.SkuId
+                        WHERE m.TenantId=@Tenant AND m.StockLocationId=@Warehouse AND m.SkuId=@Sku
+                        """, new { Tenant = tenant, Warehouse = warehouse, Sku = sku, Manifest = bManifest,
+                            Early = issued.LotId, Late = late, Unopened = unopenedRight, HeldTrip = heldTrip, HeldVehicle = heldVehicle },
+                        cancellationToken: ct));
+                    string[] metrics = ["mainQ","mainV","allocated","free","oldReturnEarly","oldReturnLate",
+                        "oldReturnTotal","activeHeld","activeManifestCount","activeOpeningQ"];
+                    decimal[] expected = [8,96000,3,5,isReturn ? 1 : 2,isReturn ? 2 : 1,3,isReturn ? 1 : 2,0,0];
+                    for (int i = 0; i < metrics.Length; i++)
+                        Add(stage + "-sql", metrics[i], expected[i], Convert.ToDecimal(facts[metrics[i]]));
+
+                    var blocked = await Pair(warehouse, heldTrip);
+                    Assert.Equal("BLOCKED", blocked.Status);
+                    Assert.Contains("LOT_FACTS_MISSING", blocked.Reasons);
+                    if (!isReturn) Assert.Contains("LOT_RIGHT_SOURCE_INVALID", blocked.Reasons);
+                    Add(stage + "-read", "poolFree", 5, blocked.PoolFree);
+                    Add(stage + "-read", "eligibleFree", null, blocked.EligibleFree);
+                    var beforeFaultDenials = await DenialSnapshot();
+                    string beforeEffects = await DefensiveEffectDigest(cs);
+                    var grantDenied = await commands.GrantB01BQuota(wh, grantInput, ct);
+                    var reserveDenied = await commands.ReserveC2(wh, reserveInput, ct);
+                    var openDenied = await commands.OpenB01BVehicle(wh, openInput, ct);
+                    var loadDenied = await commands.LoadB01B(wh, loadInput, ct);
+                    var exitDenied = await settlement.UnloadD3Async(wh, exitInput, ct);
+                    Rejected(grantDenied, "B01B_QUOTA_NOT_ELIGIBLE");
+                    Rejected(reserveDenied, "F03_LOT_STOCK_INSUFFICIENT");
+                    Rejected(openDenied, "D1_QUOTA_NOT_ELIGIBLE");
+                    Rejected(loadDenied, expectedLoadDenial);
+                    Rejected(exitDenied, "B01B_LOT_REMAINDER_SOURCE_DRIFT");
+                    Assert.All(new[] { grantDenied, reserveDenied, openDenied, loadDenied, exitDenied }, x => Assert.Null(x.SourceId));
+                    await NoEffects(stage + "-denials", beforeFaultDenials);
+                    string afterEffects = await DefensiveEffectDigest(cs);
+                    Assert.Equal(beforeEffects, afterEffects);
+                    steps.Add(new { stage, key, first, second, heldTrip, unopenedTrip, heldRight, unopenedRight,
+                        blocked, grantInput, reserveInput, openInput, loadInput, exitInput,
+                        grantDenied, reserveDenied, openDenied, loadDenied, exitDenied, beforeEffects, afterEffects });
+                }
+                finally
+                {
+                    // Restore only the injected test evidence; this is not a
+                    // supported repair mechanism for an application database.
+                    await InjectScratchDrift(db, scratch, tenant, fault, key, first, second, restore: true);
+                }
+                Assert.Equal(cleanDigest, await DefensiveEffectDigest(cs));
+                var rejectedReplay = await commands.LoadB01B(wh, loadInput, ct);
+                Rejected(rejectedReplay, expectedLoadDenial);
+                Assert.True(rejectedReplay.Replayed);
+                steps.Add(new { stage = stage + "-restored-replay", loadInput.CommandId, rejectedReplay });
+            }
+            // Restored fixture admits fresh identities, not a previously
+            // rejected command. Verify real no-sale exits for both held rights.
+            Guid recoveredLoad = Applied(await commands.LoadB01B(wh, new(Guid.NewGuid(), heldTrip, [new(heldRight, 1, 1)]), ct));
+            Guid recoveredExit = Applied(await settlement.UnloadD3Async(wh, NewUnload(heldTrip), ct));
+            var recoveredOpening = await commands.OpenB01BVehicle(wh, new(Guid.NewGuid(), unopenedTrip, unopenedRight, true), ct);
+            Assert.Equal("APPLIED", recoveredOpening.Status);
+            Guid recoveredQuotaOnly = Applied(await settlement.UnloadD3Async(wh, NewUnload(unopenedTrip), ct));
+            steps.Add(new { stage = "defensive-recovered", heldTrip, unopenedTrip, recoveredLoad, recoveredExit,
+                recoveredOpening, recoveredQuotaOnly });
+            await Check("defensive-recovered",
+                [8,96000,0,0,8,1,7,0,7,2,5,2,1,2,1,7,4,1,1],
+                [0,0,80000,24000,1,1,1,1,24000]);
             Assert.Equal(financeBefore, await FinancialDigest());
             peerAfter = await Digest(peerCs);
             Assert.Equal(peerBefore, peerAfter);
