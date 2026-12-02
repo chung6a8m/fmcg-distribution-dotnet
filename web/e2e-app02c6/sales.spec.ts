@@ -1,4 +1,4 @@
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { expect, test, type APIResponse, type Page, type Response } from '@playwright/test'
@@ -32,14 +32,24 @@ const checkpoints = process.env.APP02C6_CHECKPOINTS!
 const checkpointBySnapshot = new WeakMap<Snapshot, Checkpoint>()
 const assertionsByTest = new Map<string, object[]>()
 const httpByTest = new Map<string, object[]>()
+const evidenceSlotByTest = new Map<string, Slot | 'peer'>()
+const evidenceDirectory = join('test-results-app02c6', process.env.APP02C1_RUN_ID!, 'evidence')
+
+async function writeEvidence(name: string, evidence: unknown) {
+  await mkdir(evidenceDirectory, { recursive: true })
+  await writeFile(join(evidenceDirectory, name + '.json'), JSON.stringify(evidence, null, 2), { flag: 'wx' })
+}
 
 test.use({ timezoneId: 'America/Los_Angeles' })
 test.afterEach(async ({}, info) => {
+  const slot = evidenceSlotByTest.get(info.testId)
+  if (!slot) throw new Error('C.6 test has no explicit evidence identity')
   const assertions = assertionsByTest.get(info.testId) ?? []
-  await writeFile(info.outputPath('sql-assertions.json'), JSON.stringify(assertions, null, 2))
+  await writeEvidence(`${slot}-sql-assertions`, assertions)
   assertionsByTest.delete(info.testId)
-  await writeFile(info.outputPath('http-observations.json'), JSON.stringify(httpByTest.get(info.testId) ?? [], null, 2))
+  await writeEvidence(`${slot}-http-observations`, httpByTest.get(info.testId) ?? [])
   httpByTest.delete(info.testId)
+  evidenceSlotByTest.delete(info.testId)
 })
 
 const nav = (page: Page, name: string) =>
@@ -202,6 +212,7 @@ function deliveryFields(tripId: string, line: DeliveryLine, quantity: number) {
 
 for (const slot of ['A', 'B'] as const) {
   test(`${slot} DEV-01 DEV-03 DEV-05 DEV-06${slot === 'A' ? ' DEV-11' : ''} workspace and SQL checkpoints`, async ({ page, context }, info) => {
+    evidenceSlotByTest.set(info.testId, slot)
     const errors: string[] = []
     const evidence: Record<string, unknown> = { slot }
     page.on('pageerror', error => { errors.push(error.message) })
@@ -455,12 +466,13 @@ for (const slot of ['A', 'B'] as const) {
     })
     evidence.tripId = full.tripId
     evidence.manifestLineId = full.line.id
-    await writeFile(info.outputPath('browser-evidence.json'), JSON.stringify(evidence, null, 2))
+    await writeEvidence(`${slot}-browser-evidence`, evidence)
     expect(errors).toEqual([])
   })
 }
 
-test('DEV-01 DEV-06 deny actual peer selection and delivery in both directions', async ({ page }) => {
+test('DEV-01 DEV-06 deny actual peer selection and delivery in both directions', async ({ page }, info) => {
+  evidenceSlotByTest.set(info.testId, 'peer')
   const scopes = new Map<Slot, { customer: Customer; catalog: Catalog; line: DeliveryLine }>()
   for (const slot of ['A', 'B'] as const) {
     const catalog = await get<Catalog>(page, slot, '2/catalog')
