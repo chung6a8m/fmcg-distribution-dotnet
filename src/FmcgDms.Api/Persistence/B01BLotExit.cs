@@ -58,6 +58,13 @@ internal static class B01BLotExit
         if (!valid || !await F03LotLineage.ValidWarehousePair(db, tx, tenant, warehouse, sku, successor, ct))
             return null;
 
+        return await ReadQuantities(db, tx, tenant, right, granted, loaded, ct);
+    }
+
+    private static async Task<B01BLotExitItem[]?> ReadQuantities(SqlConnection db, SqlTransaction tx,
+        string tenant, Guid right, decimal granted, decimal loaded, CancellationToken ct)
+    {
+        var scope = new { Tenant = tenant, Right = right };
         var rows = await db.QueryAsync<B01BLotQuantity>(new CommandDefinition("""
             WITH Held AS (
                 SELECT h.LotId,h.Quantity FROM dbo.F03LotHold h
@@ -74,6 +81,47 @@ internal static class B01BLotExit
             FROM Held h FULL OUTER JOIN Loaded l ON l.LotId=h.LotId;
             """, scope, tx, cancellationToken: ct));
         return Plan(rows, granted, loaded);
+    }
+
+    private sealed record CommittedRelease(Guid RightId, Guid? SourceId, decimal Granted,
+        decimal Consumed, decimal Released, string Status, decimal Loaded);
+
+    // Restore free capacity from existing immutable records only. A no-sale
+    // release has returned every loaded lot and freed every never-loaded hold.
+    // VerifyMainHeldPool independently binds D3 source, command, physical legs
+    // and aggregate release, then verify each original manifest/lot.
+    internal static async Task<Dictionary<Guid, decimal>?> ReadCommittedReleaseLots(SqlConnection db,
+        SqlTransaction tx, string tenant, Guid warehouse, Guid sku, bool successor, CancellationToken ct)
+    {
+        var rows = (await db.QueryAsync<CommittedRelease>(new CommandDefinition("""
+            SELECT r.Id AS RightId,q.TripUnloadId AS SourceId,r.GrantedBaseQuantity AS Granted,
+                r.ConsumedBaseQuantity AS Consumed,r.ReleasedBaseQuantity AS Released,r.Status,
+                COALESCE((SELECT SUM(m.LoadedBaseQuantity) FROM dbo.TripManifestLine m
+                    WHERE m.TenantId=r.TenantId AND m.StockRightId=r.Id),0) AS Loaded
+            FROM dbo.StockRight r
+            LEFT JOIN dbo.D3BQuotaRelease q ON q.TenantId=r.TenantId AND q.StockRightId=r.Id
+            WHERE r.TenantId=@Tenant AND r.StockLocationId=@Warehouse AND r.SkuId=@Sku AND r.RightKind='B'
+                AND (r.ReleasedBaseQuantity>0 OR q.StockRightId IS NOT NULL OR r.Status='RELEASED')
+                AND (EXISTS(SELECT 1 FROM dbo.F03LotHold h WHERE h.TenantId=r.TenantId AND h.StockRightId=r.Id)
+                    OR EXISTS(SELECT 1 FROM dbo.F03Unit u WHERE u.TenantId=r.TenantId AND u.SkuId=r.SkuId)
+                    OR EXISTS(SELECT 1 FROM dbo.F03Lot l WHERE l.TenantId=r.TenantId AND l.SkuId=r.SkuId));
+            """, new { Tenant = tenant, Warehouse = warehouse, Sku = sku }, tx, cancellationToken: ct))).ToArray();
+        Dictionary<Guid, decimal> result = [];
+        if (rows.Length == 0) return result;
+        if (!await F03LotLineage.ValidWarehousePair(db, tx, tenant, warehouse, sku, successor, ct)
+            || !await App01dCashierUnloadService.VerifyMainHeldPool(db, tx, tenant, new(warehouse, sku), ct, successor))
+            return null;
+        foreach (var row in rows)
+        {
+            if (row.SourceId is not Guid source || row.Consumed != 0 || row.Released != row.Granted || row.Status != "RELEASED")
+                return null;
+            var plan = await ReadQuantities(db, tx, tenant, row.RightId, row.Granted, row.Loaded, ct);
+            if (plan is null || !await VerifyWrittenReturn(db, tx, tenant, source, row.RightId, plan, ct))
+                return null;
+            foreach (var lot in plan)
+                result[lot.LotId] = result.GetValueOrDefault(lot.LotId) + lot.NeverLoaded + lot.Returned;
+        }
+        return result;
     }
 
     internal static async Task<bool> VerifyWrittenReturn(SqlConnection db, SqlTransaction tx,

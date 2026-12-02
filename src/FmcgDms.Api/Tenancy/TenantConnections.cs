@@ -17,6 +17,10 @@ public sealed class TenantConnections(IConfiguration config, IHostEnvironment ho
     private readonly string? clockPath = App02c6Clock.GetConfiguredPath(config, host);
     internal bool UsesApp02c6Clock => clockPath is not null;
     internal bool UsesApp03BusinessDay { get; } = config[App03A1Profile.DayBootstrapKey] == App03A1Profile.DayBootstrapVersion;
+    // Internal service entry points only. Not a route admission or a profile
+    // enabled by the normal APP-03 launcher.
+    internal bool UsesB01BVerifier { get; } = host.IsEnvironment("IntegrationTest")
+        && config.GetValue<bool>("App03:B01BVerifier");
     internal bool UsesApp03Field { get; } = config["App03:Profile"] is
         App03A1Profile.FieldName or App03A1Profile.SettlementName or App03A1Profile.FinanceName
         or App03A1Profile.CloseReadinessName or App03A1Profile.TripClosureName or App03A1Profile.SuccessorName;

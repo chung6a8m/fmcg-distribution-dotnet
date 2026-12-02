@@ -174,7 +174,7 @@ public sealed partial class App01a2CommandService
                 // Existing A selection continues using the positive/unexpired variant of this query.
                 var raw = row.Committed
                     ? (await ReadWarehouseLotAvailability(db, tx, tenant, row.SkuId, warehouse,
-                        connections.UsesDevF05, connections.UsesApp05Successor, inbound: true, eligibleOnly: false, ct)).ToArray()
+                        connections.UsesDevF05, connections.UsesApp05Successor, inbound: true, eligibleOnly: false, ct, bRelease: true)).ToArray()
                     : Array.Empty<F03LotAvailability>();
                 var lotViews = raw.Select(l => new App03BReadinessLot(l.LotId, l.Code, l.ExpiresOn, l.Quantity,
                     App03BReadinessRules.EligibleLotQuantity(l.Quantity, l.ExpiresOn, date))).ToArray();
@@ -182,6 +182,8 @@ public sealed partial class App01a2CommandService
                 decimal? eligible = raw.Length == 0 ? null : lotViews.Sum(l => l.EligibleQuantity);
                 bool rightSourcesValid = !row.Committed || await F03LotLineage.ValidWarehousePair(
                     db, tx, tenant, warehouse, row.SkuId, connections.UsesApp05Successor, ct);
+                if (row.Committed && vehicle is Guid vehicleId)
+                    row.VehicleOpening = await B01BVehicleOpening.State(db, tx, tenant, vehicleId, row.SkuId, ct);
                 var reasons = App03BReadinessRules.Reasons(new(row.Committed, row.BaseUom, row.Step,
                     row.UnitCount, row.NonGift, row.Quantity, row.Value, row.PoolQuantity, row.Allocated,
                     rightSourcesValid, allFree, eligible, raw.Any(l => l.Quantity < 0 || l.Quantity % 1 != 0),
