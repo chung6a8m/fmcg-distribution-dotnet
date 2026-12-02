@@ -32,6 +32,8 @@ public sealed partial class B01BCommandJourneyTests
         Guid warehouse = Guid.Empty, sku = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty;
         Guid peerWarehouse = Guid.Empty, peerSku = Guid.Empty;
         string? peerBefore = null, peerAfterIntentionalReceipt = null, peerAfter = null;
+        const string receiptActor = "b01b-receipt";
+        const string reserveActor = "b01b-reserve";
         bool completed = false;
         try
         {
@@ -48,15 +50,20 @@ public sealed partial class B01BCommandJourneyTests
                 await owned.ExecuteAsync(new CommandDefinition("""
                     INSERT dbo.App02ActorRoleGrant(TenantId,ActorId,RoleCode,IsActive,ChangedBy) VALUES
                         (@Tenant,@WarehouseActor,'warehouse',1,'B01B-mixed-fixture'),
+                        (@Tenant,@ReceiptActor,'warehouse',1,'B01B-mixed-fixture'),
+                        (@Tenant,@ReserveActor,'warehouse',1,'B01B-mixed-fixture'),
                         (@Tenant,@SalesActor,'sales',1,'B01B-mixed-fixture'),
                         (@Tenant,@CashierActor,'cashier',1,'B01B-mixed-fixture');
-                    """, new { Tenant = id, WarehouseActor, SalesActor, CashierActor }, cancellationToken: ct));
+                    """, new { Tenant = id, WarehouseActor, SalesActor, CashierActor,
+                        ReceiptActor = receiptActor, ReserveActor = reserveActor }, cancellationToken: ct));
             }
             var connections = new TenantConnections(Configuration(scratch, clock), new TestEnvironment());
             var commands = new App01a2CommandService(connections);
             var c1 = new App02c1Service(connections);
             var settlement = new App01dCashierUnloadService(connections);
             var wh = Principal(tenant, WarehouseActor, "warehouse");
+            var receiver = Principal(tenant, receiptActor, "warehouse");
+            var allocator = Principal(tenant, reserveActor, "warehouse");
             var sales = Principal(tenant, SalesActor, "sales");
             var checker = Principal(tenant, Checker, App03CommercialRules.CheckerRole);
             var peerWh = Principal(peer, WarehouseActor, "warehouse");
@@ -96,8 +103,8 @@ public sealed partial class B01BCommandJourneyTests
             Task<App03ReceiptOutcome>? peerTask = null;
             await AtGate("B-grant-vs-receipt", cs, tenant, waits,
                 [() => grantTask = commands.GrantB01BQuota(wh, quota, ct),
-                 () => receiptTask = c1.PostReceipt(wh, receipt1, ct)],
-                () => peerTask = c1.PostReceipt(peerWh, peerReceipt, ct));
+                 () => receiptTask = c1.PostReceipt(receiver, receipt1, ct)],
+                [1, 2], () => peerTask = c1.PostReceipt(peerWh, peerReceipt, ct));
             Guid bSource = Applied(await grantTask!);
             Guid bRight = await Right(bSource, "B");
             var inbound1 = await receiptTask!;
@@ -135,7 +142,7 @@ public sealed partial class B01BCommandJourneyTests
             Task<BusinessCommandOutcome>? aLoadTask = null, bLoadTask = null;
             await AtGate("A-load-vs-B-load", cs, tenant, waits,
                 [() => aLoadTask = commands.LoadC3(wh, aLoad, ct),
-                 () => bLoadTask = commands.LoadB01B(wh, bLoad1, ct)]);
+                 () => bLoadTask = commands.LoadB01B(wh, bLoad1, ct)], [1, 1]);
             Guid aLoadSource = Applied(await aLoadTask!);
             Guid bLoadSource1 = Applied(await bLoadTask!);
             steps.Add(new { stage = "A-B-load", aLoad.CommandId, aLoadSource,
@@ -156,7 +163,7 @@ public sealed partial class B01BCommandJourneyTests
             await AtGate("B-load-vs-B-load-vs-receipt", cs, tenant, waits,
                 [() => first = commands.LoadB01B(wh, bLoad2, ct),
                  () => second = commands.LoadB01B(wh, competitor, ct),
-                 () => receipt2Task = c1.PostReceipt(wh, receipt2, ct)]);
+                 () => receipt2Task = c1.PostReceipt(receiver, receipt2, ct)], [1, 1, 2]);
             var loadResults = new[] { await first!, await second! };
             int winner = Array.FindIndex(loadResults, x => x.Status == "APPLIED");
             Assert.True(winner >= 0);
@@ -185,7 +192,7 @@ public sealed partial class B01BCommandJourneyTests
             Task<App03ReceiptOutcome>? receipt3Task = null;
             await AtGate("D3-return-vs-receipt", cs, tenant, waits,
                 [() => unloadTask = settlement.UnloadD3Async(wh, unload, ct),
-                 () => receipt3Task = c1.PostReceipt(wh, receipt3, ct)]);
+                 () => receipt3Task = c1.PostReceipt(receiver, receipt3, ct)], [1, 2]);
             Guid unloadSource = Applied(await unloadTask!);
             var inbound3 = await receipt3Task!;
             Assert.Equal("APPLIED", inbound3.Code);
@@ -254,8 +261,8 @@ public sealed partial class B01BCommandJourneyTests
             var quota6 = NewQuota(raceTrip, warehouse, sku, 6);
             Task<BusinessCommandOutcome>? aRace = null, bRace = null;
             await AtGate("A-reserve-vs-B-quota", cs, tenant, waits,
-                [() => aRace = commands.ReserveC2(wh, reserve6, ct),
-                 () => bRace = commands.GrantB01BQuota(wh, quota6, ct)]);
+                [() => aRace = commands.ReserveC2(allocator, reserve6, ct),
+                 () => bRace = commands.GrantB01BQuota(wh, quota6, ct)], [1, 2]);
             var aResult = await aRace!;
             var bResult = await bRace!;
             Assert.Single(new[] { aResult, bResult }, x => x.Status == "APPLIED");
@@ -362,9 +369,10 @@ public sealed partial class B01BCommandJourneyTests
     private static App03ReceiptInput Inbound(Guid warehouse, Guid sku, string number) =>
         new(Guid.NewGuid(), warehouse, number, null, true, [new(sku, "2", "THIRD", "2026-12-15", "12000")]);
 
-    private sealed record GateWaiter(int SessionId, string ResourceDescription, string RequestStatus);
+    private sealed record GateWaiter(int SessionId, string ResourceDescription, string RequestStatus,
+        string Kind, string RequestMode, int BlockedBySpid);
     private sealed record GateObservation(string Stage, string Gate, int HolderSpid, GateWaiter[] Waiters,
-        int ExpectedWaiters, bool PeerCompletedWhileHeld, string ReleasedBy);
+        int ExpectedWaiters, int ExpectedDirectGateWaiters, bool PeerCompletedWhileHeld, string ReleasedBy);
     private sealed record ManifestLot(Guid LoadSource, Guid ManifestLineId, Guid ReturnSource, Guid RightId,
         string Kind, Guid LotId, string LotCode, decimal Loaded, decimal Returned, decimal LineReturnCost);
 
@@ -372,7 +380,7 @@ public sealed partial class B01BCommandJourneyTests
     // or Task.WhenAll alone. Each invocation uses a new transaction-owned lock
     // holder and independent observer and service SQL connections.
     private async Task AtGate(string stage, string cs, string tenant, List<GateObservation> observations,
-        Func<Task>[] start, Func<Task>? peerWork = null)
+        Func<Task>[] start, int[] expectedGateCounts, Func<Task>? peerWork = null)
     {
         await using var db = new SqlConnection(cs);
         await using var observer = new SqlConnection(cs);
@@ -399,7 +407,7 @@ public sealed partial class B01BCommandJourneyTests
             {
                 work.Add(start[i]());
                 var previous = waiting.Select(w => w.SessionId).ToArray();
-                waiting = await Waiters(observer, owner, key, i + 1);
+                waiting = await Waiters(observer, owner, key, i + 1, expectedGateCounts[i]);
                 Assert.All(previous, spid => Assert.Contains(waiting, w => w.SessionId == spid));
                 Assert.All(work, task => Assert.False(task.IsCompleted));
             }
@@ -411,45 +419,74 @@ public sealed partial class B01BCommandJourneyTests
                 await task.WaitAsync(TimeSpan.FromSeconds(3), ct);
                 peerCompleted = true;
                 Assert.All(work.Take(start.Length), operation => Assert.False(operation.IsCompleted));
-                waiting = await Waiters(observer, owner, key, start.Length);
+                waiting = await Waiters(observer, owner, key, start.Length, expectedGateCounts[^1]);
             }
         }
         finally
         {
             await holder.RollbackAsync(CancellationToken.None);
             releasedBy = "ROLLBACK";
-            observations.Add(new(stage, key, owner, waiting, start.Length, peerCompleted, releasedBy));
+            observations.Add(new(stage, key, owner, waiting, start.Length, expectedGateCounts[^1],
+                peerCompleted, releasedBy));
             try { await Task.WhenAll(work); }
             catch { /* drain before scratch cleanup; rethrow on success path below */ }
         }
         await Task.WhenAll(work);
     }
 
-    private async Task<GateWaiter[]> Waiters(SqlConnection db, int owner, string key, int count)
+    private async Task<GateWaiter[]> Waiters(SqlConnection db, int owner, string key, int count, int directCount)
     {
         var watch = Stopwatch.StartNew();
         while (watch.Elapsed < TimeSpan.FromSeconds(3))
         {
+            // Same-trip loads use the same required warehouse assignment.
+            // RequireRole takes UPDLOCK/HOLDLOCK before the receipt gate, so
+            // a second request from that writer must wait on that role key,
+            // not pretend it has already reached the applock. Distinct
+            // actors can directly enqueue on the applock.
             var rows = (await db.QueryAsync<GateWaiter>(new CommandDefinition("""
-                SELECT DISTINCT CONVERT(int,w.request_session_id) AS SessionId,
-                    w.resource_description AS ResourceDescription,w.request_status AS RequestStatus
+                WITH GateWaiters AS (
+                    SELECT DISTINCT CONVERT(int,w.request_session_id) AS SessionId,
+                        w.resource_description AS ResourceDescription,w.request_status AS RequestStatus,
+                        CAST('RECEIPT_GATE' AS varchar(20)) AS Kind,w.request_mode AS RequestMode,
+                        CONVERT(int,g.request_session_id) AS BlockedBySpid
+                    FROM sys.dm_tran_locks w
+                    JOIN sys.dm_tran_locks g ON g.resource_type=w.resource_type
+                        AND g.resource_database_id=w.resource_database_id
+                        AND g.resource_associated_entity_id=w.resource_associated_entity_id
+                        AND g.resource_description=w.resource_description
+                    WHERE g.request_session_id=@Owner AND w.request_session_id<>@Owner
+                        AND w.resource_type=N'APPLICATION' AND w.resource_database_id=DB_ID()
+                        AND CHARINDEX(@Key,w.resource_description)>0
+                        AND w.request_owner_type=N'TRANSACTION' AND w.request_mode=N'X' AND w.request_status=N'WAIT'
+                        AND g.request_owner_type=N'TRANSACTION' AND g.request_mode=N'X' AND g.request_status=N'GRANT'
+                )
+                SELECT SessionId,ResourceDescription,RequestStatus,Kind,RequestMode,BlockedBySpid FROM GateWaiters
+                UNION ALL
+                SELECT DISTINCT CONVERT(int,w.request_session_id),w.resource_description,w.request_status,
+                    'WAREHOUSE_ROLE_KEY',w.request_mode,CONVERT(int,g.request_session_id)
                 FROM sys.dm_tran_locks w
                 JOIN sys.dm_tran_locks g ON g.resource_type=w.resource_type
                     AND g.resource_database_id=w.resource_database_id
                     AND g.resource_associated_entity_id=w.resource_associated_entity_id
                     AND g.resource_description=w.resource_description
-                WHERE g.request_session_id=@Owner AND w.request_session_id<>@Owner
-                    AND w.resource_type=N'APPLICATION' AND w.resource_database_id=DB_ID()
-                    AND CHARINDEX(@Key,w.resource_description)>0
-                    AND w.request_owner_type=N'TRANSACTION' AND w.request_mode=N'X' AND w.request_status=N'WAIT'
-                    AND g.request_owner_type=N'TRANSACTION' AND g.request_mode=N'X' AND g.request_status=N'GRANT'
+                JOIN GateWaiters gate ON gate.SessionId=g.request_session_id
+                JOIN sys.partitions p ON p.hobt_id=w.resource_associated_entity_id
+                    AND p.object_id=OBJECT_ID(N'dbo.App02ActorRoleGrant')
+                WHERE w.resource_type=N'KEY' AND w.resource_database_id=DB_ID()
+                    AND w.request_session_id<>g.request_session_id
+                    AND w.request_owner_type=N'TRANSACTION' AND w.request_status IN (N'WAIT',N'CONVERT')
+                    AND w.request_mode IN (N'U',N'RangeS-U',N'X')
+                    AND g.request_owner_type=N'TRANSACTION' AND g.request_status=N'GRANT'
+                    AND g.request_mode IN (N'U',N'RangeS-U',N'X')
                 ORDER BY SessionId;
                 """, new { Owner = owner, Key = key }, commandTimeout: 2, cancellationToken: ct))).ToArray();
-            if (rows.Length == count && rows.Select(x => x.SessionId).Distinct().Count() == count)
+            if (rows.Length == count && rows.Select(x => x.SessionId).Distinct().Count() == count &&
+                rows.Count(x => x.Kind == "RECEIPT_GATE") == directCount)
                 return rows;
             await Task.Delay(50, ct);
         }
-        throw new InvalidOperationException($"B01B expected {count} distinct real SQL gate waiters");
+        throw new InvalidOperationException($"B01B expected {count} distinct real SQL waiters ({directCount} direct gate, remainder on role key)");
     }
 
     private static readonly string[] MixedColumns =
