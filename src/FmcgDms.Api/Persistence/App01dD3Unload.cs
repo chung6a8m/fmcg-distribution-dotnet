@@ -18,7 +18,8 @@ public sealed partial class App01dCashierUnloadService
     private sealed record D3Pool(decimal OnHand, decimal Allocated);
     private sealed record D3LotRemainder(Guid LotId, decimal Loaded, decimal Issued);
     private sealed record D3Return(D3LoadedLine Line, decimal Value, IReadOnlyList<D3LotRemainder> Lots);
-    private sealed record D3Release(D3Right Right, decimal Quantity, decimal NeverLoaded);
+    private sealed record D3Release(D3Right Right, decimal Quantity, decimal NeverLoaded,
+        IReadOnlyList<B01BLotExitItem>? Lots = null);
     private sealed record D3ReturnPlan(Guid Warehouse, Guid Vehicle, Guid Sku, decimal Quantity,
         decimal Value, decimal AllocatedAfter, IReadOnlyList<D3Return> Returns, IReadOnlyList<D3Release> Releases);
     private sealed record D3ZeroHandoff(Guid Warehouse, App05CloseReadiness.ALine[] Lines);
@@ -243,5 +244,12 @@ public sealed partial class App01dCashierUnloadService
             evidence.Released != releases.Sum(x => x.Quantity) || evidence.Physical != returns.Length ||
             evidence.QuotaRelease != releases.Length || evidence.Effects != (returns.Length * 2) + releases.Length)
             throw new InvalidOperationException("D.3 stock return source and ledger do not reconcile.");
+
+        // A B-lot exit must reconcile the exact returned lot identities, not
+        // merely the aggregate release. This runs before the command commits.
+        foreach (var release in releases.Where(r => r.Lots is not null))
+            if (!await B01BLotExit.VerifyWrittenReturn(db, tx, tenant, source, release.Right.Id,
+                release.Lots!, ct))
+                throw new InvalidOperationException("B01B lot return source does not reconcile.");
     }
 }

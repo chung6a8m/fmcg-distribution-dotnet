@@ -75,8 +75,24 @@ public sealed partial class App01dCashierUnloadService
                 return (null, "REMAINDER_RIGHT_SOURCE_DRIFT");
             if (right.Kind == "A")
                 neverLoadedA += right.Granted - loaded;
-            else if (right.Granted > issued)
-                releases.Add(new(right, right.Granted - issued, right.Granted - loaded));
+            else
+            {
+                IReadOnlyList<B01BLotExitItem>? lotExit = null;
+                if (connections.UsesApp03BusinessDay && connections.UsesApp03Settlement &&
+                    await B01BLotExit.IsTracked(db, tx, tenant, right.Id, ct))
+                {
+                    // B01D owns lot issue/sales. Until then, never treat a
+                    // tracked right as the legacy non-lot B release.
+                    if (issued != 0)
+                        return (null, "B01B_LOT_SALE_UNSUPPORTED");
+                    lotExit = await B01BLotExit.ReadPlan(db, tx, tenant, warehouse, sku,
+                        right.Id, right.Granted, loaded, connections.UsesApp05Successor, ct);
+                    if (lotExit is null)
+                        return (null, "B01B_LOT_REMAINDER_SOURCE_DRIFT");
+                }
+                if (right.Granted > issued)
+                    releases.Add(new(right, right.Granted - issued, right.Granted - loaded, lotExit));
+            }
         }
 
         decimal quantity = lines.Sum(l => l.Remaining);

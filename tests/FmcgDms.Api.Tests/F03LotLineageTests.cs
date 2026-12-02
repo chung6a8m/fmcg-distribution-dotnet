@@ -131,6 +131,19 @@ public sealed class F03LotLineageTests
                 VALUES(@Tenant,@ManifestLine,@LotB,2);
                 """);
             Assert.True(await Valid()); // Exact B right/manifest/lot, movement and ledger.
+            // B01B source-bound no-sale exit planner uses the same real
+            // immutable right/load proof, but these remain relational fixtures.
+            Assert.True(await B01BLotExit.IsTracked(db, tx, tenant, ids.RightB, ct));
+            var exit = Assert.IsType<B01BLotExitItem[]>(await B01BLotExit.ReadPlan(
+                db, tx, tenant, ids.Warehouse, ids.Sku, ids.RightB, 3, 2, false, ct));
+            var lot = Assert.Single(exit);
+            Assert.Equal(ids.LotB, lot.LotId);
+            Assert.Equal(1m, lot.NeverLoaded);
+            Assert.Equal(2m, lot.Returned);
+            Assert.Null(await B01BLotExit.ReadPlan(db, tx, tenant, ids.Warehouse,
+                ids.Sku, ids.RightA, 3, 2, false, ct));
+            Assert.Null(await B01BLotExit.ReadPlan(db, tx, tenant, ids.Warehouse,
+                ids.Sku, ids.RightB, 3, 1, false, ct));
             await tx.RollbackAsync(ct);
         }
     }
