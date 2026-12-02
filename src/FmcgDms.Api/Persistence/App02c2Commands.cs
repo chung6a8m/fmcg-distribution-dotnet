@@ -229,7 +229,7 @@ public sealed partial class App01a2CommandService
                     ApprovedAtUtc,EvidenceRef,UnitPrice,DiscountPerUnit,TaxRate,TermsDays,CreditCap,SellerTimeZone
                 FROM dbo.C2CommercialPolicy WITH (HOLDLOCK)
                 WHERE TenantId=@Tenant AND CustomerId=@CustomerId AND SkuId=@SkuId
-                    AND EffectiveFromUtc<=@Now
+                    AND EffectiveFromUtc<=@Now AND EvidenceRef NOT LIKE 'DEV-B-SALES-READY-01C:%'
                 ORDER BY Version DESC
                 """, C2ClockParameters(new { Tenant = tenant, draft.CustomerId, line.SkuId }, now), tx, ct));
             if (!ValidC2Policy(policy, actor, now))
