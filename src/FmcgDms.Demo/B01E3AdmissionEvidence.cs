@@ -209,7 +209,7 @@ internal static class B01E3AdmissionEvidence
                 await run.Verify(tenant, app03Session: true);
                 await using var db = new SqlConnection(run.Connection(tenant));
                 var row = await db.QuerySingleAsync<DatabaseIdentity>(new CommandDefinition("""
-                    SELECT DB_NAME() AS Name, DB_ID() AS DatabaseId, d.create_date AS CreatedAt,
+                    SELECT DB_NAME() AS Name, CAST(DB_ID() AS int) AS DatabaseId, d.create_date AS CreatedAt,
                            o.RunId AS Owner,m.Nonce,s.TenantId AS Tenant,s.RunId AS SessionRunId,
                            b.TenantId AS BoundTenant
                     FROM sys.databases d CROSS JOIN dbo.LocalDemoOwner o CROSS JOIN dbo.App00ScratchMarker m
