@@ -193,6 +193,7 @@ internal sealed partial class App02c1Service
     internal Task<C1Outcome> ProposeB01E3Cash(ClaimsPrincipal principal, B01E3CashInput input, CancellationToken ct)
     {
         RequireB01E3WitnessProfile();
+        if (input.Amount == decimal.Truncate(input.Amount)) input = input with { Amount = decimal.Truncate(input.Amount) };
         return Run(principal, input, CashKind, async s =>
         {
             if (!Money(input.Currency, input.Amount, input.Counted)) return Reject(400, "B01E3_CASH_INVALID");
@@ -231,7 +232,7 @@ internal sealed partial class App02c1Service
             """, new { s.Tenant, ProposalId = proposalId, Reference = B01E3CashRef(proposalId) }));
         if (cash is null || !CryptographicOperations.FixedTimeEquals(cash.RequestHash, WitnessHash(CashKind,
                 new B01E3CashInput(proposalId, cash.TripId, cash.CustomerId, cash.SelectionId, cash.ShipToSnapshotId,
-                    cash.OutletId, "VND", cash.VerifiedAmount, true))))
+                    cash.OutletId, "VND", decimal.Truncate(cash.VerifiedAmount), true))))
             return null;
         var binding = await BoundAddress(s, cash.TripId, cash.ShipToSnapshotId);
         return binding is not null && binding.ActorId == cash.ActorId ? cash : null;
@@ -240,6 +241,7 @@ internal sealed partial class App02c1Service
     internal Task<C1Outcome> VerifyB01E3Cash(ClaimsPrincipal principal, B01E3VerifyCashInput input, CancellationToken ct)
     {
         RequireB01E3WitnessProfile();
+        if (input.Amount == decimal.Truncate(input.Amount)) input = input with { Amount = decimal.Truncate(input.Amount) };
         return Run(principal, input, VerifyKind, async s =>
         {
             if (!Money(input.Currency, input.Amount, input.Counted)) return Reject(400, "B01E3_CASH_INVALID");
@@ -323,6 +325,6 @@ internal sealed partial class App02c1Service
             """, new { s.Tenant, Checker = cash.VerifiedBy, Proposal = proposal }))).ToArray();
         return approvals.Length == 1 && CryptographicOperations.FixedTimeEquals(approvals[0].RequestHash,
             WitnessHash(VerifyKind, new B01E3VerifyCashInput(approvals[0].CommandId, proposal, trip, customer, selection,
-                snapshot, outlet, "VND", amount, true)));
+                snapshot, outlet, "VND", decimal.Truncate(amount), true)));
     }
 }
