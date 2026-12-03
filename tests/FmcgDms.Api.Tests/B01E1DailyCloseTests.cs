@@ -41,7 +41,7 @@ public sealed partial class B01BCommandJourneyTests
         string? peerBefore = null, peerAfter = null;
         Guid sku = Guid.Empty, warehouse = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty, right = Guid.Empty;
         Guid manifest = Guid.Empty, plan = Guid.Empty, source = Guid.Empty, delivery = Guid.Empty;
-        Guid reportId = Guid.Empty;
+        Guid reportId = Guid.Empty, aLine = Guid.Empty;
         try
         {
             await File.WriteAllTextAsync(clock, ClockStart, ct);
@@ -103,7 +103,6 @@ public sealed partial class B01BCommandJourneyTests
             var address = new C1Address("VN", "HN", "DEV", "01 B01E1", "Receiver");
             Guid selection = Applied(await c1.SelectAddress(sales,
                 new(Guid.NewGuid(), customer, null, null, null, address), ct));
-            Guid aLine = Guid.Empty;
             if (mixed)
             {
                 Guid order = Applied(await commands.DraftC2(sales, new(Guid.NewGuid(), customer, trip, selection, [new(sku, 3)]), ct));
@@ -177,7 +176,7 @@ public sealed partial class B01BCommandJourneyTests
                 """, new { Tenant = tenant, Trip = trip, Ops = opsActor, Assignee = assigneeActor,
                     Owner = ownerActor, Accountant = accountant, Reconciler = reconciler }, cancellationToken: ct));
 
-            peerBefore = await B01DSaleDigest(peerCs);
+            peerBefore = await B01E1PeerDigest(peerCs);
             string key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             await using var host = await StartB01BProcess(scratch, key, ct, b01d: true, b01e: true);
             using var field = RecoveryClient(host.BaseAddress, tenant, SalesActor, "sales", key);
@@ -272,13 +271,18 @@ public sealed partial class B01BCommandJourneyTests
             }
             Assert.True(readyToClose.GetProperty("canClose").GetBoolean());
             var close = new { commandId = Guid.NewGuid(), expectedRevision = readyToClose.GetProperty("revision").GetString() };
-            await Post(ops, tripUrl + "/close", close, "close");
-            await Post(ops, tripUrl + "/close", close, "close-replay");
+            var closeReceipt = await Post(ops, tripUrl + "/close", close, "close");
+            var closeReplay = await Post(ops, tripUrl + "/close", close, "close-replay");
+            Assert.True(JsonElement.DeepEquals(closeReceipt, closeReplay));
+            Assert.Equal(close.commandId, closeReceipt.GetProperty("commandId").GetGuid());
+            Assert.Equal(trip, closeReceipt.GetProperty("tripId").GetGuid());
             var closed = await Get(ops, tripUrl, "closed");
             string expectedStatus = mixed ? "CLOSED_WITH_OPEN_CASES" : "CLOSED";
             Assert.Equal(expectedStatus, closed.GetProperty("status").GetString());
             Assert.False(closed.GetProperty("canClose").GetBoolean());
-            await Get(ops, tripUrl + "/closure", "closure");
+            var lookup = await Get(ops, tripUrl + "/closure", "closure");
+            Assert.True(JsonElement.DeepEquals(closeReceipt, lookup.GetProperty("closure")));
+            Assert.Equal(mixed ? 1 : 0, lookup.GetProperty("currentOpenWorkCount").GetInt32());
             var overview = await Get(owner, "/api/synthetic/app03/owner-overview", "owner-report");
             Assert.Equal(tenant, overview.GetProperty("tenantId").GetString());
             CheckMetric("ar-b", "VND", delivery, "relatedId", 0m);
@@ -291,8 +295,8 @@ public sealed partial class B01BCommandJourneyTests
 
             void CheckMetric(string metric, string unit, Guid id, string fieldName, decimal expected)
             {
-                var bucket = Assert.Single(overview.GetProperty("metrics").EnumerateArray().Where(x =>
-                    x.GetProperty("metric").GetString() == metric && x.GetProperty("unit").GetString() == unit));
+                var bucket = Assert.Single(overview.GetProperty("metrics").EnumerateArray(), x =>
+                    x.GetProperty("metric").GetString() == metric && x.GetProperty("unit").GetString() == unit);
                 var matches = bucket.GetProperty("sources").EnumerateArray().Where(x =>
                     x.TryGetProperty(fieldName, out var field) && field.ValueKind == JsonValueKind.String &&
                     field.TryGetGuid(out var value) && value == id).ToArray();
@@ -315,7 +319,13 @@ public sealed partial class B01BCommandJourneyTests
                 ("trip", "SELECT Id,Status FROM dbo.Trip WHERE TenantId=@Tenant AND Id=@Trip"),
                 ("delivery", "SELECT * FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND BusinessSourceId=@Source"),
                 ("ar", "SELECT * FROM dbo.ReceivableOpenItem WHERE TenantId=@Tenant AND SaleDeliveryId=@Delivery"),
-                ("finance", "SELECT * FROM d4app.AccountingReportLine WHERE ReportId=@ReportId AND DeliveryId=@Delivery")
+                ("finance", "SELECT * FROM d4app.AccountingReportLine WHERE ReportId=@ReportId AND DeliveryId=@Delivery"),
+                ("closure", "SELECT TenantId,TripId,ClosureId,ActorId,CommandId,ExpectedRevision,Status,OpenWorkCount,HandoffId,JSON_QUERY(Snapshot) AS Snapshot FROM dbo.App05TripClosure WHERE TenantId=@Tenant AND TripId=@Trip"),
+                ("assignments", "SELECT TenantId,TripId,SourceKind,SourceId,FollowUpId,ActorId,CommandId,Assignee,DueAt,AssignedAt FROM dbo.App05FollowUpAssignment WHERE TenantId=@Tenant AND TripId=@Trip"),
+                ("cashReceipt", "SELECT Id,TenantId,TripId,ReceivedAmount FROM dbo.CashReceipt WHERE TenantId=@Tenant AND TripId=@Trip"),
+                ("cashOffer", "SELECT Id,TenantId,TripId,SourceLineId,OfferedAmount FROM dbo.CashHandoverOffer WHERE TenantId=@Tenant AND TripId=@Trip"),
+                ("cashAcceptance", "SELECT Id,TenantId,TripId,OfferId,SourceLineId,AcceptedAmount FROM dbo.CashHandoverAcceptance WHERE TenantId=@Tenant AND TripId=@Trip"),
+                ("cashLedger", "SELECT e.Id,e.BusinessSourceLineId,e.LedgerKind,e.AmountDelta,s.Id AS BusinessSourceId FROM dbo.LedgerEffect e JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.LedgerKind IN ('CUSTODY','FUND')")
             })
             {
                 string json = await db.QuerySingleAsync<string>(new CommandDefinition(
@@ -363,7 +373,7 @@ public sealed partial class B01BCommandJourneyTests
             foreach (string name in new[] { "Quantity", "Gross", "Ar", "Cost" })
                 Assert.Equal(finance.GetProperty("Expected" + name).GetDecimal(), finance.GetProperty("Actual" + name).GetDecimal());
 
-            peerAfter = await B01DSaleDigest(peerCs);
+            peerAfter = await B01E1PeerDigest(peerCs);
             Assert.Equal(peerBefore, peerAfter);
             completed = true;
 
@@ -395,10 +405,37 @@ public sealed partial class B01BCommandJourneyTests
                         Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
                     workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
                     runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, delivery, reportId, peerBefore, peerAfter, observations, raw },
+                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, delivery, reportId, aLine, peerBefore, peerAfter, observations, raw },
                 CancellationToken.None);
             File.Delete(clock);
             Directory.Delete(directory);
         }
+    }
+
+    // Extend the B01D digest to the new finance/close lanes.
+    private async Task<string> B01E1PeerDigest(string connectionString)
+    {
+        var rows = new List<string> { await B01DSaleDigest(connectionString) };
+        await using var db = new SqlConnection(connectionString);
+        foreach (var (table, key) in new[]
+        {
+            ("dbo.App05TripClosure", "TenantId,TripId"),
+            ("dbo.App05TripCloseRejection", "TenantId,ActorId,CommandId"),
+            ("dbo.App05FollowUp", "TenantId,TripId,SourceKind,SourceId"),
+            ("dbo.App05FollowUpAssignment", "EventId"),
+            ("d4app.AccountingReport", "Id"),
+            ("d4app.AccountingReportLine", "ReportId,SourceLineId"),
+            ("d4app.AccountingCase", "Id"),
+            ("d4app.AccountingCorrection", "Id"),
+            ("d4accounting.Receipt", "Id"),
+            ("d4accounting.Posting", "Id"),
+            ("d4accounting.Journal", "Id")
+        })
+        {
+            string json = string.Concat(await db.QueryAsync<string>(new CommandDefinition(
+                $"SELECT * FROM {table} ORDER BY {key} FOR JSON PATH, INCLUDE_NULL_VALUES", cancellationToken: ct)));
+            rows.Add(table + ":" + json);
+        }
+        return Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", rows))));
     }
 }

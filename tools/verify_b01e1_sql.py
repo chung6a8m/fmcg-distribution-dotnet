@@ -4,7 +4,9 @@ from collections import Counter
 from decimal import Decimal
 import json
 import os
+from datetime import datetime
 from pathlib import Path
+from uuid import UUID
 
 
 def require(ok, message):
@@ -23,7 +25,11 @@ def verify(r, source, checkout, run, attempt):
             "incomplete or wrong scope")
     require((r["sourceHeadSha"], r["workflowSha"], r["runId"], r["attempt"]) ==
             (source, checkout, run, attempt), "source/run mismatch")
-    require(r["peerBefore"] and r["peerBefore"] == r["peerAfter"], "peer digest changed")
+    require(isinstance(r["peerBefore"], str) and len(r["peerBefore"]) == 64 and
+            all(c in "0123456789ABCDEF" for c in r["peerBefore"]) and
+            r["peerBefore"] == r["peerAfter"], "peer digest changed/invalid")
+    require(UUID(r["fixtureNonce"]).hex == r["fixtureNonce"], "invalid scratch nonce")
+    require(type(r["mixed"]) is bool, "invalid arm")
     mixed = r["mixed"]
     raw = r["raw"]
     status = "CLOSED_WITH_OPEN_CASES" if mixed else "CLOSED"
@@ -61,6 +67,28 @@ def verify(r, source, checkout, run, attempt):
     for name, expected in (("Quantity", 2), ("Gross", 40000), ("Ar", 0), ("Cost", 24000)):
         require(line["Expected" + name] == line["Actual" + name] == expected, "accounting " + name)
     require(one(raw["trip"], "trip")["Status"] == status, "SQL trip status")
+    closure = one(raw["closure"], "closure")
+    require(closure["TenantId"] == r["tenant"] and closure["TripId"].lower() == r["trip"].lower() and
+            closure["ActorId"] == "b01e1-ops" and closure["Status"] == status and
+            closure["OpenWorkCount"] == (1 if mixed else 0) and
+            closure["HandoffId"].lower() == ret["TripUnloadId"].lower(), "SQL closure binding")
+    receipt = one(raw["cashReceipt"], "cash receipt")
+    offer = one(raw["cashOffer"], "cash offer")
+    acceptance = one(raw["cashAcceptance"], "cash acceptance")
+    require(all(x["TenantId"] == r["tenant"] and x["TripId"].lower() == r["trip"].lower()
+                for x in (receipt, offer, acceptance)) and
+            acceptance["OfferId"].lower() == offer["Id"].lower() and
+            receipt["ReceivedAmount"] == offer["OfferedAmount"] == acceptance["AcceptedAmount"] == 40000,
+            "cash chain")
+    ledger = raw["cashLedger"]
+    require(len({x["Id"].lower() for x in ledger}) == 3 and len(ledger) == 3 and
+            Counter((x["LedgerKind"], x["AmountDelta"]) for x in ledger) ==
+            Counter({("CUSTODY", 40000): 1, ("CUSTODY", -40000): 1, ("FUND", 40000): 1}),
+            "cash ledger cardinality/amounts")
+    require(all(x["BusinessSourceId"].lower() == acceptance["Id"].lower() and
+                x["BusinessSourceLineId"].lower() == acceptance["SourceLineId"].lower()
+                for x in ledger if x["AmountDelta"] == -40000 or x["LedgerKind"] == "FUND"),
+            "acceptance ledger lineage")
     observations = r["observations"]
     require(len({x["stage"] for x in observations}) == len(observations), "duplicate stage")
     obs = {x["stage"]: x["result"] for x in observations}
@@ -75,12 +103,35 @@ def verify(r, source, checkout, run, attempt):
     require(ready["state"] == ("READY_WITH_WORK" if mixed else "READY") and ready["canClose"] is True,
             "readiness")
     require(obs["closed"]["status"] == status and obs["closed"]["canClose"] is False, "close result")
+    close = obs["close"]
+    require(close == obs["close-replay"] == obs["closure"]["closure"] and
+            obs["closure"]["currentOpenWorkCount"] == (1 if mixed else 0), "close replay/lookup")
+    for sql_name, http_name in (("ClosureId", "closureId"), ("CommandId", "commandId"),
+                                ("TripId", "tripId"), ("HandoffId", "handoffId")):
+        require(closure[sql_name].lower() == close[http_name].lower(), "closure " + sql_name)
+    require(close["status"] == status and close["openWorkCount"] == closure["OpenWorkCount"] and
+            close["snapshot"] == closure["Snapshot"] and
+            closure["ExpectedRevision"].upper() == ready["revision"].upper(), "closure snapshot/revision")
+    require(offer["Id"].lower() == obs["offer"]["sourceId"].lower() and
+            acceptance["Id"].lower() == obs["accept"]["sourceId"].lower() and
+            obs["offer"]["status"] == obs["accept"]["status"] == "APPLIED", "cash HTTP/source binding")
     require(obs["reconcile"]["report"]["status"] == "RECONCILED_OK", "reconcile HTTP")
     if mixed:
-        require(obs["ready"]["state"] == "NEEDS_ASSIGNMENT" and
-                one(obs["ready"]["work"], "A pending work")["sourceKind"] == "A_REMAINDER", "A handoff")
+        pending = one(obs["ready"]["work"], "A pending work")
+        assigned = one(ready["work"], "assigned work")
+        assignment = one(raw["assignments"], "SQL assignment")
+        require(obs["ready"]["state"] == "NEEDS_ASSIGNMENT" and pending["sourceKind"] == "A_REMAINDER" and
+                pending["sourceId"].lower() == assigned["sourceId"].lower() ==
+                assignment["SourceId"].lower() == r["aLine"].lower() and
+                assignment["TenantId"] == r["tenant"] and assignment["TripId"].lower() == r["trip"].lower() and
+                assignment["SourceKind"] == "A_REMAINDER" and assignment["ActorId"] == "b01e1-ops" and
+                assignment["Assignee"] == assigned["followUp"]["assignee"] == "b01e1-assignee" and
+                assignment["FollowUpId"].lower() == obs["assign-a"]["followUpId"].lower() ==
+                assigned["followUp"]["followUpId"].lower() and
+                datetime.fromisoformat(assignment["DueAt"]) > datetime.fromisoformat(assignment["AssignedAt"]),
+                "A handoff assignment lineage/deadline")
     else:
-        require(not obs["ready"]["work"], "unexpected B-only work")
+        require(not obs["ready"]["work"] and not raw["assignments"], "unexpected B-only work")
     overview = obs["owner-report"]
     require(overview["tenantId"] == r["tenant"], "owner tenant")
     for metric, unit, field, identity, expected in (

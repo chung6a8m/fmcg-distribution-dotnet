@@ -32,3 +32,8 @@ These are engineering slices, not authorization for new business policies or lat
 ## Verification boundary
 
 Four exact-source/run/attempt/nonce-bound SQL receipts; independent Python fail-closed checks of raw balance/right/release/return/AR/finance and Owner source rows; current Full CI including old B01D 4 core and 4 browser cases unchanged. No weakening of timeout, retry, or assertions. Require independent review, actual hosted CI and raw inspection on final HEAD before merge; main confirmation afterwards. Do not infer runtime/physical/PREPROD/production qualification. New test executable mode only; ordinary API/launcher is untouched. New B01E.1 acceptance code has not yet executed in Windows LocalDB in this authoring session.
+
+### Independent review corrections
+
+- F230-01 (P1): initial Full CI run 47042689382 failed xUnit2031 in all four APP-00A build workers; use the predicate overload of Assert.Single without relaxing the assertion.
+- F230-02 (P2): compare original close receipt with same-command replay and closure lookup; independently bind SQL closure, handoff, assignment and due date to HTTP results. Verify raw cash receipt/offer/acceptance and custody/fund ledger cardinality, amount and acceptance lineage. Extend peer digest to the newly exercised APP-05 and D4 accounting tables. No runtime, timeout, retry or predecessor gate changes. Hosted final-HEAD execution and raw evidence inspection remain required.
