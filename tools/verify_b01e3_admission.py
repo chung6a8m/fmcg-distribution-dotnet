@@ -1,4 +1,5 @@
 """Independent raw inventory check; never grants B01 Owner lot-write admission."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ TABLES = {
     "PhysicalStockBalance", "PhysicalStockOpening", "PhysicalStockMovement",
     "StockPool", "StockRight", "BQuota", "BusinessCommand", "BusinessSource",
     "LedgerEffect", "SaleDelivery", "ReceivableOpenItem", "CashReceipt",
-    "F03Lot", "F03LotIssue", "TripManifestLine",
+    "F03Lot", "F03LotIssue", "TripManifestLine", "ShipToSnapshot", "D2ShipToBinding", "VerifiedCashEvidence",
 }
 ROUTES = {
     "/__b01b-verifier/quota", "/__b01b-verifier/open", "/__b01b-verifier/load",
@@ -48,7 +49,9 @@ def verify(folder, source, head, run_id, attempt):
     need(receipt["schema"] == "B01E3_ADMISSION_CONTAINMENT_V1"
          and receipt["status"] == "CONTAINMENT_VERIFIED" and receipt["removed"] is True
          and receipt["ownerLotWriteAdmission"] == "DISABLED"
-         and receipt["integratedLotJourney"] == "NOT_VERIFIED", "scope or result mismatch")
+         and receipt["integratedLotJourney"] == "NOT_VERIFIED"
+         and receipt["addressScope"] == "C1_SELECTION_ONLY"
+         and receipt["paymentWitness"] == "NOT_IMPLEMENTED", "scope or result mismatch")
     need((receipt["source"], receipt["sourceHeadSha"], receipt["workflowRunId"],
           receipt["workflowAttempt"]) == (source, head, run_id, attempt), "source/run/attempt mismatch")
     stages = receipt["stages"]
@@ -98,6 +101,27 @@ def verify(folder, source, head, run_id, attempt):
                  and re.fullmatch(r"[0-9A-Fa-f]{64}", s["requestHash"])
                  and s["warehouses"] == s["commands"] == 1
                  and s["peerWarehouseRows"] == s["peerCommandRows"] == 0, "raw SQL facts mismatch")
+        addresses = index(stage["addresses"], lambda row: row["tenant"], TENANTS)
+        for tenant in TENANTS:
+            b = browser[tenant]
+            a = b["address"]
+            s = addresses[tenant]
+            need(a["code"] == s["code"] == "C-B01E3-" + tenant[-1].upper()
+                 and b["addressLookups"] == ([200, 200] if i else [])
+                 and b["addressPeerLookups"] == ([404, 404] if i else []), "C1 browser disposition mismatch")
+            for key in ("customerId", "customerCommandId", "selectionId", "selectionCommandId"):
+                need(guid(a[key]) and a[key].lower() == s[key].lower()
+                     and a[key].lower() != browser[next(t for t in TENANTS if t != tenant)]["address"][key].lower(),
+                     "C1 identity mismatch")
+            need(s["actor"] == "c1-dev-sales" and s["origin"] == "DIRECT"
+                 and json.loads(s["payload"]) == {"country": "VN", "region": "HCM", "locality": "Khu DEV",
+                     "line": "25 Duong " + a["code"], "recipient": "Nguoi Nhan"}
+                 and hashlib.sha256(s["payload"].encode("utf-8")).hexdigest() == s["payloadHash"].lower()
+                 and all(re.fullmatch(r"[0-9A-Fa-f]{64}", s[k]) for k in ("customerHash", "selectionHash"))
+                 and s["customerRows"] == s["selectionRows"] == 1
+                 and s["peerRows"] == s["peerCommands"] == s["bindingRows"] == s["cashRows"] == 0,
+                 "C1 raw selection lineage or containment mismatch")
+        need(stage["addresses"] == first["addresses"], "C1 selection changed across restart")
         for key in ("commandId", "warehouseId"):
             need(browser[TENANTS[0]][key].lower() != browser[TENANTS[1]][key].lower(),
                  "browser identities reused across tenants")

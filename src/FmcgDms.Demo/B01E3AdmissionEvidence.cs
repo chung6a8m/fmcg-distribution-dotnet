@@ -17,16 +17,22 @@ internal static class B01E3AdmissionEvidence
         "PhysicalStockBalance", "PhysicalStockOpening", "PhysicalStockMovement",
         "StockPool", "StockRight", "BQuota", "BusinessCommand", "BusinessSource",
         "LedgerEffect", "SaleDelivery", "ReceivableOpenItem", "CashReceipt",
-        "F03Lot", "F03LotIssue", "TripManifestLine"
+        "F03Lot", "F03LotIssue", "TripManifestLine", "ShipToSnapshot", "D2ShipToBinding", "VerifiedCashEvidence"
     ];
     private static readonly string[] VerifierRoutes =
     [
         "/__b01b-verifier/quota", "/__b01b-verifier/open", "/__b01b-verifier/load",
         "/api/synthetic/app02d2/b01d/preview", "/api/synthetic/app02d2/b01d/sales"
     ];
+    private sealed record AddressOriginal(Guid CustomerId, Guid CustomerCommandId, Guid SelectionId, Guid SelectionCommandId, string Code);
+    private sealed record AddressSql(string Tenant, Guid CustomerId, string Code, Guid CustomerCommandId,
+        Guid SelectionId, Guid SelectionCommandId, string Actor, string Origin, string Payload, string PayloadHash,
+        string CustomerHash, string SelectionHash, int CustomerRows, int SelectionRows, int PeerRows,
+        int PeerCommands, int BindingRows, int CashRows);
     private sealed record BrowserReceipt(string RunId, string Phase, string Tenant, string BusinessDate,
         string Code, Guid CommandId, Guid WarehouseId, int OriginalPosts, int? LookupStatus,
-        int? PeerLookupStatus, Guid TripId, bool LotSaleVerifier, int LotLines, int PreviewStatus, int SaleStatus);
+        int? PeerLookupStatus, Guid TripId, bool LotSaleVerifier, int LotLines, int PreviewStatus, int SaleStatus,
+        AddressOriginal Address, int[] AddressLookups, int[] AddressPeerLookups);
     private sealed record DatabaseIdentity(string Name, int DatabaseId, DateTime CreatedAt, string Owner,
         string Nonce, string Tenant, string SessionRunId, string BoundTenant);
     private sealed record WarehouseCommand(string Tenant, Guid Id, string Code, string LocationKind,
@@ -37,7 +43,7 @@ internal static class B01E3AdmissionEvidence
     private sealed record Stage(string Phase, string BusinessDate, string WebOrigin, int ApiPid, int VitePid,
         BrowserReceipt[] Browser, DatabaseIdentity[] BeforeDatabases, DatabaseIdentity[] AfterDatabases,
         WarehouseCommand[] Sql, DevF01Evidence.TableState[] BeforeBusiness, DevF01Evidence.TableState[] AfterBusiness,
-        Denial[] Denials, bool ApiExited, bool ViteExited, int? OldCredentialStatus);
+        Denial[] Denials, AddressSql[] Addresses, bool ApiExited, bool ViteExited, int? OldCredentialStatus);
 
     internal static async Task Run(string root, string source)
     {
@@ -66,6 +72,7 @@ internal static class B01E3AdmissionEvidence
                 Require(stages[0].AfterDatabases.SequenceEqual(stages[i].BeforeDatabases)
                     && stages[0].AfterDatabases.SequenceEqual(stages[i].AfterDatabases), "Database identity changed.");
                 Require(stages[0].Sql.SequenceEqual(stages[i].Sql), "Warehouse or original command changed across Resume.");
+                Require(stages[0].Addresses.SequenceEqual(stages[i].Addresses), "Address selection or original command changed across Resume.");
                 Require(stages[i].OldCredentialStatus == 401, "Old host signing credential was not rejected.");
             }
             Require(stages[0].AfterBusiness.SequenceEqual(stages[1].BeforeBusiness),
@@ -93,6 +100,7 @@ internal static class B01E3AdmissionEvidence
                         workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                         status = passed && removed ? "CONTAINMENT_VERIFIED" : "INCOMPLETE_OR_FAILED",
                         ownerLotWriteAdmission = "DISABLED", integratedLotJourney = "NOT_VERIFIED",
+                        addressScope = "C1_SELECTION_ONLY", paymentWitness = "NOT_IMPLEMENTED",
                         stages, removed
                     }, Json));
             }
@@ -182,8 +190,11 @@ internal static class B01E3AdmissionEvidence
                 sql.Add(await Warehouse(receipt, receipts.Single(r => r.Tenant != receipt.Tenant)));
             var businessAfterStop = await DevF01Evidence.Capture(run, BusinessTables);
             Require(businessAfter.SequenceEqual(businessAfterStop), "Stop changed business rows.");
+            var addresses = new List<AddressSql>();
+            foreach (var receipt in receipts)
+                addresses.Add(await Address(receipt, receipts.Single(r => r.Tenant != receipt.Tenant), phase));
             var stage = new Stage(phase, date, host.WebUrl, host.ApiPid, host.VitePid, receipts.ToArray(),
-                dbBefore, dbAfter, sql.ToArray(), businessBefore, businessAfter, denials.ToArray(),
+                dbBefore, dbAfter, sql.ToArray(), businessBefore, businessAfter, denials.ToArray(), addresses.ToArray(),
                 api.HasExited, vite.HasExited, oldCredentialStatus);
             stages.Add(stage);
             await File.WriteAllTextAsync(Path.Combine(folder, phase + "-sql.json"), JsonSerializer.Serialize(stage, Json), ct);
@@ -236,6 +247,63 @@ internal static class B01E3AdmissionEvidence
                 && row.HttpStatus == 200 && row.OutcomeCode == "APPLIED" && row.RequestHash.Length == 64
                 && row.Warehouses == 1 && row.Commands == 1 && row.PeerWarehouseRows == 0 && row.PeerCommandRows == 0,
                 "Raw warehouse/command/peer facts differ.");
+            return row;
+        }
+
+        async Task<AddressSql> Address(BrowserReceipt own, BrowserReceipt peer, string phase)
+        {
+            var a = own.Address;
+            var other = peer.Address;
+            string expectedCode = "C-B01E3-" + own.Tenant[^1..].ToUpperInvariant();
+            Require(a.Code == expectedCode && a.CustomerId != Guid.Empty && a.SelectionId != Guid.Empty
+                && a.CustomerCommandId != Guid.Empty && a.SelectionCommandId != Guid.Empty
+                && a.CustomerId != other.CustomerId && a.SelectionId != other.SelectionId
+                && a.CustomerCommandId != other.CustomerCommandId && a.SelectionCommandId != other.SelectionCommandId
+                && (phase == "start"
+                    ? own.AddressLookups.Length == 0 && own.AddressPeerLookups.Length == 0
+                    : own.AddressLookups.SequenceEqual(new[] { 200, 200 })
+                        && own.AddressPeerLookups.SequenceEqual(new[] { 404, 404 })),
+                "Browser C1 address identity or disposition differs.");
+            await run.Verify(own.Tenant, app03Session: true);
+            await using var db = new SqlConnection(run.Connection(own.Tenant));
+            var row = await db.QuerySingleAsync<AddressSql>(new CommandDefinition("""
+                SELECT c.TenantId AS Tenant,c.Id AS CustomerId,c.Code,cc.CommandId AS CustomerCommandId,
+                    s.Id AS SelectionId,sc.CommandId AS SelectionCommandId,s.ActorId AS Actor,s.Origin,s.Payload,
+                    CONVERT(varchar(64),s.PayloadHash,2) AS PayloadHash,
+                    CONVERT(varchar(64),cc.RequestHash,2) AS CustomerHash,
+                    CONVERT(varchar(64),sc.RequestHash,2) AS SelectionHash,
+                    (SELECT COUNT(*) FROM dbo.Customer WHERE Code=@Code) AS CustomerRows,
+                    (SELECT COUNT(*) FROM dbo.C1ShipToSelection WHERE CustomerId=@CustomerId) AS SelectionRows,
+                    (SELECT COUNT(*) FROM dbo.Customer WHERE Id=@PeerCustomerId OR Code=@PeerCode)
+                       +(SELECT COUNT(*) FROM dbo.C1ShipToSelection WHERE Id=@PeerSelectionId) AS PeerRows,
+                    (SELECT COUNT(*) FROM dbo.C1Command WHERE CommandId IN (@PeerCustomerCommandId,@PeerSelectionCommandId)) AS PeerCommands,
+                    (SELECT COUNT(*) FROM dbo.D2ShipToBinding WHERE CustomerId=@CustomerId OR SelectionId=@SelectionId) AS BindingRows,
+                    (SELECT COUNT(*) FROM dbo.VerifiedCashEvidence WHERE CustomerId=@CustomerId) AS CashRows
+                FROM dbo.Customer c
+                JOIN dbo.C1Command cc ON cc.TenantId=c.TenantId AND cc.ResultId=c.Id AND cc.CommandId=@CustomerCommandId
+                    AND cc.Kind='CUSTOMER_SAVE' AND cc.HttpStatus=200 AND cc.Code='APPLIED'
+                JOIN dbo.C1ShipToSelection s ON s.TenantId=c.TenantId AND s.CustomerId=c.Id AND s.Id=@SelectionId
+                    AND s.ValidatorVersion=1 AND s.OutletId IS NULL AND s.RegisteredId IS NULL AND s.RegisteredRevision IS NULL
+                JOIN dbo.C1Command sc ON sc.TenantId=s.TenantId AND sc.ActorId=s.ActorId
+                    AND sc.CommandId=s.CommandId AND sc.ResultId=s.Id AND sc.CommandId=@SelectionCommandId
+                    AND sc.Kind='SHIP_TO_SELECT' AND sc.HttpStatus=200 AND sc.Code='APPLIED'
+                WHERE c.TenantId=@Tenant AND c.Id=@CustomerId AND c.Code=@Code AND c.IsActive=1 AND cc.ActorId=s.ActorId
+                """, new { own.Tenant, a.Code, a.CustomerId, a.CustomerCommandId, a.SelectionId, a.SelectionCommandId,
+                    PeerCustomerId = other.CustomerId, PeerCode = other.Code, PeerSelectionId = other.SelectionId,
+                    PeerCustomerCommandId = other.CustomerCommandId, PeerSelectionCommandId = other.SelectionCommandId },
+                cancellationToken: ct));
+            string expectedPayload = JsonSerializer.Serialize(new FmcgDms.Api.Persistence.C1Address(
+                "VN", "HCM", "Khu DEV", "25 Duong " + expectedCode, "Nguoi Nhan"),
+                new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            Require(row.Tenant == own.Tenant && row.CustomerId == a.CustomerId && row.Code == a.Code
+                && row.CustomerCommandId == a.CustomerCommandId && row.SelectionId == a.SelectionId
+                && row.SelectionCommandId == a.SelectionCommandId && row.Actor == "c1-dev-sales" && row.Origin == "DIRECT"
+                && row.Payload == expectedPayload && row.PayloadHash == Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(row.Payload)))
+                && row.CustomerHash.Length == 64 && row.SelectionHash.Length == 64
+                && row.CustomerRows == 1 && row.SelectionRows == 1 && row.PeerRows == 0 && row.PeerCommands == 0
+                && row.BindingRows == 0 && row.CashRows == 0,
+                "Raw C1 customer/selection lineage or peer/no-witness facts differ.");
             return row;
         }
 

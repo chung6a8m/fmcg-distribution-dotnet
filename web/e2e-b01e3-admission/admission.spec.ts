@@ -8,6 +8,8 @@ const { APP02C1_RUN_ID: run, B01E3_PHASE: phase, B01E3_BUSINESS_DATE: businessDa
   B01E3_EVIDENCE_DIR: directory, B01E3_TOKEN_A: tokenA, B01E3_TOKEN_B: tokenB } = process.env
 const auth = (token: string) => ({ Authorization: 'Bearer ' + token })
 type Original = { commandId: string; warehouseId: string; code: string }
+const c1 = '/api/synthetic/app02c1'
+type AddressOriginal = { customerId: string; customerCommandId: string; selectionId: string; selectionCommandId: string; code: string }
 const guid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
 for (const tenant of ['tenant-a', 'tenant-b'] as const) {
@@ -94,10 +96,89 @@ for (const tenant of ['tenant-a', 'tenant-b'] as const) {
       await expect(table.getByRole('row').filter({ hasText: code })).toHaveCount(1)
       await expect(table.getByRole('row').filter({ hasText: peerCode })).toHaveCount(0)
     }
+    // This is an authoritative C1 selection, NOT a D2 snapshot binding or payment witness.
+    await page.getByRole('navigation', { name: 'Công việc DEV' })
+      .getByRole('link', { name: 'Khách hàng và địa chỉ giao', exact: true }).click()
+    const customerCode = 'C-B01E3-' + tenant.slice(-1).toUpperCase()
+    const peerCustomerCode = 'C-B01E3-' + peer.slice(-1).toUpperCase()
+    const customerName = 'Khách kiểm chứng ' + customerCode
+    const addressLine = '25 Duong ' + customerCode
+    const customerButton = page.getByRole('button', { name: new RegExp(customerCode) })
+    const peerButton = page.getByRole('button', { name: new RegExp(peerCustomerCode) })
+    await expect(page.getByRole('button', { name: 'Thêm khách hàng', exact: true })).toBeEnabled()
+    await expect(peerButton).toHaveCount(0)
+    let address: AddressOriginal
+    const addressLookups: number[] = []
+    const addressPeerLookups: number[] = []
+    if (phase === 'start') {
+      await expect(customerButton).toHaveCount(0)
+      await page.getByRole('button', { name: 'Thêm khách hàng', exact: true }).click()
+      await page.getByLabel('Mã khách hàng').fill(customerCode)
+      await page.getByLabel('Tên khách hàng').fill(customerName)
+      const [customerResponse] = await Promise.all([
+        page.waitForResponse(r => r.url().endsWith(c1 + '/customers/save') && r.request().method() === 'POST'),
+        page.getByRole('button', { name: 'Lưu', exact: true }).click(),
+      ])
+      expect(customerResponse.status()).toBe(200)
+      const customer = await customerResponse.json() as { id: string; code: string; replayed: boolean }
+      const customerCommand = customerResponse.request().postDataJSON() as { commandId: string; code: string }
+      expect(customer).toMatchObject({ code: 'APPLIED', replayed: false })
+      expect(customer.id).toMatch(guid)
+      expect(customerCommand.commandId).toMatch(guid)
+      expect(customerCommand.code).toBe(customerCode)
+      await expect(page.getByRole('heading', { name: customerName, exact: true })).toBeVisible()
+      await page.getByRole('button', { name: 'Nhập địa chỉ một lần' }).click()
+      await page.getByLabel('Quốc gia').selectOption('VN')
+      await page.getByLabel('Vùng DEV').selectOption('HCM')
+      await page.getByLabel('Khu vực').fill('Khu DEV')
+      await page.getByLabel('Địa chỉ giao', { exact: true }).fill(addressLine)
+      await page.getByLabel('Người nhận').fill('Nguoi Nhan')
+      const [selectionResponse] = await Promise.all([
+        page.waitForResponse(r => r.url().endsWith(c1 + '/ship-to-selections') && r.request().method() === 'POST'),
+        page.getByRole('button', { name: 'Lưu lựa chọn' }).click(),
+      ])
+      expect(selectionResponse.status()).toBe(200)
+      const selection = await selectionResponse.json() as { id: string; code: string; replayed: boolean }
+      const command = selectionResponse.request().postDataJSON() as { commandId: string; customerId: string; outletId: string | null }
+      expect(selection).toMatchObject({ code: 'APPLIED', replayed: false })
+      expect(selection.id).toMatch(guid)
+      expect(command.commandId).toMatch(guid)
+      expect(command.customerId).toBe(customer.id)
+      expect(command.outletId).toBeNull()
+      address = { code: customerCode, customerId: customer.id, customerCommandId: customerCommand.commandId,
+        selectionId: selection.id, selectionCommandId: command.commandId }
+    } else {
+      address = (JSON.parse(await readFile(join(directory, 'start-' + tenant + '.json'), 'utf8')) as { address: AddressOriginal }).address
+      const peerAddress = (JSON.parse(await readFile(join(directory, 'start-' + peer + '.json'), 'utf8')) as { address: AddressOriginal }).address
+      expect(address.code).toBe(customerCode)
+      for (const [commandId, id, peerId] of [
+        [address.customerCommandId, address.customerId, peerAddress.customerCommandId],
+        [address.selectionCommandId, address.selectionId, peerAddress.selectionCommandId],
+      ]) {
+        const lookup = await request.get(c1 + '/commands/' + commandId, { headers: auth(token) })
+        addressLookups.push(lookup.status())
+        expect(lookup.status()).toBe(200)
+        expect(await lookup.json()).toMatchObject({ id, code: 'APPLIED', replayed: true })
+        const denied = await request.get(c1 + '/commands/' + peerId, { headers: auth(token) })
+        addressPeerLookups.push(denied.status())
+        expect(denied.status()).toBe(404)
+      }
+      await customerButton.click()
+    }
+    await expect(page.getByRole('region', { name: 'Lựa chọn địa chỉ giao' })
+      .getByText(addressLine + ', Khu DEV, HCM, VN', { exact: true })).toHaveCount(1)
+    await expect(peerButton).toHaveCount(0)
+    const detail = await request.get(c1 + '/customers/' + address.customerId, { headers: auth(token) })
+    expect(detail.status()).toBe(200)
+    const data = await detail.json() as { customer: { id: string; code: string }; selections: unknown[] }
+    expect(data.customer).toMatchObject({ id: address.customerId, code: customerCode })
+    expect(data.selections).toHaveLength(1)
+    expect(data.selections[0]).toMatchObject({ id: address.selectionId, origin: 'DIRECT', outletId: null,
+      registeredRevision: null, address: { line: addressLine } })
     await writeFile(join(directory, phase + '-' + tenant + '.json'), JSON.stringify({
       ...original, runId: run, phase, tenant, businessDate, originalPosts, lookupStatus, peerLookupStatus,
       tripId: trip!.tripId, lotSaleVerifier: catalog.lotSaleVerifier ?? false, lotLines,
-      previewStatus: preview.status(), saleStatus: sale.status(),
+      previewStatus: preview.status(), saleStatus: sale.status(), address, addressLookups, addressPeerLookups,
     }, null, 2))
   })
 }
