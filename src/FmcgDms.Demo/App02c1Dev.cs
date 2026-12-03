@@ -676,7 +676,7 @@ internal static class App02c1Dev
                     await using var setupWitness = setupDiagnostics
                         ? await D2PeerWitness.TryStart(root, source, run, "app02d2", "setup",
                             () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
-                    if (setupDiagnostics && setupWitness is null)
+                    if (setupDiagnostics && (setupWitness is null || !setupWitness.HasBothObservers))
                         throw new InvalidOperationException("D2 setup witness unavailable.");
                     d1Run!.D2PeerDiagnostic = setupWitness;
                     try
@@ -685,6 +685,11 @@ internal static class App02c1Dev
                             sharedHttpWitness ? () => (api!.Id, viteProcess!.Id) : null);
                     }
                     finally { d1Run.D2PeerDiagnostic = null; }
+                    if (setupWitness is not null)
+                    {
+                        await setupWitness.DisposeAsync();
+                        setupWitness.RequireSetupInventory();
+                    }
                 }
                 d2Run.ConfigureBrowser(browserStart);
                 browser = Start(browserStart);

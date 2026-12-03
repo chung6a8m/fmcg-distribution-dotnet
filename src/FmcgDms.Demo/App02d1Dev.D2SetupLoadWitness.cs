@@ -23,35 +23,33 @@ internal sealed partial class App02d1Dev
         return Path.Combine(folder, $"d2-setup-load-{ticket.Id}-{phase}.json");
     }
 
-    private Task RecordD2SetupLoadStart(Scene scene, string role, C3LoadInput load, D2PeerWitness.Ticket ticket)
+    private Task RecordD2SetupLoadStart(Scene scene, string role, C3LoadInput load,
+        D2PeerWitness.Ticket ticket, D2LoadObservation before)
     {
         string producer = D2LoadProducer(Actor(scene.Tenant, role));
         string commandId = load.CommandId.ToString("N");
         return Save(D2SetupLoadPath(ticket, "start"), new
         {
-            schema = "D2_SETUP_LOAD_V1", phase = "start", source, runId = run.Id,
+            schema = "D2_SETUP_LOAD_V2", phase = "start", source, runId = run.Id,
             workflowSha = Environment.GetEnvironmentVariable("GITHUB_SHA"),
             ciRun = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             ciAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
             correlationId = ticket.Id, ticket.ApiPid, ticket.VitePid, ticket.StartedUtc, ticket.TimeoutMs,
             scene.Tenant, scene.Trip, scene.Sku, scene.Main, scene.Truck,
             producer, commandId, sourceNumber = D2LoadSource(producer, commandId),
-            lines = load.Lines?.OfType<C3LoadLine>().Select(l => new { l.RightId, l.ExpectedWarehouseHeld, l.Quantity }).ToArray()
+            lines = load.Lines?.OfType<C3LoadLine>().Select(l => new { l.RightId, l.ExpectedWarehouseHeld, l.Quantity }).ToArray(),
+            before
         });
     }
 
-    private async Task CaptureD2SetupLoadFailure(Scene scene, string role, C3LoadInput load,
-        D2PeerWitness.Ticket ticket, int? httpStatus, Exception failure)
+    // Capture only from the nonce-owned scratch DB and the existing SELECT-only
+    // principal. No retry, no mutation; each observation has its own bounded budget.
+    private async Task<D2LoadObservation> ReadD2SetupLoad(Scene scene, string role, C3LoadInput load)
     {
-        // No replay, no business mutation, and no inference that a missing
-        // committed command means rollback: the original request may still run.
-        DateTimeOffset failedUtc = DateTimeOffset.UtcNow;
+        DateTimeOffset started = DateTimeOffset.UtcNow;
         string producer = D2LoadProducer(Actor(scene.Tenant, role));
         string commandId = load.CommandId.ToString("N");
         string sourceNumber = D2LoadSource(producer, commandId);
-        object? sql = null;
-        string state = "UNKNOWN_SQL_UNAVAILABLE";
-        string? error = null;
         try
         {
             using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -79,8 +77,6 @@ internal sealed partial class App02d1Dev
                     HAS_PERMS_BY_NAME('dbo','SCHEMA','UPDATE')=0 AND
                     HAS_PERMS_BY_NAME('dbo','SCHEMA','DELETE')=0,1,0)
                 """)) != 1) throw new InvalidOperationException("D2 load witness is not read-only.");
-            // One short, consistent committed observation after the original
-            // transport outcome; a blocked/deadlocked diagnostic stays UNKNOWN.
             await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, budget.Token);
             var commands = (await db.QueryAsync<D2LoadCommandRow>(Q("""
                 SELECT c.Id,c.Status,c.OutcomeCode,c.ReasonCode,c.CompletedAtUtc,
@@ -90,73 +86,80 @@ internal sealed partial class App02d1Dev
                 WHERE c.TenantId=@Tenant AND c.ProducerId=@producer AND c.CommandId=@commandId
                 """, tx))).ToArray();
             var manifests = (await db.QueryAsync<D2LoadManifestRow>(Q("""
-                SELECT m.Id ManifestId,l.Id LineId,l.StockRightId,l.SkuId,l.RightKind,
-                       l.PlannedBaseQuantity,l.LoadedBaseQuantity
+                SELECT m.Id ManifestId,l.Id LineId,l.LineNumber,l.StockRightId,l.SkuId,l.RightKind,
+                       l.PlannedBaseQuantity,l.LoadedBaseQuantity,l.LoadedCostAmount,
+                       l.LoadBusinessSourceId,l.LoadSourceLineId,m.Status ManifestStatus,
+                       m.WarehouseLocationId,m.VehicleLocationId
                 FROM dbo.TripManifest m JOIN dbo.TripManifestLine l
                   ON l.TenantId=m.TenantId AND l.TripManifestId=m.Id
                 WHERE m.TenantId=@Tenant AND m.TripId=@Trip AND m.ManifestNumber=@sourceNumber
                 """, tx))).ToArray();
-            var effects = (await db.QueryAsync(Q("""
-                SELECT sl.Id SourceLineId,e.Id EffectId,e.LedgerKind,e.QuantityDelta,e.AmountDelta
+            var sourceLines = (await db.QueryAsync<D2LoadSourceLine>(Q("""
+                SELECT sl.Id,sl.LineNumber,sl.SkuId,sl.BaseQuantity,sl.Amount
+                FROM dbo.BusinessSource s JOIN dbo.BusinessSourceLine sl
+                  ON sl.TenantId=s.TenantId AND sl.BusinessSourceId=s.Id
+                WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND s.SourceNumber=@sourceNumber
+                    AND s.SourceKind='MANIFEST_LOAD'
+                """, tx))).ToArray();
+            var effects = (await db.QueryAsync<D2LoadEffect>(Q("""
+                SELECT sl.Id SourceLineId,e.Id EffectId,e.EffectKey,e.LedgerKind,e.SkuId,
+                       e.StockLocationId,e.QuantityDelta,e.AmountDelta
                 FROM dbo.BusinessSource s
                 JOIN dbo.BusinessSourceLine sl ON sl.TenantId=s.TenantId AND sl.BusinessSourceId=s.Id
                 JOIN dbo.LedgerEffect e ON e.TenantId=sl.TenantId AND e.BusinessSourceLineId=sl.Id
                 WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND s.SourceNumber=@sourceNumber
                     AND s.SourceKind='MANIFEST_LOAD'
                 """, tx))).ToArray();
-            var movements = (await db.QueryAsync(Q("""
-                SELECT m.TripManifestLineId,m.Id
+            var movements = (await db.QueryAsync<D2LoadMovement>(Q("""
+                SELECT m.Id,m.TripManifestLineId,m.LoadSourceLineId,m.BaseQuantity,m.CostAmount
                 FROM dbo.PhysicalStockMovement m
                 JOIN dbo.TripManifestLine l ON l.TenantId=m.TenantId AND l.Id=m.TripManifestLineId
                 JOIN dbo.TripManifest h ON h.TenantId=l.TenantId AND h.Id=l.TripManifestId
                 WHERE h.TenantId=@Tenant AND h.TripId=@Trip AND h.ManifestNumber=@sourceNumber
                 """, tx))).ToArray();
-            var balances = (await db.QueryAsync(Q("""
+            var balances = (await db.QueryAsync<D2LoadBalance>(Q("""
                 SELECT StockLocationId,SkuId,OnHandBaseQuantity,OnHandCostAmount
                 FROM dbo.PhysicalStockBalance
                 WHERE TenantId=@Tenant AND SkuId=@Sku AND StockLocationId IN (@Main,@Truck)
                 """, tx))).ToArray();
             await tx.CommitAsync(budget.Token);
-            sql = new { commands, manifests, effects, movements, balances };
-            var submitted = load.Lines?.OfType<C3LoadLine>().ToArray() ?? [];
-            state = commands.Length == 1 && commands[0] is { Status: "APPLIED", OutcomeCode: "MANIFEST_LOADED",
-                    SourceId: not null, SourceKind: "MANIFEST_LOAD", CompletedAtUtc: not null }
-                    && commands[0].SourceNumber == sourceNumber && commands[0].TripId == scene.Trip
-                    && manifests.Length == submitted.Length && submitted.Length > 0
-                    && submitted.All(l => manifests.Count(m => m.StockRightId == l.RightId && m.RightKind == "B"
-                        && m.SkuId == scene.Sku && m.PlannedBaseQuantity == l.Quantity
-                        && m.LoadedBaseQuantity == l.Quantity) == 1)
-                    && movements.Length > 0
-                ? "COMMITTED_APPLIED_RESPONSE_NOT_OBSERVED"
-                : commands.Length == 1 && commands[0] is { Status: "REJECTED", SourceId: null, CompletedAtUtc: not null }
-                    && manifests.Length == 0 && movements.Length == 0 && effects.Length == 0
-                    ? "COMMITTED_REJECTION_RESPONSE_NOT_OBSERVED"
-                    : commands.Length == 0 && manifests.Length == 0 && movements.Length == 0 && effects.Length == 0
-                        ? "NO_COMMITTED_COMMAND_AT_OBSERVATION_UNKNOWN"
-                        : "INCONSISTENT_OR_UNRESOLVED";
+            return new(started, DateTimeOffset.UtcNow, new(commands, manifests, sourceLines, effects, movements, balances), null);
         }
         catch (Exception ex)
         {
-            error = ex is SqlException se ? $"SQL_{se.Number}" : ex.GetType().Name;
+            return new(started, DateTimeOffset.UtcNow, null,
+                ex is SqlException se ? $"SQL_{se.Number}" : ex.GetType().Name);
         }
+    }
+
+    private async Task<bool> CaptureD2SetupLoadOutcome(Scene scene, string role, C3LoadInput load,
+        D2PeerWitness.Ticket ticket, D2LoadObservation before, int? httpStatus, Guid? httpSource,
+        Exception? failure, DateTimeOffset sentUtc, DateTimeOffset terminalUtc)
+    {
+        string producer = D2LoadProducer(Actor(scene.Tenant, role));
+        string commandId = load.CommandId.ToString("N");
+        string sourceNumber = D2LoadSource(producer, commandId);
         try
         {
-            await Save(D2SetupLoadPath(ticket, "failure"), new
+            var after = await ReadD2SetupLoad(scene, role, load);
+            var submitted = load.Lines?.OfType<C3LoadLine>().Select(l => new D2LoadSubmitted(l.RightId, l.Quantity)).ToArray() ?? [];
+            var disposition = D2SetupLoadReconciliation.Verify(before.Sql, after.Sql, scene.Trip,
+                scene.Sku, scene.Main, scene.Truck, sourceNumber, submitted);
+            bool exactResponse = failure is null && httpStatus == 200 && httpSource.HasValue &&
+                disposition.State == "COMMITTED_APPLIED_EXACT" && after.Sql?.Commands.Single().SourceId == httpSource;
+            await Save(D2SetupLoadPath(ticket, "outcome"), new
             {
-                schema = "D2_SETUP_LOAD_V1", phase = "failure", source, runId = run.Id,
+                schema = "D2_SETUP_LOAD_V2", phase = "outcome", source, runId = run.Id,
                 workflowSha = Environment.GetEnvironmentVariable("GITHUB_SHA"),
                 ciRun = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
                 ciAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                 correlationId = ticket.Id, ticket.ApiPid, ticket.VitePid, ticket.StartedUtc,
-                failedUtc, capturedUtc = DateTimeOffset.UtcNow, httpStatus, exception = failure.GetType().Name,
-                scene.Tenant, scene.Trip, producer, commandId, sourceNumber, state, error, sql
+                sentUtc, terminalUtc, httpStatus, httpSource, exception = failure?.GetType().Name,
+                scene.Tenant, scene.Trip, producer, commandId, sourceNumber,
+                state = disposition.State, gap = disposition.Gap, exactResponse, after
             });
+            return exactResponse;
         }
-        catch { /* Do not replace the original transport exception. */ }
+        catch { return false; } // Never replace the original transport or status failure.
     }
-
-    private sealed record D2LoadCommandRow(Guid Id, string Status, string? OutcomeCode, string? ReasonCode,
-        DateTime? CompletedAtUtc, Guid? SourceId, string? SourceKind, string? SourceNumber, Guid? TripId);
-    private sealed record D2LoadManifestRow(Guid ManifestId, Guid LineId, Guid StockRightId, Guid SkuId, string RightKind,
-        decimal PlannedBaseQuantity, decimal LoadedBaseQuantity);
 }
