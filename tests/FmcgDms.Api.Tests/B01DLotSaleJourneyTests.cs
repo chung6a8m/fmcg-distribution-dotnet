@@ -18,9 +18,11 @@ public sealed partial class B01BCommandJourneyTests
     // for B sale, preview and recovery. No browser, OS restart or live cash
     // verifier is implied by this scratch-only test.
     [Theory]
-    [InlineData("tenant-a")]
-    [InlineData("tenant-b")]
-    public async Task B01D_signed_lot_sale_atomic_posting_and_recovery(string tenant)
+    [InlineData("tenant-a", false)]
+    [InlineData("tenant-b", false)]
+    [InlineData("tenant-a", true)]
+    [InlineData("tenant-b", true)]
+    public async Task B01D_signed_lot_sale_atomic_posting_and_recovery(string tenant, bool partialReturn)
     {
         const string route = "/api/synthetic/app02d2/b01d/sales";
         const string preview = "/api/synthetic/app02d2/b01d/preview";
@@ -79,10 +81,14 @@ public sealed partial class B01BCommandJourneyTests
             warehouse = Applied(await c1.SaveWarehouse(wh, new(Guid.NewGuid(), null, null, "B01D-MAIN"), ct));
             string version = (await c1.Warehouses(wh, ct)).Single(w => w.Id == warehouse).Version;
             Guid ready = Applied(await c1.PrepareReceipt(wh, new(Guid.NewGuid(), warehouse, version, sku, "EA", "1", true), ct));
-            Applied(await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01D-EARLY", null, true,
-                [new(sku, "4", "EARLY", "2026-11-24", "12000")]), ct));
-            Applied(await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01D-LATE", null, true,
-                [new(sku, "6", "LATE", "2026-11-30", "12000")]), ct));
+            var earlyReceipt = await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01D-EARLY", null, true,
+                [new(sku, "4", "EARLY", "2026-11-24", "12000")]), ct);
+            Assert.Equal("APPLIED", earlyReceipt.Code);
+            Assert.NotNull(earlyReceipt.Id);
+            var lateReceipt = await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01D-LATE", null, true,
+                [new(sku, "6", "LATE", "2026-11-30", "12000")]), ct);
+            Assert.Equal("APPLIED", lateReceipt.Code);
+            Assert.NotNull(lateReceipt.Id);
             Applied(await c1.PromoteSalesStock(wh,
                 new(Guid.NewGuid(), ready, warehouse, sku, version, "10", "120000", true), ct));
             Guid customer = Applied(await c1.SaveCustomer(sales,
@@ -247,12 +253,17 @@ public sealed partial class B01BCommandJourneyTests
 
             // Two different signed commands and witnesses compete for the
             // remaining two loaded units. Exactly one may consume them.
-            var race = await Task.WhenAll(Send(http, route, NewSale("B01D-CASH-2")),
-                Send(http, route, NewSale("B01D-CASH-3")));
-            Assert.Single(race, x => x.Status == "APPLIED");
-            Assert.Single(race, x => x.Status == "REJECTED" && x.ReasonCode == "B_QUOTA_INSUFFICIENT");
-            observations.Add(new { stage = "race", outcomes = race });
-            await Check("race-no-oversale", soldAll);
+            if (!partialReturn)
+            {
+                var race = await Task.WhenAll(Send(http, route, NewSale("B01D-CASH-2")),
+                    Send(http, route, NewSale("B01D-CASH-3")));
+                Assert.Single(race, x => x.Status == "APPLIED");
+                Assert.Single(race, x => x.Status == "REJECTED" && x.ReasonCode == "B_QUOTA_INSUFFICIENT");
+                observations.Add(new { stage = "race", outcomes = race });
+                await Check("race-no-oversale", soldAll);
+            }
+            else
+                await Check("partial-sale-before-return", sold);
 
             foreach (var (name, query) in new[] {
                 ("deliveries", "SELECT * FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND StockRightId=@Right ORDER BY Id"),
@@ -270,19 +281,85 @@ public sealed partial class B01BCommandJourneyTests
                     new { Tenant = tenant, Right = right, Trip = trip }, cancellationToken: ct));
                 raw[name] = ParseB01CEvidenceRows(json);
             }
-            Assert.Equal(2, raw["deliveries"].GetArrayLength());
-            Assert.Equal(2, raw["pricing"].GetArrayLength());
+            int salesCount = partialReturn ? 1 : 2;
+            Assert.Equal(salesCount, raw["deliveries"].GetArrayLength());
+            Assert.Equal(salesCount, raw["pricing"].GetArrayLength());
             Assert.All(raw["pricing"].EnumerateArray(), p =>
             {
                 Assert.Equal(plan, p.GetProperty("PlanId").GetGuid());
                 Assert.Equal("VND", p.GetProperty("Currency").GetString());
                 Assert.Equal(20000m, p.GetProperty("UnitPrice").GetDecimal());
             });
-            Assert.Equal(3, raw["issues"].GetArrayLength());
-            Assert.Equal(2, raw["receipts"].GetArrayLength());
-            Assert.Equal(2, raw["allocations"].GetArrayLength());
-            Assert.Equal(2, raw["receivables"].GetArrayLength());
-            Assert.Equal(12, raw["ledger"].GetArrayLength());
+            Assert.Equal(partialReturn ? 2 : 3, raw["issues"].GetArrayLength());
+            Assert.Equal(salesCount, raw["receipts"].GetArrayLength());
+            Assert.Equal(salesCount, raw["allocations"].GetArrayLength());
+            Assert.Equal(salesCount, raw["receivables"].GetArrayLength());
+            Assert.Equal(6 * salesCount, raw["ledger"].GetArrayLength());
+
+            // Cash must move into the fund before D3 can return/release.
+            var settlement = new App01dCashierUnloadService(connections);
+            var cashier = Principal(tenant, CashierActor, "cashier");
+            Rejected(await settlement.UnloadD3Async(wh, NewUnload(trip), ct), "CUSTODY_NOT_SETTLED");
+            decimal cashTotal = partialReturn ? 40000m : 80000m;
+            Guid offer = Applied(await settlement.OfferD3Async(sales,
+                new OfferCashHandoverCommand(SalesActor, Guid.NewGuid().ToString("N"),
+                    "B01D-O-" + Guid.NewGuid().ToString("N"), trip, cashTotal), ct));
+            Applied(await settlement.AcceptApp03CashAsync(cashier,
+                new App03CashCount(CashierActor, Guid.NewGuid().ToString("N"),
+                    "B01D-A-" + Guid.NewGuid().ToString("N"), trip, offer, cashTotal), ct));
+            var unload = NewUnload(trip);
+            string beforeExit = await Digest(cs);
+            await db.ExecuteAsync(new CommandDefinition("""
+                CREATE TRIGGER dbo.TR_B01D_ExitRollback ON dbo.D3BQuotaRelease AFTER INSERT AS
+                BEGIN
+                    SET NOCOUNT ON;
+                    THROW 51994,'B01D controlled post-sale return rollback.',1;
+                END;
+                """, cancellationToken: ct));
+            try
+            {
+                var fault = await Assert.ThrowsAsync<SqlException>(() => settlement.UnloadD3Async(wh, unload, ct));
+                Assert.Equal(51994, fault.Number);
+                Assert.Equal(beforeExit, await Digest(cs));
+                Assert.Null(await settlement.D3Outcome(wh, trip, unload.ProducerId, unload.CommandId, ct));
+            }
+            finally { await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_B01D_ExitRollback;", cancellationToken: ct)); }
+            Guid returned = Applied(await settlement.UnloadD3Async(wh, unload, ct));
+            Assert.True((await settlement.UnloadD3Async(wh, unload, ct)).Replayed);
+            Rejected(await settlement.UnloadD3Async(wh, NewUnload(trip), ct));
+            var report = await settlement.D3Report(wh, trip, ct);
+            Assert.Equal(0m, report.Custody);
+            Assert.Equal(cashTotal, report.Fund);
+            Assert.Equal(0m, report.BQuota);
+            Assert.Equal(3m, report.AHold);
+            Assert.Equal(0m, report.TripQty);
+            Assert.Equal(0m, report.TripCost);
+            Assert.Equal("RECONCILING", report.TripStatus);
+            // The stock/AR/lot issue oracle still describes only B sales,
+            // not the paired custody/fund transfer. Physical and pool change.
+            decimal[] returnedFacts = partialReturn
+                ? [8,96000,0,0,8,3,5,3,2,1,40000,40000,40000,40000,0,24000,40000,1,1]
+                : [6,72000,0,0,6,3,3,3,4,2,80000,80000,80000,80000,0,48000,80000,1,3];
+            await Check("post-sale-return", returnedFacts);
+            // Independently inspect immutable return rows and the actual free
+            // lot equation by using the existing warehouse precheck.
+            var release = await db.QuerySingleAsync<(decimal Released,decimal NeverLoaded)>(new CommandDefinition("""
+                SELECT ReleasedBaseQuantity AS Released,NeverLoadedBaseQuantity AS NeverLoaded
+                FROM dbo.D3BQuotaRelease WHERE TenantId=@Tenant AND TripUnloadId=@Source AND StockRightId=@Right;
+                """, new { Tenant = tenant, Source = returned, Right = right }, cancellationToken: ct));
+            Assert.Equal(partialReturn ? 3m : 1m, release.Released);
+            Assert.Equal(1m, release.NeverLoaded);
+            var returnedLots = (await db.QueryAsync<(string Code,decimal Quantity)>(new CommandDefinition("""
+                SELECT l.Code,u.Quantity FROM dbo.App03LotUnload u
+                JOIN dbo.F03Lot l ON l.TenantId=u.TenantId AND l.Id=u.LotId
+                WHERE u.TenantId=@Tenant AND u.ManifestLineId=@Manifest;
+                """, new { Tenant = tenant, Manifest = manifest }, cancellationToken: ct))).ToArray();
+            if (partialReturn) Assert.Equal(("LATE",2m), Assert.Single(returnedLots));
+            else Assert.Empty(returnedLots);
+            var readiness = (await commands.BReadinessC3(wh, warehouse, null, ct))!;
+            Assert.Equal(partialReturn ? 5m : 3m, Assert.Single(readiness.Pairs).PoolFree);
+            observations.Add(new { stage = "return", returned, released = release.Released,
+                neverLoaded = release.NeverLoaded, returnedLots = returnedLots.Select(x => new { x.Code,x.Quantity }), report });
             peerAfter = await Digest(peerCs);
             Assert.Equal(peerBefore, peerAfter);
             completed = true;
@@ -345,13 +422,13 @@ public sealed partial class B01BCommandJourneyTests
         }
         finally
         {
-            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01d-{tenant}-lot-sale",
+            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01d-{tenant}-lot-sale-{(partialReturn ? "partial" : "race")}",
                 new { schema = "DEV_B01D_LOT_SALE_SQL_V1", scope = "SIGNED_TESTSERVER_SQL_ISOLATED",
                     tenant, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
                         Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
                     workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
                     runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, peerBefore, peerAfter, observations, checkpoints, raw },
+                    completed, partialReturn, sku, warehouse, trip, vehicle, right, manifest, plan, source, peerBefore, peerAfter, observations, checkpoints, raw },
                 CancellationToken.None);
             File.Delete(clock);
             Directory.Delete(directory);

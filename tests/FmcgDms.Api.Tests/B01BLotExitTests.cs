@@ -20,6 +20,20 @@ public sealed class B01BLotExitTests
     }
 
     [Fact]
+    public void Partial_sale_returns_only_unissued_lots_and_releases_only_unused_right()
+    {
+        var plan = Assert.IsType<B01BLotExitItem[]>(B01BLotExit.Plan(
+            [new(Early, 1, 1, 1), new(Late, 4, 3, 1)], 5, 4, 2));
+        Assert.Equal(new[] { new B01BLotExitItem(Early, 0, 0), new B01BLotExitItem(Late, 1, 2) }, plan);
+        Assert.Equal(3m, plan.Sum(row => row.NeverLoaded + row.Returned));
+        Assert.Null(B01BLotExit.Plan([new(Early, 1, 1, 2), new(Late, 4, 3, 0)], 5, 4, 2));
+        Assert.Null(B01BLotExit.Plan([new(Early, 1, 1, 1), new(Late, 4, 3, 0)], 5, 4, 2));
+        var soldOut = Assert.IsType<B01BLotExitItem[]>(B01BLotExit.Plan([new(Early, 1, 1, 1), new(Late, 4, 3, 3)], 5, 4, 4));
+        Assert.Equal(0m, soldOut.Sum(row => row.Returned));
+        Assert.Equal(1m, soldOut.Sum(row => row.NeverLoaded));
+    }
+
+    [Fact]
     public void Quota_only_exit_has_no_physical_return()
     {
         var plan = Assert.IsType<B01BLotExitItem[]>(B01BLotExit.Plan(

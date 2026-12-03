@@ -81,12 +81,12 @@ public sealed partial class App01dCashierUnloadService
                 if (connections.UsesApp03BusinessDay && connections.UsesApp03Settlement &&
                     await B01BLotExit.IsTracked(db, tx, tenant, right.Id, ct))
                 {
-                    // B01D owns lot issue/sales. Until then, never treat a
-                    // tracked right as the legacy non-lot B release.
-                    if (issued != 0)
+                    // Positive consumption is still restricted to the isolated
+                    // B01D verifier until signed browser/recovery qualification.
+                    if (issued != 0 && !connections.UsesB01DVerifier)
                         return (null, "B01B_LOT_SALE_UNSUPPORTED");
                     lotExit = await B01BLotExit.ReadPlan(db, tx, tenant, warehouse, sku,
-                        right.Id, right.Granted, loaded, connections.UsesApp05Successor, ct);
+                        right.Id, right.Granted, loaded, connections.UsesApp05Successor, ct, issued);
                     if (lotExit is null)
                         return (null, "B01B_LOT_REMAINDER_SOURCE_DRIFT");
                 }

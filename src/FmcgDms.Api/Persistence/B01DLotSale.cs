@@ -109,7 +109,8 @@ public sealed partial class App01c2BPostingService
                             AND f.EvidenceRef LIKE 'DEV-B-SALES-READY-01C:%' AND d.PayableAmount=d.BaseQuantity*p.UnitPrice)
                 )) THEN 1 ELSE 0 END)
             """, scope, tx, ct));
-        if (!historyValid || manifests.Length == 0 || !manifests.Any(m => m.Id == request.TripManifestLineId)
+        if (!historyValid || !await B01BLotExit.ValidIssues(db, tx, tenant, right.StockRightId,
+                right.ConsumedBaseQuantity, ct) || manifests.Length == 0 || !manifests.Any(m => m.Id == request.TripManifestLineId)
             || manifests.Sum(m => m.Issued) != right.ConsumedBaseQuantity
             || manifests.Sum(m => m.Loaded) > right.GrantedBaseQuantity)
             return null;
