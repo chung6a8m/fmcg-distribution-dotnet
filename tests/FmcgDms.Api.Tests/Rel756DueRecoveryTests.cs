@@ -1,3 +1,4 @@
+using System.Data;
 using System.Diagnostics;
 using System.Text.Json;
 using Dapper;
@@ -59,10 +60,17 @@ public sealed partial class App01e2CrossCommandRaceTests
             """);
     }
 
+    // The locking control is explicitly opt-in on disposable hosted runners.
+    // All normal regression observations use one committed database snapshot.
+    private bool rel756UseSnapshot;
+    private bool rel756LockingObserver;
+
     private Rel756RetryState Rel756Read(Rel756Scene scene)
     {
         using var db = Open(scene.Tenant);
-        return db.QuerySingle<Rel756RetryState>("""
+        db.Open();
+        using var tx = rel756UseSnapshot ? db.BeginTransaction(IsolationLevel.Snapshot) : null;
+        var row = db.QuerySingle<Rel756RetryState>("""
             SELECT p.Status,p.ReasonCode,p.TechnicalRetryCount,
                 p.LastAttemptAtUtc,p.NextAttemptAtUtc,p.StateChangedAtUtc,
                 SYSUTCDATETIME() ObservedUtc,
@@ -82,7 +90,9 @@ public sealed partial class App01e2CrossCommandRaceTests
                         AND d.Status=N'ACKED') AckAtUtc
             FROM dbo.App02EventProgress p
             WHERE p.TenantId=@Tenant AND p.ReceiptId=@CReceipt
-            """, new { scene.Tenant, scene.CReceipt });
+            """, new { scene.Tenant, scene.CReceipt }, tx);
+        tx?.Commit();
+        return row;
     }
 
     private static DateTime Rel756AssertScheduled(Rel756RetryState row)
@@ -150,7 +160,18 @@ public sealed partial class App01e2CrossCommandRaceTests
         // in-memory hints accidentally satisfying the event-free assertion.
         await using var isolated = new SqlScratchFixture();
         await isolated.InitializeAsync();
-        var test = new App01e2CrossCommandRaceTests(isolated);
+        var test = new App01e2CrossCommandRaceTests(isolated)
+        {
+            rel756LockingObserver = Environment.GetEnvironmentVariable("REL756_LOCKING_OBSERVER") == "1"
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted"
+        };
+        if (!test.rel756LockingObserver)
+        {
+            await test.Rel756EnableSnapshot(isolated, "tenant-a");
+            await test.Rel756EnableSnapshot(isolated, "tenant-b");
+            test.rel756UseSnapshot = true;
+        }
         using var setup = isolated.CreateFactory();
         Rel756Scene a = await test.Rel756SeedAsync("tenant-a", setup);
         Rel756Scene b = await test.Rel756SeedAsync("tenant-b", setup);
@@ -160,13 +181,74 @@ public sealed partial class App01e2CrossCommandRaceTests
         Rel756RetryState scheduledB;
         Rel756RetryState finalA;
         Rel756RetryState finalB;
-        int workerPid;
+        int workerPid = 0;
+        await using var captureA = new Rel75DeadlockCapture(new SqlConnection(
+            new SqlConnectionStringBuilder(isolated.TenantAConnectionString) { Pooling = false, ConnectTimeout = 2 }.ConnectionString),
+            isolated.Nonce, "due_a");
+        await using var captureB = new Rel75DeadlockCapture(new SqlConnection(
+            new SqlConnectionStringBuilder(isolated.TenantBConnectionString) { Pooling = false, ConnectTimeout = 2 }.ConnectionString),
+            isolated.Nonce, "due_b");
+        DateTimeOffset? xeStarted = null;
+        bool snapshotProof = false;
+        var snapshotProofRows = new List<Rel756SnapshotProofRow>();
+        string phase = "xe_start";
+        bool xeSaved = false;
+        Exception? primary = null;
+        async Task CaptureOnce(Exception? failure)
+        {
+            if (xeSaved) return;
+            // Preserve the original outcome time before bounded XE dispatch.
+            DateTimeOffset outcomeUtc = DateTimeOffset.UtcNow;
+            int? pid = workerPid > 0 ? workerPid : null;
+            var receipts = await Task.WhenAll(
+                Rel756CaptureObserver(captureA, a.Tenant, pid, captureB.DatabaseId),
+                Rel756CaptureObserver(captureB, b.Tenant, pid, captureA.DatabaseId));
+            try
+            {
+                string dir = Path.Combine(AppContext.BaseDirectory, "TestResults", "REL75-6A");
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, "observer-xe.json"), JsonSerializer.Serialize(new
+                {
+                    Schema = "REL756_OBSERVER_XE_V1",
+                    SourceHeadSha = Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ?? "LOCAL",
+                    WorkflowSha = Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL",
+                    RunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID") ?? "LOCAL",
+                    RunAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") ?? "LOCAL",
+                    FixtureNonce = isolated.Nonce, WorkerPid = pid, ObserverPid = Environment.ProcessId,
+                    Isolation = test.rel756LockingObserver ? "READ_COMMITTED_CONTROL" : "SNAPSHOT",
+                    SnapshotProof = snapshotProof, SnapshotProofRows = snapshotProofRows,
+                    XeStartedUtc = xeStarted, OutcomeUtc = outcomeUtc, CapturePhase = phase,
+                    Failure = failure?.GetType().Name,
+                    SqlErrorNumber = (failure as SqlException)?.Number,
+                    Receipts = receipts
+                }, new JsonSerializerOptions { WriteIndented = true }));
+                xeSaved = true;
+            }
+            catch when (failure is not null) { /* Preserve the original exception. */ }
+            if (failure is null)
+            {
+                Assert.True(xeSaved);
+                Assert.All(receipts, receipt => Assert.True(receipt.Observation?.Complete == true,
+                    "REL756 observer XE evidence incomplete."));
+                Assert.All(receipts, receipt =>
+                {
+                    Assert.Empty(receipt.Observation!.Graphs);
+                    Assert.Empty(receipt.Observation.OtherOwnedDatabaseGraphs ?? []);
+                });
+            }
+        }
+
         try
         {
+            await captureA.StartAsync(isolated.Nonce, a.Tenant);
+            await captureB.StartAsync(isolated.Nonce, b.Tenant);
+            xeStarted = DateTimeOffset.UtcNow;
+            phase = "snapshot_b";
+            if (test.rel756UseSnapshot)
+                test.Rel756AssertCommittedWhileWriterActive(b, test.Rel756Read(b), snapshotProofRows);
+            phase = "schedule_a";
             Rel756InstallFault(dbA, a.CReceipt);
             Rel756InstallFault(dbB, b.CReceipt);
-            // A: actual rollback and schedule committed while no hosted worker
-            // runs. Its new OS process must rediscover the durable future due.
             using (var scope = setup.Services.CreateScope())
             {
                 var processor = scope.ServiceProvider.GetRequiredService<App02a3ProcessingService>();
@@ -176,38 +258,71 @@ public sealed partial class App01e2CrossCommandRaceTests
             scheduledA = test.Rel756Read(a);
             DateTime dueA = Rel756AssertScheduled(scheduledA);
             dbA.Execute("DROP TRIGGER dbo.REL756_DueFault");
+            phase = "snapshot_a";
+            if (!test.rel756LockingObserver)
+            {
+                test.Rel756AssertCommittedWhileWriterActive(a, scheduledA, snapshotProofRows);
+                snapshotProof = true;
+            }
 
-            // B: let the real worker's startup sweep encounter a SQL rollback
-            // and create its own durable timer hint. No HTTP requests after
-            // this process starts except the harness's read-only health probe.
+            // The real worker creates B's durable schedule and recovers both
+            // without a new HTTP request, manual sweep, retry or fake clock.
+            phase = "worker_start";
             await using (var worker = await App01e4ApiProcess.StartAsync(
                 isolated, ct, app02WorkerEnabled: true))
             {
                 workerPid = worker.Pid;
-                Rel756RetryState beforeDue = test.Rel756Read(a);
-                Assert.True(beforeDue.ObservedUtc < dueA,
-                    "REL756 startup must occur before A's due time to exercise timer rediscovery.");
-                Assert.Equal(dueA, Rel756AssertScheduled(beforeDue));
-                scheduledB = await test.Rel756WaitForScheduleAsync(b, ct);
-                DateTime dueB = Rel756AssertScheduled(scheduledB);
-                Assert.True(dueB > dueA);
-                Assert.True(scheduledB.ObservedUtc < dueB);
-                dbB.Execute("DROP TRIGGER dbo.REL756_DueFault");
+                try
+                {
+                    phase = "worker_schedule";
+                    Rel756RetryState beforeDue = test.Rel756Read(a);
+                    Assert.True(beforeDue.ObservedUtc < dueA,
+                        "REL756 startup must occur before A's due time to exercise timer rediscovery.");
+                    Assert.Equal(dueA, Rel756AssertScheduled(beforeDue));
+                    scheduledB = await test.Rel756WaitForScheduleAsync(b, ct);
+                    DateTime dueB = Rel756AssertScheduled(scheduledB);
+                    Assert.True(dueB > dueA);
+                    Assert.True(scheduledB.ObservedUtc < dueB);
+                    dbB.Execute("DROP TRIGGER dbo.REL756_DueFault");
 
-                // No new intake, manual sweep, business retry, or fake clock.
-                // Both cases must reach committed acceptance + consumer ACK.
-                // Concurrent read-only polling observes each due independently.
-                Task<Rel756RetryState> waitA = test.Rel756WaitForAckAsync(a, dueA, ct);
-                Task<Rel756RetryState> waitB = test.Rel756WaitForAckAsync(b, dueB, ct);
-                await Task.WhenAll(waitA, waitB);
-                finalA = await waitA;
-                finalB = await waitB;
+                    phase = "worker_ack";
+                    Task<Rel756RetryState> waitA = test.Rel756WaitForAckAsync(a, dueA, ct);
+                    Task<Rel756RetryState> waitB = test.Rel756WaitForAckAsync(b, dueB, ct);
+                    await Task.WhenAll(waitA, waitB);
+                    finalA = await waitA;
+                    finalB = await waitB;
+                    phase = "recovered";
+                }
+                catch (Exception ex)
+                {
+                    primary = ex;
+                    throw;
+                }
+                finally
+                {
+                    // Capture while the actual worker is still owned and live.
+                    await CaptureOnce(primary);
+                }
             }
+        }
+        catch (Exception ex)
+        {
+            primary ??= ex;
+            // Proof, scheduling, XE start and worker startup failures must
+            // also retain a receipt. No worker PID is invented.
+            if (!xeSaved)
+                try { await CaptureOnce(primary); } catch { /* Keep original failure. */ }
+            throw;
         }
         finally
         {
-            dbA.Execute("DROP TRIGGER IF EXISTS dbo.REL756_DueFault");
-            dbB.Execute("DROP TRIGGER IF EXISTS dbo.REL756_DueFault");
+            try { dbA.Execute("DROP TRIGGER IF EXISTS dbo.REL756_DueFault"); }
+            catch when (primary is not null) { }
+            finally
+            {
+                try { dbB.Execute("DROP TRIGGER IF EXISTS dbo.REL756_DueFault"); }
+                catch when (primary is not null) { }
+            }
         }
 
         // Reuse the independent SQL queries and the unchanged acked fixture.

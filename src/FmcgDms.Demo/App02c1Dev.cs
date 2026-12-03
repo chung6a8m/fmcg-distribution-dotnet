@@ -668,8 +668,29 @@ internal static class App02c1Dev
                     api = Start(apiStart);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 }
-                await d2Run.Initialize(client, webUrl, lifetime.Token, Restart,
-                    sharedHttpWitness ? () => (api!.Id, viteProcess!.Id) : null);
+                // Initialization sends real B Load commands before browser cases.
+                // A distinct opt-in witness keeps the historical initial/peer scopes intact.
+                {
+                    bool setupDiagnostics = sharedHttpWitness
+                        && Environment.GetEnvironmentVariable("FMCG_D2_LOAD_SETUP_WITNESS") == "1";
+                    await using var setupWitness = setupDiagnostics
+                        ? await D2PeerWitness.TryStart(root, source, run, "app02d2", "setup",
+                            () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
+                    if (setupDiagnostics && (setupWitness is null || !setupWitness.HasBothObservers))
+                        throw new InvalidOperationException("D2 setup witness unavailable.");
+                    d1Run!.D2PeerDiagnostic = setupWitness;
+                    try
+                    {
+                        await d2Run.Initialize(client, webUrl, lifetime.Token, Restart,
+                            sharedHttpWitness ? () => (api!.Id, viteProcess!.Id) : null);
+                    }
+                    finally { d1Run.D2PeerDiagnostic = null; }
+                    if (setupWitness is not null)
+                    {
+                        await setupWitness.DisposeAsync();
+                        setupWitness.RequireSetupInventory();
+                    }
+                }
                 d2Run.ConfigureBrowser(browserStart);
                 browser = Start(browserStart);
                 await d2Run.Serve(browser);

@@ -152,6 +152,8 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
         };
         await using SqlTransaction tx =
             (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        bool traceLoad = kind == "D1_LOAD_MANIFEST";
+        if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("transaction_started");
         try
         {
             if (c2Role is not null)
@@ -223,7 +225,9 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 if (existing.PayloadHashVersion != CommandPayloadHash.Version
                     || !CryptographicOperations.FixedTimeEquals(existing.PayloadHash, hash))
                 {
+                    if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_enter");
                     await tx.RollbackAsync(ct);
+                    if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_returned");
                     return BusinessCommandOutcome.Conflict();
                 }
                 if (existing.Status is "APPLIED" or "REJECTED")
@@ -243,7 +247,9 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                         if (kind == "F06_APPROVE")
                             await RequireAdjustmentWarehouseScope(db, tx, tenant, actor, returnSource, ct);
                     }
+                    if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_enter");
                     await tx.CommitAsync(ct);
+                    if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_returned");
                     return new BusinessCommandOutcome(existing.Status, existing.OutcomeCode,
                         existing.ReasonCode, true, oldSource);
                 }
@@ -270,13 +276,25 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                     Tenant = tenant, Id = commandRowId, result.Status,
                     Outcome = result.OutcomeCode, Reason = result.ReasonCode
                 }, tx, ct));
+            if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_enter");
             await tx.CommitAsync(ct);
+            if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_returned");
             return result;
         }
-        catch
+        catch (Exception ex)
         {
-            try { await tx.RollbackAsync(CancellationToken.None); }
-            catch (InvalidOperationException) { /* Already rolled back by SQL Server. */ }
+            if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("fault", (ex as SqlException)?.Number);
+            try
+            {
+                if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_enter");
+                await tx.RollbackAsync(CancellationToken.None);
+                if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_returned");
+            }
+            catch (InvalidOperationException)
+            {
+                if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_not_confirmed");
+                /* Already rolled back by SQL Server. */
+            }
             throw;
         }
     }

@@ -813,6 +813,8 @@ jobs:
         run: python -B tools/verify_b01d_sql.py --mode core --source "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Fail closed on B01E.1 signed daily close raw evidence
         run: python -B tools/verify_b01e1_sql.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
+      - name: Fail closed on B01E.2 fully mixed and next-day successor raw evidence
+        run: python -B tools/verify_b01e2_sql.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Verify MTP test evidence exists
         shell: pwsh
         run: |
@@ -1240,6 +1242,7 @@ jobs:
         shell: pwsh
         env:
           FMCG_D2_PEER_WITNESS: '1'
+          FMCG_D2_LOAD_SETUP_WITNESS: '1'
         run: ./scripts/Run-App02D2.ps1
       - name: APP-02D.3 Mixed custody and all-manifest return synthetic matrix
         shell: pwsh

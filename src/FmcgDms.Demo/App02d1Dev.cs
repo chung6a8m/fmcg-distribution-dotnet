@@ -273,23 +273,67 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
         if(forged) request.Headers.Add("X-Tenant-Id",s.Tenant=="tenant-a"?"tenant-b":"tenant-a");
         if(payload is not null) request.Content=JsonContent.Create(payload);
         var diagnostic = D2PeerDiagnostic;
+        bool traceSetupLoad = diagnostic?.IsSetup == true && method == HttpMethod.Post && path == D1 + "/load";
+        C3LoadInput? setupLoad = null;
+        D2LoadObservation? before = null;
+        if (traceSetupLoad)
+        {
+            if (role != "warehouse" || credential is not null || forged || payload is not C3LoadInput load)
+                throw new InvalidOperationException("D2 setup Load correlation is out of scope.");
+            setupLoad = load;
+            before = await ReadD2SetupLoad(s, role, load);
+        }
         var ticket = diagnostic?.Begin(s.Tenant, request, client.Timeout);
+        if (setupLoad is not null)
+        {
+            if (ticket?.Route != "D1_LOAD")
+                throw new InvalidOperationException("D2 setup Load correlation is missing.");
+            request.Headers.Add("X-Fmcg-D2-Setup-Load", "1");
+            await RecordD2SetupLoadStart(s, role, setupLoad, ticket, before!);
+        }
         int? diagnosticStatus = null;
+        Guid? sourceId = null;
+        bool appliedResponse = false;
         Exception? diagnosticFailure = null;
+        Reply result;
+        DateTimeOffset sentUtc = DateTimeOffset.UtcNow;
         try
         {
             using var response=await client.SendAsync(request,ct);
             diagnosticStatus = (int)response.StatusCode;
             string body=await response.Content.ReadAsStringAsync(ct);
             var parsed=body.TrimStart().StartsWith('{')||body.TrimStart().StartsWith('[') ? JsonSerializer.Deserialize<JsonElement>(body) : default;
-            var result=new Reply(response.StatusCode,parsed);
-            Guid? sourceId=parsed.ValueKind==JsonValueKind.Object && parsed.TryGetProperty("sourceId",out var value) &&
+            result=new Reply(response.StatusCode,parsed);
+            sourceId=parsed.ValueKind==JsonValueKind.Object && parsed.TryGetProperty("sourceId",out var value) &&
                 value.ValueKind==JsonValueKind.String && value.TryGetGuid(out Guid id) ? id : null;
+            if (setupLoad is not null)
+                appliedResponse = parsed.ValueKind == JsonValueKind.Object &&
+                    parsed.TryGetProperty("status", out var state) && state.ValueKind == JsonValueKind.String && state.GetString() == "APPLIED" &&
+                    parsed.TryGetProperty("outcomeCode", out var outcome) && outcome.ValueKind == JsonValueKind.String && outcome.GetString() == "MANIFEST_LOADED" &&
+                    parsed.TryGetProperty("replayed", out var replay) && replay.ValueKind == JsonValueKind.False;
             lock(http) http.Add(new(s.Tenant,role,method.Method,path,(int)response.StatusCode,result.Reason,sourceId));
-            return result;
         }
-        catch (Exception ex) { diagnosticFailure = ex; throw; }
-        finally { diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct); }
+        catch (Exception ex)
+        {
+            diagnosticFailure = ex;
+            throw;
+        }
+        finally
+        {
+            // Freeze the original client terminal outcome before the SQL oracle.
+            DateTimeOffset terminalUtc = DateTimeOffset.UtcNow;
+            diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct);
+            if (setupLoad is not null)
+            {
+                bool exact = await CaptureD2SetupLoadOutcome(s, role, setupLoad, ticket!, before!,
+                    diagnosticStatus, sourceId, appliedResponse, diagnosticFailure, sentUtc, terminalUtc);
+                // A parsed non-OK response must still reach the original Post
+                // assertion. A transport exception must remain the original.
+                if (diagnosticFailure is null && diagnosticStatus == 200 && !exact)
+                    throw new InvalidOperationException("D2 setup Load SQL evidence incomplete or inconsistent.");
+            }
+        }
+        return result;
     }
 
     private static void Expect<T>(T actual,T expected,string label)

@@ -87,5 +87,34 @@ public sealed class D2PeerHttpTraceTests
         await D2PeerHttpTrace.Observe(ctx, () => { called++; return Task.CompletedTask; },
             _ => throw new IOException());
         Assert.Equal(2, called);
+
+        // Reuse this existing test case so the Full CI .NET inventory stays
+        // unchanged. Transaction phases belong only to the opted-in B Load.
+        ctx.Request.Path = "/api/synthetic/app02d1/load";
+        ctx.Request.Headers[D2PeerHttpTrace.SetupLoadHeader] = "1";
+        var rows = new List<string>();
+        await D2PeerHttpTrace.Observe(ctx, async () =>
+        {
+            D2PeerHttpTrace.MarkLoadTransaction("transaction_started");
+            await Task.Yield();
+            D2PeerHttpTrace.MarkLoadTransaction("commit_enter");
+            D2PeerHttpTrace.MarkLoadTransaction("commit_returned");
+            D2PeerHttpTrace.MarkLoadTransaction("private-stage");
+        }, rows.Add);
+        Assert.Equal(2, rows.Count);
+        using var end = JsonDocument.Parse(rows[1]["D2_PEER_HTTP ".Length..]);
+        Assert.Equal(new[] { "transaction_started", "commit_enter", "commit_returned" },
+            end.RootElement.GetProperty("loadTransaction").EnumerateArray()
+                .Select(s => s.GetProperty("phase").GetString()).ToArray());
+        Assert.DoesNotContain("private-stage", rows[1]);
+        ctx.Request.Headers.Remove(D2PeerHttpTrace.SetupLoadHeader);
+        rows.Clear();
+        await D2PeerHttpTrace.Observe(ctx, () =>
+        {
+            D2PeerHttpTrace.MarkLoadTransaction("transaction_started");
+            return Task.CompletedTask;
+        }, rows.Add);
+        using var ordinary = JsonDocument.Parse(rows[1]["D2_PEER_HTTP ".Length..]);
+        Assert.False(ordinary.RootElement.TryGetProperty("loadTransaction", out _));
     }
 }

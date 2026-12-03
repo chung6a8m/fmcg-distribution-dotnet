@@ -1,6 +1,6 @@
 # DEV-B-SALES-READY-01E — Integrated B-only and Mixed acceptance
 
-Status: **B01E.1 SOURCE_CANDIDATE / CI_NOT_VERIFIED; B01E OPEN**.
+Status: **B01E.1 CLOSED / MAIN_FULL_CI_VERIFIED; B01E.2 SOURCE_CANDIDATE / CI_NOT_VERIFIED; B01E OPEN**.
 
 Base: `649d2c959098fa1d9e032797faa1d237e68991a0`. [B01D exact-main closeout](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/229#issuecomment-7368592704) remains isolated synthetic DEV only. No change to locked business baseline, normal Owner launcher, production admission, operating policy, old B paths, or reliability disposition.
 
@@ -37,3 +37,28 @@ Four exact-source/run/attempt/nonce-bound SQL receipts; independent Python fail-
 
 - F230-01 (P1): initial Full CI run 47042689382 failed xUnit2031 in all four APP-00A build workers; use the predicate overload of Assert.Single without relaxing the assertion.
 - F230-02 (P2): compare original close receipt with same-command replay and closure lookup; independently bind SQL closure, handoff, assignment and due date to HTTP results. Verify raw cash receipt/offer/acceptance and custody/fund ledger cardinality, amount and acceptance lineage. Extend peer digest to the newly exercised APP-05 and D4 accounting tables. No runtime, timeout, retry or predecessor gate changes. Hosted final-HEAD execution and raw evidence inspection remain required.
+
+## B01E.1 exact-main closeout — 2026-12-03
+
+[PR #230 closeout](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/230#issuecomment-7370360386): merged main `1438f83bebd48f71f44727036668a092dac9891f`, [Full APP-00A attempt 1](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/47048944509/attempts/1), 10/10 workflows, 6/6 APP-00A jobs, 724/724 .NET tests; [core raw ZIP](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/47048944509/artifacts/15693200729) SHA-256 a07c1d304948271eec0237f663eb8dbd53d01e430efc1a68d434dc7912a98fb1, 212 entries CRC clean; 4/4 receipts directly checked against frozen facts. Scope only signed isolated B-only/mixed-held. No retrospective operational acceptance.
+
+## B01E.2 — candidate scope and frozen oracle
+
+Base `1438f83bebd48f71f44727036668a092dac9891f`. Reuse E1 setup and original four theories. Add two fully mixed theories (both tenants), guarded test host only; C4 mapping solely in existing isolated B01E test mode. Day-one A opens zero vehicle, C3 loads A3, B load4 on same vehicle; sale B2, cash and D4 reconcile, return A3 + B2, release B3, assign and close original. Day two uses the existing APP-05 successor routes on a new OS verifier process with the same database identity and nonce; a fixture-prepared trip and controlled business clock simulate NextDay. Actual Owner NextDay launcher, browser and persistent admission remain E.3, not claimed by this test. EARLY expiry is deliberately 28 Nov in E2 to keep the original lot eligible on 24 Nov; E1 inputs unchanged. F06 open period, trip and actor/profile/address/payment witnesses are explicit synthetic setup only. No new commercial rules. A delivery uses original confirmed 18,000 VND/EA, seven-day terms, not the B quote; no extra cash receipt for A.
+
+| Checkpoint | MAIN EA/VND | Vehicle EA/VND | Pool allocated EA |
+|---|---:|---:|---:|
+| Day 1 mixed load | 3 / 36000 | 7 / 84000 | 1 |
+| B2 issued | 3 / 36000 | 5 / 60000 | 1 |
+| Original closed | 8 / 96000 | 0 / 0 | 3 |
+| Next-day A3 reloaded | 5 / 60000 | 3 / 36000 | 0 |
+| A3 delivered | 5 / 60000 | 0 / 0 | 0 |
+
+B5/2/3 grant/consume/release preserved, original A right3/0/3, successor right3/3/0; transferred returned EARLY3 exactly, no unheld Reserve in this arm (separate B01B successor regression retained). Two deliveries gross 94000; B AR0, A AR54000; COGS 60000 total; physical 5 EA/60000 + issued 5 EA/60000 = initial 10/120000. Original closure snapshot immutable, current open work 0 from source-bound successor delivery; successor closes independently. Historical B lookup, wrong-trip/cross-tenant/conflict and revoked replay/lookup, recovery and peer digest checks. Raw stage data, source/run/attempt/nonces and independent Python gate require 2/2 receipts; E1 4/4 and all predecessor gates retained. No timeout changes. Windows LocalDB execution, independent final-HEAD review and Full CI/raw review not yet verified. No actual browser/launcher, real provider or production claim. If a candidate fails, investigate without weakening gates.
+
+### PR #231 independent review findings
+
+- F231-01 (P1): initial APP-00A run 47054863457 failed in all four build workers with CS0136 in B01E1DailyCloseTests.cs:418 (local `aRight` shadows the outer right identity). Rename only the JSON row variable; keep all E1 assertions and E2 identities.
+- F231-02 (P2, evidence): E2 successor completion lacked independent SQL closure/second handoff binding, full final location and delivery identity/cost inventory, independent original terms/due date and no-extra-cash proof. Capture those facts, exact successor close replay/lookup, database ownership identities across restart and per-denial digests; require six distinct E1/E2 fixture nonces. Retain all earlier gates, no runtime, policy, isolation, retry or timeout changes. Hosted Full CI and direct raw artifact review on the resulting HEAD remain pending; no merge until both pass.
+
+- F231-03 (P1, runtime): [exact-head review](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/231#issuecomment-7372307382) records both E2 theories failing HTTP 422 at day2-open-a on 133bdd4, attempts 1 and 2; response reason was not retained. Open now reuses the existing pending HELD candidate and fulfillment lock order, plus existing warehouse compatibility and committed-stock readiness; read projection evaluates opening availability for both materialized and pending rights. Open creates only zero physical opening/balance and its durable command outcome, no source, Reserve, lot, ledger or materialization. The two E2 theories require a transferred-only view, zero opening, exact scoped lookup/replay, role/peer/wrong-right/confirmation/conflict/duplicate denials and raw pre/post business effect counts. HTTP errors are captured before status assertions. Materialization remains inside Load. No fixture shortcut, E1 change, business policy/schema/timeout/CI weakening or normal Owner B-write admission. Source candidate only; Full CI and independent raw verification on the new HEAD required, E3 remains separate.

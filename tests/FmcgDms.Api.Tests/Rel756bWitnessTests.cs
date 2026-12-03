@@ -17,6 +17,10 @@ public sealed partial class App01e2CrossCommandRaceTests
         await isolated.InitializeAsync();
         var test = new App01e2CrossCommandRaceTests(isolated);
         const string tenant = "tenant-b";
+        // This existing controlled-rollback witness uses the same due-time
+        // poller. Configure only its own nonce-owned fixture before seeding.
+        await test.Rel756EnableSnapshot(isolated, tenant);
+        test.rel756UseSnapshot = true;
         using var factory = isolated.CreateFactory();
         using var setup = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant);
         using var sales = Client(factory, tenant, SalesActor, "sales");

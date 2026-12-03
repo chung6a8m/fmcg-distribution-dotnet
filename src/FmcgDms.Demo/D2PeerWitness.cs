@@ -14,6 +14,9 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     private string phase = "initial";
     private readonly AsyncLocal<string?> parentId = new();
 
+    internal bool IsSetup => direction == "setup";
+    internal bool HasBothObservers => observers.Length == 2 && observers.All(x => x is not null);
+
     internal static bool Enabled => DevSqlObserver.Hosted &&
         Environment.GetEnvironmentVariable("FMCG_D2_PEER_WITNESS") == "1";
 
@@ -146,6 +149,110 @@ internal sealed class D2PeerWitness : IAsyncDisposable
             !(DevSqlObserverProtocol.IsD2RollbackPhase(phase) && milestone is ("phase-start" or "phase-end"))) return;
         Write($"d2-peer-{direction}-{phase}-{milestone}.json", new { schema = "D2_PEER_PHASE_V1",
             source, runId, direction, casePhase = phase, milestone, utc = DateTimeOffset.UtcNow });
+    }
+
+    // Called only after successful initialization and observer disposal.
+    // A missing witness is not allowed to certify a successful scenario.
+    internal void RequireSetupInventory()
+    {
+        if (!IsSetup || !HasBothObservers) throw new InvalidOperationException("D2 setup observer inventory incomplete.");
+        var starts = Directory.GetFiles(output, "d2-setup-load-*-start.json");
+        var ends = Directory.GetFiles(output, "d2-setup-load-*-outcome.json");
+        var expected = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var path in Directory.GetFiles(output, "d2-peer-setup-*-start.json"))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var row = doc.RootElement;
+            if (row.GetProperty("route").GetString() == "D1_LOAD")
+            {
+                string id = row.GetProperty("id").GetString()!;
+                if (!expected.Add(id)) throw new InvalidOperationException("Duplicate setup Load correlation.");
+            }
+        }
+        // D2 Initialize seeds one upgrade and six browser scenes per tenant.
+        // Each of those fourteen scenes has the original B10/B20 Load pair.
+        if (expected.Count != 28 || starts.Length != expected.Count || ends.Length != expected.Count)
+            throw new InvalidOperationException("D2 setup Load receipt inventory incomplete.");
+        var tenants = new HashSet<string>(StringComparer.Ordinal);
+        var intervals = new List<(string Tenant, DateTimeOffset Sent, DateTimeOffset Terminal)>();
+        var commandKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string id in expected)
+        {
+            using var start = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-setup-load-{id}-start.json")));
+            using var end = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-setup-load-{id}-outcome.json")));
+            using var client = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-peer-setup-{id}-end.json")));
+            var s = start.RootElement; var e = end.RootElement; var c = client.RootElement;
+            string tenant = s.GetProperty("tenant").GetString()!;
+            tenants.Add(tenant);
+            var sent = e.GetProperty("sentUtc").GetDateTimeOffset();
+            var terminal = e.GetProperty("terminalUtc").GetDateTimeOffset();
+            intervals.Add((tenant, sent, terminal));
+            string commandKey = tenant + "/" + s.GetProperty("producer").GetString() + "/" + s.GetProperty("commandId").GetString();
+            if (!commandKeys.Add(commandKey) || terminal < sent ||
+                s.GetProperty("before").GetProperty("endedUtc").GetDateTimeOffset() > sent ||
+                e.GetProperty("after").GetProperty("startedUtc").GetDateTimeOffset() < terminal ||
+                s.GetProperty("producer").GetString() != e.GetProperty("producer").GetString() ||
+                s.GetProperty("sourceNumber").GetString() != e.GetProperty("sourceNumber").GetString() ||
+                c.GetProperty("source").GetString() != source || c.GetProperty("runId").GetString() != runId)
+                throw new InvalidOperationException("D2 setup Load source/time identity mismatch.");
+            if (s.GetProperty("correlationId").GetString() != id || e.GetProperty("correlationId").GetString() != id ||
+                c.GetProperty("id").GetString() != id || c.GetProperty("route").GetString() != "D1_LOAD" ||
+                e.GetProperty("tenant").GetString() != tenant || c.GetProperty("tenant").GetString() != tenant ||
+                s.GetProperty("source").GetString() != source || e.GetProperty("source").GetString() != source ||
+                s.GetProperty("runId").GetString() != runId || e.GetProperty("runId").GetString() != runId ||
+                s.GetProperty("commandId").GetString() != e.GetProperty("commandId").GetString() ||
+                e.GetProperty("exactResponse").GetBoolean() != true || c.GetProperty("status").GetInt32() != 200)
+                throw new InvalidOperationException("D2 setup Load correlation mismatch.");
+        }
+        if (!tenants.SetEquals(new[] { "tenant-a", "tenant-b" }))
+            throw new InvalidOperationException("D2 setup Load tenant inventory incomplete.");
+        foreach (string tenant in tenants)
+        {
+            using var startup = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-peer-setup-{tenant}-observer.json")));
+            using var cleanup = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-peer-setup-{tenant}-cleanup.json")));
+            if (intervals.Count(x => x.Tenant == tenant) != 14 ||
+                startup.RootElement.GetProperty("source").GetString() != source ||
+                startup.RootElement.GetProperty("runId").GetString() != runId ||
+                startup.RootElement.GetProperty("tenant").GetString() != tenant ||
+                cleanup.RootElement.GetProperty("source").GetString() != source ||
+                cleanup.RootElement.GetProperty("runId").GetString() != runId ||
+                cleanup.RootElement.GetProperty("tenant").GetString() != tenant ||
+                startup.RootElement.GetProperty("status").GetString() != "ready" ||
+                cleanup.RootElement.GetProperty("cleanup").GetString() == "unconfirmed" ||
+                cleanup.RootElement.GetProperty("exitCode").GetInt32() != 0)
+                throw new InvalidOperationException("D2 setup SQL observer incomplete.");
+            bool usable = false, ended = false, started = false;
+            var sampleTimes = new List<DateTimeOffset>();
+            foreach (string line in File.ReadLines(Path.Combine(output, $"d2-peer-setup-{tenant}-sql.ndjson")))
+            {
+                using var row = JsonDocument.Parse(line);
+                var v = row.RootElement;
+                string? kind = v.GetProperty("event").GetString();
+                if (kind == "start")
+                    started = v.GetProperty("source").GetString() == source &&
+                        v.GetProperty("runId").GetString() == runId &&
+                        v.GetProperty("tenant").GetString() == tenant;
+                if (kind == "sample")
+                {
+                    if (v.GetProperty("truncated").GetBoolean()) throw new InvalidOperationException("D2 setup SQL sample truncated.");
+                    usable = true;
+                    sampleTimes.Add(v.GetProperty("utc").GetDateTimeOffset());
+                }
+                if (kind is "sampleUnavailable" or "unavailable")
+                    throw new InvalidOperationException("D2 setup SQL sample unavailable.");
+                if (kind == "stop")
+                    ended = v.GetProperty("reason").GetString() == "parentEnded" &&
+                        v.GetProperty("finalSampleStatus").GetString() == "usable";
+            }
+            if (!started || !usable || !ended ||
+                intervals.Where(x => x.Tenant == tenant).Any(x =>
+                    !sampleTimes.Any(t => t <= x.Sent) || !sampleTimes.Any(t => t >= x.Terminal)))
+                throw new InvalidOperationException("D2 setup SQL sample inventory incomplete.");
+        }
+        Write("d2-setup-inventory.json", new { schema = "D2_SETUP_INVENTORY_V1", source, runId,
+            loadCount = expected.Count, correlations = expected.Order().ToArray(), tenants = tenants.Order().ToArray() });
+        if (!File.Exists(Path.Combine(output, "d2-setup-inventory.json")))
+            throw new InvalidOperationException("D2 setup inventory receipt missing.");
     }
 
     public async ValueTask DisposeAsync()
