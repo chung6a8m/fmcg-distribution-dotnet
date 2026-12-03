@@ -279,13 +279,36 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(expectedStatus, closed.GetProperty("status").GetString());
             Assert.False(closed.GetProperty("canClose").GetBoolean());
             await Get(ops, tripUrl + "/closure", "closure");
-            await Get(owner, "/api/synthetic/app03/owner-overview", "owner-report");
+            var overview = await Get(owner, "/api/synthetic/app03/owner-overview", "owner-report");
+            Assert.Equal(tenant, overview.GetProperty("tenantId").GetString());
+            CheckMetric("ar-b", "VND", delivery, "relatedId", 0m);
+            CheckMetric("cogs", "VND", delivery, "relatedId", 24000m);
+            CheckMetric("b-quota", "EA", right, "id", 0m);
+            CheckMetric("trip-qty", "EA", trip, "id", 0m);
+            CheckMetric("trip-value", "VND", trip, "id", 0m);
+            CheckMetric("custody", "VND", trip, "relatedId", 0m);
+            CheckMetric("fund", "VND", trip, "relatedId", 40000m);
+
+            void CheckMetric(string metric, string unit, Guid id, string fieldName, decimal expected)
+            {
+                var bucket = Assert.Single(overview.GetProperty("metrics").EnumerateArray().Where(x =>
+                    x.GetProperty("metric").GetString() == metric && x.GetProperty("unit").GetString() == unit));
+                var matches = bucket.GetProperty("sources").EnumerateArray().Where(x =>
+                    x.TryGetProperty(fieldName, out var field) && field.ValueKind == JsonValueKind.String &&
+                    field.TryGetGuid(out var value) && value == id).ToArray();
+                Assert.NotEmpty(matches);
+                Assert.All(matches, x => Assert.Equal(JsonValueKind.String, x.GetProperty("value").ValueKind));
+                Assert.Equal(expected, matches.Sum(x => decimal.Parse(x.GetProperty("value").GetString()!,
+                    System.Globalization.CultureInfo.InvariantCulture)));
+            }
 
             // Independent literal SQL checks, distinct from API projections.
             foreach (var (name, query) in new[]
             {
                 ("balances", "SELECT StockLocationId,OnHandBaseQuantity,OnHandCostAmount FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant AND SkuId=@Sku AND StockLocationId IN (@Warehouse,@Vehicle)"),
                 ("right", "SELECT * FROM dbo.StockRight WHERE TenantId=@Tenant AND Id=@Right"),
+                ("pool", "SELECT OnHandBaseQuantity,AllocatedBaseQuantity FROM dbo.StockPool WHERE TenantId=@Tenant AND StockLocationId=@Warehouse AND SkuId=@Sku"),
+                ("aRights", "SELECT Id,GrantedBaseQuantity,ConsumedBaseQuantity,ReleasedBaseQuantity,Status FROM dbo.StockRight WHERE TenantId=@Tenant AND SkuId=@Sku AND TripId=@Trip AND RightKind='A'"),
                 ("release", "SELECT * FROM dbo.D3BQuotaRelease WHERE TenantId=@Tenant AND StockRightId=@Right"),
                 ("return", "SELECT * FROM dbo.D3TripUnloadLine WHERE TenantId=@Tenant AND StockRightId=@Right"),
                 ("lotReturn", "SELECT u.Quantity,l.Code FROM dbo.App03LotUnload u JOIN dbo.F03Lot l ON l.TenantId=u.TenantId AND l.Id=u.LotId WHERE u.TenantId=@Tenant AND u.ManifestLineId=@Manifest"),
@@ -308,6 +331,21 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(96000m, main.GetProperty("OnHandCostAmount").GetDecimal());
             Assert.Equal(0m, veh.GetProperty("OnHandBaseQuantity").GetDecimal());
             Assert.Equal(0m, veh.GetProperty("OnHandCostAmount").GetDecimal());
+            var pool = Assert.Single(raw["pool"].EnumerateArray());
+            Assert.Equal(8m, pool.GetProperty("OnHandBaseQuantity").GetDecimal());
+            Assert.Equal(mixed ? 3m : 0m, pool.GetProperty("AllocatedBaseQuantity").GetDecimal());
+            var bRight = Assert.Single(raw["right"].EnumerateArray());
+            Assert.Equal(5m, bRight.GetProperty("GrantedBaseQuantity").GetDecimal());
+            Assert.Equal(2m, bRight.GetProperty("ConsumedBaseQuantity").GetDecimal());
+            Assert.Equal(3m, bRight.GetProperty("ReleasedBaseQuantity").GetDecimal());
+            if (mixed)
+            {
+                var aRight = Assert.Single(raw["aRights"].EnumerateArray());
+                Assert.Equal(3m, aRight.GetProperty("GrantedBaseQuantity").GetDecimal());
+                Assert.Equal(0m, aRight.GetProperty("ConsumedBaseQuantity").GetDecimal());
+                Assert.Equal(0m, aRight.GetProperty("ReleasedBaseQuantity").GetDecimal());
+            }
+            else Assert.Empty(raw["aRights"].EnumerateArray());
             var released = Assert.Single(raw["release"].EnumerateArray());
             Assert.Equal(3m, released.GetProperty("ReleasedBaseQuantity").GetDecimal());
             Assert.Equal(1m, released.GetProperty("NeverLoadedBaseQuantity").GetDecimal());
