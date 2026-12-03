@@ -65,7 +65,7 @@ try{
     if(method==='POST'){
       // Compare business scope fields without substituting generated command identities.
       for(const key of ['tripId','customerId','selectionId','shipToSnapshotId','proposalId','proposalCommandId',
-        'offerId','rightId','destinationTripId','confirmSourceId','bindingId','originRightId','expectedRevision',
+        'offerId','rightId','destinationTripId','confirmSourceId','bindingId','originalRightId','expectedRevision',
         'manifestLineId','tripManifestLineId','shipToVersion','receivedCashAmount','verificationEvidenceRef','baseQuantity',
         'amount','counted','currency','outletId','confirmed','quantity','countedAmount','offeredAmount']){
         if(Object.hasOwn(input,key)){
@@ -188,9 +188,16 @@ try{
     }else{
       const form=row.getByRole('form',{name:'Chuyển HELD'})
       await select('Phần đã xếp',input.bindingId,form)
-      await select('Quyền giữ gốc',input.originRightId,form)
+      // SuccessorInput.OriginalRightId and ASuccessorForm both use
+      // originalRightId. A missing value is a harness contract failure,
+      // not a reason to wait for a non-existent "undefined" option.
+      assert.match(input.originalRightId,/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i)
+      assert.notEqual(input.originalRightId,'00000000-0000-0000-0000-000000000000')
+      await select('Quyền giữ gốc',input.originalRightId,form)
       await fill('Lượng chuyển HELD (EA)',input.quantity,form)
       await observed(()=>click('Chuyển HELD',form))
+      assert.equal(record.request.originalRightId,input.originalRightId)
+      assert.equal(record.response.request.originalRightId,input.originalRightId)
     }
   }else if(stage==='day2-open-a'||stage==='day2-load-a'){
     await goto('/work/load?trip='+input.tripId)
@@ -211,6 +218,7 @@ try{
     await page.getByRole('heading',{name:'Tổng quan Chủ NPP',exact:true}).waitFor()
     assert.equal(record.response.tenantId,step.tenant)
   }else throw Error('Unrecognized fixed step')
+  assert.deepEqual(record.transport,{requests:1,responses:[200],failedRequests:0},'exactly one original stage HTTP exchange')
   record.completed=true
   record.disposition='UI_HTTP_OBSERVED'
 }catch(error){
