@@ -2,7 +2,6 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { Button, Field } from '../ui/controls'
 import { forgetPending, pendingJson, rememberPending, requestSalesApi, type Identity } from '../sales/customer-api'
 
-const api = '/api/synthetic/app03/commercial-a'
 type Quote = { skuId: string; unitPrice: string; taxRate: string }
 type ProposalInput = {
   commandId: string; customerId: string; expectedVersion: number; effectiveFromUtc: string
@@ -53,10 +52,13 @@ function status(p: Proposal, now: string, proposals: Proposal[]) {
     return 'Đã có phiên bản mới hơn'
   return at >= until ? 'Hết hiệu lực' : 'Đang hiệu lực'
 }
-export function CommercialWorkspace({ token, identity, offline, maker, checker }: {
-  token: string; identity: Identity; offline: boolean; maker: boolean; checker: boolean
+export function CommercialWorkspace({ token, identity, offline, maker, checker, lane = 'a' }: {
+  token: string; identity: Identity; offline: boolean; maker: boolean; checker: boolean; lane?: 'a' | 'b'
 }) {
-  const key = 'app03.commercial-a.pending.' + JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])
+  const api = '/api/synthetic/app03/commercial-' + lane
+  const isB = lane === 'b'
+  const title = isB ? 'Giá bán B — thu đủ tiền' : 'Giá và điều khoản A'
+  const key = 'app03.commercial-' + lane + '.pending.' + JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])
   const prefix = useId()
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [form, setForm] = useState(newForm)
@@ -76,9 +78,9 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
       if (!Array.isArray(data.customers) || !Array.isArray(data.skus) || !Array.isArray(data.proposals))
         throw new Error('Invalid catalog')
       if (alive) setCatalog(data)
-    }).catch(() => { if (alive) setNotice('Không tải được cấu hình A. Kiểm tra phiên và kết nối.') })
+    }).catch(() => { if (alive) setNotice('Không tải được cấu hình ' + lane.toUpperCase() + '. Kiểm tra phiên và kết nối.') })
     return () => { alive = false }
-  }, [token, offline, reload])
+  }, [api, token, offline, reload])
 
   const currentCustomer = catalog?.customers.find(c => c.id === form.customerId)
   const proposal = catalog?.proposals.find(p => p.id === selected)
@@ -109,7 +111,7 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
       forgetPending(key, p.commandId); setPending(null)
       setNotice(applied ? (p.path === '/propose' ? 'Đã lưu đề xuất; chưa có hiệu lực thương mại.'
         : 'Đã duyệt và ghi phiên bản chính sách.') + ' Mã nguồn: ' + result.id
-        : messages[result.code] + ' (' + result.code + ')')
+        : (isB ? messages[result.code].replace('cấu hình A', 'cấu hình B').replace('điều kiện A', 'điều kiện B') : messages[result.code]) + ' (' + result.code + ')')
       if (applied && p.path === '/propose') setForm(newForm())
       setApproveConfirmed(false); setReload(n => n + 1)
     } catch { setNotice('Chưa rõ kết quả. Tra cứu hoặc gửi lại nguyên yêu cầu, không tạo mã mới.') }
@@ -134,6 +136,12 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
     if (!validUtcInstant(form.effectiveFromUtc) || !validUtcInstant(form.effectiveUntilUtc)) {
       setNotice('Nhập thời điểm UTC hợp lệ theo YYYY-MM-DDTHH:mm:ssZ (tối đa 7 chữ số phần giây).'); return
     }
+    if (isB && (form.taxMode !== 'EXCLUSIVE' || !/^0+$/.test(form.orderDiscount)
+      || days !== 0 || !/^0+(?:\.0{1,4})?$/.test(form.creditCap)
+      || form.quotes.some(q => !/^\d+(?:\.0{1,4})?$/.test(q.unitPrice) || Number(q.unitPrice) <= 0
+        || !/^0+(?:\.0{1,6})?$/.test(q.taxRate)))) {
+      setNotice('B chỉ nhận giá VND nguyên dương, EXCLUSIVE, thuế, chiết khấu, ngày thanh toán và tín dụng bằng 0.'); return
+    }
     submit('/propose', { ...form, termsDays: days, expectedVersion: currentCustomer.version })
   }
   function customerName(id: string) {
@@ -145,10 +153,11 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
     return k ? k.code + ' — ' + k.name + ' / ' + k.baseUom : id
   }
 
-  return <section className="panel-content" aria-label="Giá và điều khoản A">
-    <h2>Giá và điều khoản A</h2>
-    <p>Chỉ cấu hình cho SKU đã chuẩn bị tồn bán A và khách hàng thuộc phạm vi 01B.
-      Giá VND theo đơn vị cơ sở; hạn mức là trần giá trị một đơn A, không phải hạn mức công nợ.</p>
+  return <section className="panel-content" aria-label={title}>
+    <h2>{title}</h2>
+    {isB ? <p>Phạm vi B01C: SKU có lô, EA nguyên, giá VND nguyên dương. Thu đủ tiền, không thuế, chiết khấu hay tín dụng.
+      Duyệt giá không mở quyền bán B hoặc cấp quota.</p> : <p>Chỉ cấu hình cho SKU đã chuẩn bị tồn bán A và khách hàng thuộc phạm vi 01B.
+      Giá VND theo đơn vị cơ sở; hạn mức là trần giá trị một đơn A, không phải hạn mức công nợ.</p>}
     <div className="button-row">
       <Button disabled={offline || busy} onClick={() => setReload(n => n + 1)}>Tải lại</Button>
       {catalog && !offline && <span>Thời điểm nghiệp vụ UTC: {catalog.asOf}</span>}
@@ -166,7 +175,7 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
       {maker && <form onSubmit={event => { event.preventDefault(); propose() }}>
         <h3>Lập đề xuất thương mại</h3>
         {!catalog.customers.length && <p>Chưa có khách hàng đủ điều kiện.</p>}
-        {!catalog.skus.length && <p>Chưa có SKU A_STOCK_READY.</p>}
+        {!catalog.skus.length && <p>{isB ? 'Chưa có SKU đủ điều kiện B01C.' : 'Chưa có SKU A_STOCK_READY.'}</p>}
         <fieldset disabled={disabled}>
           <div className="field">
             <label htmlFor={prefix + '-customer'}>Khách hàng</label>
@@ -185,14 +194,14 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
             <label htmlFor={prefix + '-tax'}>Chế độ thuế</label>
             <select id={prefix + '-tax'} required value={form.taxMode} onChange={e => change('taxMode', e.currentTarget.value)}>
               <option value="">Chọn chế độ</option><option value="EXCLUSIVE">Chưa gồm thuế</option>
-              <option value="INCLUSIVE">Đã gồm thuế</option>
+              {!isB && <option value="INCLUSIVE">Đã gồm thuế</option>}
             </select>
           </div>
           <Field label="Chiết khấu cố định toàn đơn (VND)" required inputMode="numeric"
             value={form.orderDiscount} onChange={e => change('orderDiscount', e.currentTarget.value)} />
-          <Field label="Số ngày thanh toán (0–365)" required inputMode="numeric"
+          <Field label={isB ? "Số ngày thanh toán B (phải 0)" : "Số ngày thanh toán (0–365)"} required inputMode="numeric"
             value={form.termsDays} onChange={e => change('termsDays', e.currentTarget.value)} />
-          <Field label="Trần giá trị một đơn A (VND)" required inputMode="decimal"
+          <Field label={isB ? "Tín dụng B (VND, phải 0)" : "Trần giá trị một đơn A (VND)"} required inputMode="decimal"
             value={form.creditCap} onChange={e => change('creditCap', e.currentTarget.value)} />
           <h4>Giá theo SKU (đầy đủ tập SKU của phiên bản)</h4>
           {form.quotes.map((q, i) => <div key={i} className="panel-content">
@@ -236,7 +245,7 @@ export function CommercialWorkspace({ token, identity, offline, maker, checker }
           <dt>Thuế</dt><dd>{proposal.input.taxMode}</dd>
           <dt>Chiết khấu toàn đơn (VND)</dt><dd>{proposal.input.orderDiscount}</dd>
           <dt>Điều khoản thanh toán</dt><dd>{proposal.input.termsDays} ngày</dd>
-          <dt>Trần giá trị đơn A (VND)</dt><dd>{proposal.input.creditCap}</dd>
+          <dt>{isB ? "Tín dụng B (VND)" : "Trần giá trị đơn A (VND)"}</dt><dd>{proposal.input.creditCap}</dd>
           <dt>Hash nội dung</dt><dd style={{ overflowWrap: 'anywhere' }}>{proposal.hash}</dd>
           <dt>Plan ID</dt><dd>{proposal.planId ?? 'Chưa có'}</dd>
         </dl>

@@ -72,6 +72,7 @@ internal static class App03WorkspaceRoutes
                 GoodsReceipt = connections.UsesApp03BusinessDay && orders?.Warehouse == true,
                 CommercialMaker = connections.UsesApp03BusinessDay && orders?.Sales == true,
                 CommercialChecker = commercialChecker is not null,
+                CommercialB = connections.UsesB01CCommercial,
                 FieldB = field,
                 HandoffRoles = handoff?.Roles ?? [],
                 AdvanceRole = advance?.Role,

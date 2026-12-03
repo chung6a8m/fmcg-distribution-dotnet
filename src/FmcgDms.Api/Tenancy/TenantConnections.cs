@@ -32,6 +32,11 @@ public sealed class TenantConnections(IConfiguration config, IHostEnvironment ho
     internal bool UsesApp05CloseReadiness { get; } = config["App03:Profile"] is App03A1Profile.CloseReadinessName or App03A1Profile.TripClosureName or App03A1Profile.SuccessorName;
     internal bool UsesApp05TripClosure { get; } = config["App03:Profile"] is App03A1Profile.TripClosureName or App03A1Profile.SuccessorName;
     internal bool UsesApp05Successor { get; } = config["App03:Profile"] == App03A1Profile.SuccessorName;
+
+    // Commercial setup only. APP-05 successor tables are not consulted.
+    // All admitted APP-03 settlement profiles have the owned C1/C2/F03/F04/F07 schemas.
+    internal bool UsesB01CCommercial => UsesApp03BusinessDay && UsesApp03Field && UsesApp03Settlement
+        && UsesDevF03 && UsesDevF04 && UsesDevF07;
     internal bool UsesDevF07 { get; } = (host.IsDevelopment() || host.IsEnvironment("IntegrationTest"))
         && config.GetValue<bool>("DevF07:Enabled");
     internal bool UsesDevF08 { get; } = (host.IsDevelopment() || host.IsEnvironment("IntegrationTest"))

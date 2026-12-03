@@ -18,14 +18,15 @@ public sealed partial class App01a2CommandService
     }
 
     private static async Task<F04Plan?> ApprovedPricePlan(SqlConnection db, SqlTransaction tx, string tenant,
-        string actor, Guid customerId, DateTime now, CancellationToken ct)
+        string actor, Guid customerId, DateTime now, CancellationToken ct, bool bCommercial = false)
     {
         var plan = await db.QuerySingleOrDefaultAsync<F04Plan>(Sql("""
             SELECT TOP(1) Id,Version,TaxMode,OrderDiscount,EffectiveUntilUtc,Maker,Checker,ApprovedAtUtc,EvidenceRef
             FROM dbo.F04PricePlan WITH (HOLDLOCK)
             WHERE TenantId=@Tenant AND CustomerId=@CustomerId AND EffectiveFromUtc<=@Now
+                AND ((@B=1 AND EvidenceRef LIKE 'DEV-B-SALES-READY-01C:%') OR (@B=0 AND EvidenceRef NOT LIKE 'DEV-B-SALES-READY-01C:%'))
             ORDER BY Version DESC
-            """, C2ClockParameters(new { Tenant = tenant, CustomerId = customerId }, now), tx, ct));
+            """, C2ClockParameters(new { Tenant = tenant, CustomerId = customerId, B = bCommercial }, now), tx, ct));
         return plan is not null && now < plan.EffectiveUntilUtc && plan.ApprovedAtUtc <= now
             && !string.IsNullOrWhiteSpace(plan.Maker) && !string.IsNullOrWhiteSpace(plan.Checker)
             && !string.IsNullOrWhiteSpace(plan.EvidenceRef)

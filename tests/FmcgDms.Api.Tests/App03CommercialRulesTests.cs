@@ -11,6 +11,31 @@ public sealed class App03CommercialRulesTests
         [new(Guid.NewGuid(), "12345.6789", "0.08")], true);
 
     [Fact]
+    public void B_cash_only_requires_explicit_zero_terms_and_positive_whole_Vnd()
+    {
+        var input = Valid() with { Quotes = [new(Guid.NewGuid(), "20000", "0")] };
+        Assert.NotNull(App03CommercialRules.ParseB(input));
+        Assert.Null(App03CommercialRules.ParseB(input with { TermsDays = 1 }));
+        Assert.Null(App03CommercialRules.ParseB(input with { TermsDays = null }));
+        Assert.Null(App03CommercialRules.ParseB(input with { CreditCap = "1" }));
+        Assert.Null(App03CommercialRules.ParseB(input with { CreditCap = null }));
+        Assert.Null(App03CommercialRules.ParseB(input with { OrderDiscount = "1" }));
+        Assert.Null(App03CommercialRules.ParseB(input with { TaxMode = "INCLUSIVE" }));
+    }
+
+    [Theory]
+    [InlineData("0", "0")]
+    [InlineData("1.01", "0")]
+    [InlineData("20000", "0.01")]
+    [InlineData("-1", "0")]
+    [InlineData("20000", null)]
+    public void B_rejects_unsupported_cash_price(string price, string? rate)
+    {
+        var input = Valid() with { Quotes = [new(Guid.NewGuid(), price, rate)] };
+        Assert.Null(App03CommercialRules.ParseB(input));
+    }
+
+    [Fact]
     public void Explicit_zero_and_exact_decimal_are_valid_but_missing_is_not_zero()
     {
         var input = Valid();
