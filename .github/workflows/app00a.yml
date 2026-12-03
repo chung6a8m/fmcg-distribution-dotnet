@@ -1065,6 +1065,20 @@ jobs:
       - name: Install Playwright Chromium
         working-directory: web
         run: npx playwright install chromium
+      - name: Build existing Field workspace for isolated B01D Chromium
+        working-directory: web
+        run: npm run build
+      - name: B01D isolated lot sale Chromium, lost ACK, restart and SQL
+        shell: pwsh
+        env:
+          B01D_BROWSER_VERIFY: '1'
+          APP02A4_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          dotnet test --project tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 4 -- --filter-method 'FmcgDms.Api.Tests.B01BCommandJourneyTests.B01D_signed_lot_sale_atomic_posting_and_recovery' --report-trx
+          if ($LASTEXITCODE -ne 0) { throw 'B01D browser/SQL tests failed.' }
+          $receipts = @(Get-ChildItem web/test-results/b01d -Filter receipt.json -Recurse -File)
+          $junit = @(Get-ChildItem web/test-results/b01d -Filter junit.xml -Recurse -File)
+          if ($receipts.Count -ne 4 -or $junit.Count -ne 4) { throw 'Missing distinct B01D browser artifacts.' }
       - name: Verify APP-03 read diagnostics boundaries
         run: node --test web/tests/app03-read-http.test.mjs web/tests/app03-read-reporter.test.mjs web/tests/app03-resume-proxy.test.mjs
       - name: Verify APP-03 real Vite diagnostic transport and launcher boundary
@@ -1124,6 +1138,7 @@ jobs:
           name: app00b-playwright-evidence-app03
           path: |
             web/test-results-app02c5/
+            web/test-results/b01d/
             TestResults/app03-1a/
             TestResults/app03-2/
             TestResults/app03-3/

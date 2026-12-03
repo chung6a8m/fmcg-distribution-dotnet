@@ -5,11 +5,14 @@ using FmcgDms.Api.Authentication;
 using FmcgDms.Api.Persistence;
 using FmcgDms.Api.Tenancy;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.FileProviders;
 
 // Test executable ONLY. The production/DEV API Program does not reference
 // this assembly or map these three verifier routes. No launcher, seed,
 // migration, reset, arbitrary URL/connection string or production identity.
-if (!OperatingSystem.IsWindows() || args.Length != 2 ||
+bool b01d = args.Length == 3 && args[2] == "b01d";
+bool browser = b01d && Environment.GetEnvironmentVariable("B01D_VERIFIER_BROWSER") == "1";
+if (!OperatingSystem.IsWindows() || (args.Length != 2 && !b01d) ||
     !Guid.TryParseExact(args[0], "N", out Guid run) || run.ToString("N") != args[0] ||
     !int.TryParse(args[1], out int port) || port is < 1024 or > 65535 ||
     Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") != "IntegrationTest" ||
@@ -45,6 +48,7 @@ var settings = new Dictionary<string, string?>
     ["App03:DayBootstrap"] = App03A1Profile.DayBootstrapVersion,
     ["App03:Workspace"] = "true",
     ["App03:B01BVerifier"] = "true",
+    ["App03:B01DVerifier"] = b01d ? "true" : "false",
     ["App02D4:Profile"] = "D4-v0.1",
     ["App02D4:Nonce"] = nonce,
     ["App02D4:PartnerKey"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)),
@@ -69,6 +73,12 @@ SyntheticAuth.Configure(builder);
 builder.Services.AddSingleton<TenantConnections>();
 builder.Services.AddScoped<App01a2CommandService>();
 builder.Services.AddScoped<App01dCashierUnloadService>();
+if (b01d)
+{
+    builder.Services.AddScoped<App01c2BPostingService>();
+    builder.Services.AddScoped<App02c1Service>();
+    builder.Services.AddSingleton<App02d4Runtime>();
+}
 
 var app = builder.Build();
 var connections = app.Services.GetRequiredService<TenantConnections>();
@@ -100,11 +110,35 @@ app.Use(async (context, next) =>
         context.Response.StatusCode = 403;
     }
 });
+if (browser)
+{
+    // Only serve the fixed, built application in the nonce-owned, loopback
+    // test host; no configurable directory and no API catch-all fallback.
+    string? root = AppContext.BaseDirectory;
+    while (root is not null && !File.Exists(Path.Combine(root, "FmcgDms.slnx")))
+        root = Directory.GetParent(root)?.FullName;
+    if (root is null) throw new InvalidOperationException("Cannot locate solution root.");
+    string dist = Path.Combine(root, "web", "dist");
+    string index = Path.Combine(dist, "index.html");
+    if (!File.Exists(index)) throw new InvalidOperationException("B01D browser requires the built web app.");
+    app.UseStaticFiles(new StaticFileOptions { FileProvider = new PhysicalFileProvider(dist) });
+    app.MapGet("/work/b-sale", () => Results.File(index, "text/html"));
+}
 app.UseAuthentication();
 app.UseAuthorization();
-app.MapGet("/health/live", () => Results.Ok(new { scope = "B01B_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId }));
+app.MapGet("/health/live", () => b01d
+    ? Results.Ok(new { status = "live", scope = "APP-00A", businessWrites = false,
+        workspaceProfile = App03A1Profile.SuccessorName, verifierScope = "B01D_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId })
+    : Results.Ok(new { scope = "B01B_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId }));
+if (b01d)
+{
+    App02d2Routes.Map(app);
+    App02c1Routes.Map(app, visits: true);
+    if (browser) App03WorkspaceRoutes.Map(app, clock, field: true, settlement: true, finance: true);
+}
 // Reuse the exact existing D1 grant/load lookup, C3 readiness, legacy
-// commands and D3 route mappings. No D2 sale or finance provider is mapped.
+// commands and D3 route mappings. D2 is mapped only for explicit B01D;
+// no real finance provider or non-loopback listener is mapped.
 App02d1GrantRoutes.Map(app, credit: false);
 App02d1LoadRoutes.Map(app);
 App02c3Routes.Map(app);

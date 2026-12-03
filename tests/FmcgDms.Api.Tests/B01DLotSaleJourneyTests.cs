@@ -38,6 +38,7 @@ public sealed partial class B01BCommandJourneyTests
         var checkpoints = new List<object>();
         var raw = new Dictionary<string, JsonElement>();
         bool completed = false;
+        bool browserVerify = Environment.GetEnvironmentVariable("B01D_BROWSER_VERIFY") == "1";
         string? peerBefore = null, peerAfter = null;
         Guid sku = Guid.Empty, warehouse = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty, right = Guid.Empty;
         Guid manifest = Guid.Empty, plan = Guid.Empty, source = Guid.Empty;
@@ -232,7 +233,10 @@ public sealed partial class B01BCommandJourneyTests
             }
             finally { await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_B01D_Rollback;", cancellationToken: ct)); }
             await Check("rollback-no-effects", loaded);
-            source = Applied(await Send(http, route, sale));
+            var recoveredSale = await CommitB01DAndRestart(scratch, cs, peerCs, clock, tenant, sale, browserVerify, ct);
+            sale = recoveredSale.Original;
+            source = recoveredSale.SourceId;
+            observations.Add(recoveredSale.Evidence);
             await Check("first-sale", sold);
             var afterCatalog = (await http.GetFromJsonAsync<D2Workspace>("/api/synthetic/app02d2/trips/" + trip, ct))!;
             Assert.Equal(2m, Assert.Single(afterCatalog.Lines).AvailableQuantity);
@@ -435,12 +439,13 @@ public sealed partial class B01BCommandJourneyTests
         finally
         {
             await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01d-{tenant}-lot-sale-{(partialReturn ? "partial" : "race")}",
-                new { schema = "DEV_B01D_LOT_SALE_SQL_V1", scope = "SIGNED_TESTSERVER_SQL_ISOLATED",
+                new { schema = "DEV_B01D_LOT_SALE_SQL_V1", scope = browserVerify ? "BROWSER_Kestrel_SQL_ISOLATED" : "SIGNED_TESTSERVER_TCP_SQL_ISOLATED",
                     tenant, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
-                        Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
+                        Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
+                        Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
                     workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
                     runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                    completed, partialReturn, sku, warehouse, trip, vehicle, right, manifest, plan, source, peerBefore, peerAfter, observations, checkpoints, raw },
+                    completed, browserVerify, partialReturn, sku, warehouse, trip, vehicle, right, manifest, plan, source, peerBefore, peerAfter, observations, checkpoints, raw },
                 CancellationToken.None);
             File.Delete(clock);
             Directory.Delete(directory);
