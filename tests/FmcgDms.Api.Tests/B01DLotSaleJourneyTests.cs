@@ -5,18 +5,16 @@ using System.Text.Json;
 using Dapper;
 using FmcgDms.Api.Persistence;
 using FmcgDms.Api.Tenancy;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.SqlClient;
-using Microsoft.Extensions.Configuration;
 using Xunit;
 
 namespace FmcgDms.Api.Tests;
 
 public sealed partial class B01BCommandJourneyTests
 {
-    // Internal setup uses real command services; signed TestServer is used
-    // for B sale, preview and recovery. No browser, OS restart or live cash
-    // verifier is implied by this scratch-only test.
+    // Setup uses real command services; signed HTTP goes only to the explicit
+    // isolated Kestrel verifier. Browser/TCP recovery retains its separate
+    // process boundary; no ordinary API write admission is implied.
     [Theory]
     [InlineData("tenant-a", false)]
     [InlineData("tenant-b", false)]
@@ -153,12 +151,11 @@ public sealed partial class B01BCommandJourneyTests
                         CloseVersion = App03A1Profile.CloseReadinessBootstrapVersion }, cancellationToken: ct));
             }
             peerBefore = await B01DSaleDigest(peerCs);
-            using var baseFactory = scratch.CreateFactory();
-            using var factory = baseFactory.WithWebHostBuilder(builder =>
-                builder.ConfigureAppConfiguration((_, config) => config.AddConfiguration(cfg)));
-            using var http = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, SalesActor, ["sales"]);
-            using var other = SqlScratchFixture.WithTenant(factory.CreateClient(), peer, SalesActor, ["sales"]);
-            using var warehouseHttp = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, WarehouseActor, ["warehouse"]);
+            string probeKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            await using var probe = await StartB01BProcess(scratch, probeKey, ct, b01d: true);
+            using var http = RecoveryClient(probe.BaseAddress, tenant, SalesActor, "sales", probeKey);
+            using var other = RecoveryClient(probe.BaseAddress, peer, SalesActor, "sales", probeKey);
+            using var warehouseHttp = RecoveryClient(probe.BaseAddress, tenant, WarehouseActor, "warehouse", probeKey);
 
             D2SaleInput NewSale(string cash = "B01D-CASH-1", decimal qty = 2, decimal amount = 40000) =>
                 new(SalesActor, Guid.NewGuid().ToString("N"), "B01D-S-" + Guid.NewGuid().ToString("N"),
@@ -410,9 +407,14 @@ public sealed partial class B01BCommandJourneyTests
             async Task<BusinessCommandOutcome> Send(HttpClient client, string url, D2SaleInput input, int expected = 200)
             {
                 using var response = await client.PostAsJsonAsync(url, input, ct);
-                var result = (await response.Content.ReadFromJsonAsync<BusinessCommandOutcome>(ct))!;
-                lock (observations) observations.Add(new { url, input.CommandId, expected, actual = (int)response.StatusCode, result });
+                string responseBody = await response.Content.ReadAsStringAsync(ct);
+                if ((int)response.StatusCode != expected)
+                    lock (observations) observations.Add(new { url, input.CommandId, expected, actual = (int)response.StatusCode, responseBody });
                 Assert.Equal(expected, (int)response.StatusCode);
+                var result = JsonSerializer.Deserialize<BusinessCommandOutcome>(responseBody,
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+                Assert.NotNull(result);
+                lock (observations) observations.Add(new { url, input.CommandId, expected, actual = (int)response.StatusCode, result });
                 return result;
             }
             async Task Check(string stage, decimal[] expected)
@@ -465,7 +467,7 @@ public sealed partial class B01BCommandJourneyTests
         finally
         {
             await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01d-{tenant}-lot-sale-{(partialReturn ? "partial" : "race")}",
-                new { schema = "DEV_B01D_LOT_SALE_SQL_V1", scope = browserVerify ? "BROWSER_Kestrel_SQL_ISOLATED" : "SIGNED_TESTSERVER_TCP_SQL_ISOLATED",
+                new { schema = "DEV_B01D_LOT_SALE_SQL_V1", scope = browserVerify ? "BROWSER_Kestrel_SQL_ISOLATED" : "SIGNED_KESTREL_TCP_SQL_ISOLATED",
                     tenant, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
                         Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
                         Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
