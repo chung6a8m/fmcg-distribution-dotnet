@@ -9,8 +9,9 @@ public sealed record C3OpenAVehicleInput(Guid CommandId, Guid TripId, Guid Right
 public sealed partial class App01a2CommandService
 {
     // No amount is accepted from a client. This explicit preparation opens only
-    // an as-yet unopened destination for a committed A reservation of a promoted
-    // SKU. It is not Load, a lot opening, an allocation, a posting or a reset.
+    // an as-yet unopened destination for a committed A reservation or an
+    // eligible pending HELD successor of a promoted SKU. It is not Load,
+    // materialization, a lot opening, an allocation, a posting or a reset.
     public Task<BusinessCommandOutcome> OpenAVehicleC3(ClaimsPrincipal principal,
         C3OpenAVehicleInput input, CancellationToken ct)
     {
@@ -28,12 +29,21 @@ public sealed partial class App01a2CommandService
                     || trip!.BusinessDate.Date != await db.ExecuteScalarAsync<DateTime>(
                         Sql($"SELECT {App03FieldB.BusinessDate}", null, tx, token)))
                     return BusinessCommandOutcome.Rejected("TRIP_NOT_PREPARED");
+                bool successor = connections.UsesApp05Successor;
+                // Use the same fulfillment lock order and candidate predicates as
+                // Load. A pending candidate is only a view: materialization remains
+                // exclusively in ApplyPartialLoad after all its validations.
+                if (successor)
+                    await LockC3Fulfillment(db, tx, tenant, input.TripId, [input.RightId], token);
                 var right = (await EligibleC3Rights(db, tx, tenant, [input.TripId], [input.RightId],
-                    token, connections.UsesApp05Successor)).SingleOrDefault();
+                    token, successor)).SingleOrDefault();
+                if (right is null && successor)
+                    right = (await PendingHeldExecution(db, tx, tenant, input.TripId,
+                        [input.RightId], token)).SingleOrDefault()?.ToView();
                 if (right is null || right.WarehouseHeld <= 0)
                     return BusinessCommandOutcome.Rejected("C3_RESERVATION_NOT_ELIGIBLE");
                 Guid vehicle = trip.VehicleLocationId!.Value;
-                if (!await CanOpenAVehicle(db, tx, tenant, vehicle, right, token))
+                if (!await CanOpenAVehicle(db, tx, tenant, input.TripId, vehicle, right, successor, token))
                     return BusinessCommandOutcome.Rejected("A_VEHICLE_OPENING_NOT_ELIGIBLE");
                 // ExecuteAsync holds the same receipt/load tenant gate and trip
                 // authority before checking the command. Serializable protects
@@ -52,9 +62,12 @@ public sealed partial class App01a2CommandService
             }, ct, "warehouse", input.TripId);
     }
 
-    private static Task<bool> CanOpenAVehicle(SqlConnection db, SqlTransaction tx, string tenant,
-        Guid vehicle, C3RightView right, CancellationToken ct) =>
-        db.ExecuteScalarAsync<bool>(Sql($"""
+    private static async Task<bool> CanOpenAVehicle(SqlConnection db, SqlTransaction tx, string tenant,
+        Guid trip, Guid vehicle, C3RightView right, bool successor, CancellationToken ct)
+    {
+        if (successor && !await B01BWarehouseCompatible(db, tx, tenant, trip, right.WarehouseId, ct, requireD3: false))
+            return false;
+        return await db.ExecuteScalarAsync<bool>(Sql($"""
             SELECT CONVERT(bit,CASE WHEN EXISTS (
                 SELECT 1 FROM ({App03SalesReadinessSql.CommittedStockPairs}) ready
                 WHERE ready.TenantId=@Tenant AND ready.LocationId=@Warehouse AND ready.SkuId=@Sku
@@ -73,9 +86,10 @@ public sealed partial class App01a2CommandService
                 WHERE o.TenantId=@Tenant AND o.LocationId=@Vehicle AND l.SkuId=@Sku
             ) THEN 1 ELSE 0 END)
             """, new { Tenant = tenant, Vehicle = vehicle, Warehouse = right.WarehouseId, Sku = right.SkuId }, tx, ct));
+    }
 
     private static async Task<C3RightView[]> WithAOpeningAvailability(SqlConnection db, SqlTransaction tx,
-        string tenant, Guid vehicle, C3RightView[] rights, CancellationToken ct)
+        string tenant, Guid trip, Guid vehicle, C3RightView[] rights, bool successor, CancellationToken ct)
     {
         // One check per distinct warehouse/SKU, not per order line.
         var eligible = new Dictionary<(Guid Warehouse, Guid Sku), bool>();
@@ -91,7 +105,7 @@ public sealed partial class App01a2CommandService
             }
             if (!eligible.TryGetValue(key, out bool canOpen))
             {
-                canOpen = await CanOpenAVehicle(db, tx, tenant, vehicle, right, ct);
+                canOpen = await CanOpenAVehicle(db, tx, tenant, trip, vehicle, right, successor, ct);
                 eligible.Add(key, canOpen);
             }
             result[i] = canOpen ? right with { VehicleOpeningRequired = true } : right;

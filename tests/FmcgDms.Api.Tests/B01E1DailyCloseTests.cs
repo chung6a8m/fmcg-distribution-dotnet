@@ -535,9 +535,123 @@ public sealed partial class B01BCommandJourneyTests
                     """, new { Tenant = tenant, Right = nextRight });
                 Assert.Empty(journey["pending-execution"].EnumerateArray());
 
-                var nextOpen = await Command(nextKho, "/api/synthetic/app02c3/open-a-vehicle",
-                    new C3OpenAVehicleInput(Guid.NewGuid(), nextTrip, nextRight, true), "day2-open-a");
+                // F231-03: transferred-only, no extra Reserve to make opening possible.
+                const string openRoute = "/api/synthetic/app02c3/open-a-vehicle";
+                string rightsRoute = "/api/synthetic/app02c3/trips/" + nextTrip + "/rights";
+                var beforeOpenRights = await Get(nextKho, rightsRoute, "day2-opening-rights-before");
+                var pendingView = Assert.Single(beforeOpenRights.EnumerateArray());
+                Assert.Equal(nextRight, pendingView.GetProperty("id").GetGuid());
+                Assert.Equal(3m, ReadNumber(pendingView.GetProperty("warehouseHeld")));
+                Assert.True(pendingView.GetProperty("vehicleOpeningRequired").GetBoolean());
+                var nextOpeningInput = new C3OpenAVehicleInput(Guid.NewGuid(), nextTrip, nextRight, true);
+                var openingArgs = new { Tenant = tenant, Trip = nextTrip, Vehicle = nextVehicle,
+                    Sku = sku, Warehouse = warehouse, Original = aRight, Right = nextRight };
+                const string openingRowsSql = """
+                    SELECT SnapshotCode,BaseQuantity,CostAmount,StockLocationId,SkuId FROM dbo.PhysicalStockOpening
+                    WHERE TenantId=@Tenant AND StockLocationId=@Vehicle AND SkuId=@Sku
+                    """;
+                const string openingBalanceSql = """
+                    SELECT StockLocationId,SkuId,OnHandBaseQuantity,OnHandCostAmount FROM dbo.PhysicalStockBalance
+                    WHERE TenantId=@Tenant AND StockLocationId=@Vehicle AND SkuId=@Sku
+                    """;
+                // Deliberately exclude BusinessCommand: valid business rejects and
+                // the opening itself must retain a durable outcome. All business
+                // sources/ledger/right/lot/movement counts and original right/pool
+                // values, however, must remain unchanged until Load.
+                const string openingEffectsSql = """
+                    SELECT r.GrantedBaseQuantity AS OriginGranted,r.ConsumedBaseQuantity AS OriginConsumed,
+                        r.ReleasedBaseQuantity AS OriginReleased,r.Status AS OriginStatus,
+                        p.OnHandBaseQuantity AS PoolQ,p.AllocatedBaseQuantity AS Held,
+                        (SELECT COUNT(*) FROM dbo.StockRight WHERE TenantId=@Tenant) AS Rights,
+                        (SELECT COUNT(*) FROM dbo.StockRight WHERE TenantId=@Tenant AND TripId=@Trip) AS SuccessorRights,
+                        (SELECT COUNT(*) FROM dbo.AReservation WHERE TenantId=@Tenant) AS Reservations,
+                        (SELECT COUNT(*) FROM dbo.App05AHeldExecution WHERE TenantId=@Tenant AND RightId=@Right) AS Executions,
+                        (SELECT COUNT(*) FROM dbo.App05ASuccessorReserve WHERE TenantId=@Tenant AND RightId=@Right) AS SuccessorReserves,
+                        (SELECT COUNT(*) FROM dbo.App05AHeldTransfer WHERE TenantId=@Tenant AND SuccessorRightId=@Right) AS Transfers,
+                        (SELECT COUNT(*) FROM dbo.BusinessSource WHERE TenantId=@Tenant) AS Sources,
+                        (SELECT COUNT(*) FROM dbo.BusinessSourceLine WHERE TenantId=@Tenant) AS SourceLines,
+                        (SELECT COUNT(*) FROM dbo.LedgerEffect WHERE TenantId=@Tenant) AS LedgerEffects,
+                        (SELECT COUNT(*) FROM dbo.PhysicalStockMovement WHERE TenantId=@Tenant) AS Movements,
+                        (SELECT COUNT(*) FROM dbo.TripManifest WHERE TenantId=@Tenant AND TripId=@Trip) AS Manifests,
+                        (SELECT COUNT(*) FROM dbo.F03LotHold WHERE TenantId=@Tenant) AS LotHolds,
+                        (SELECT COUNT(*) FROM dbo.F03LotLoad WHERE TenantId=@Tenant) AS LotLoads,
+                        (SELECT COUNT(*) FROM dbo.F03LotOpening WHERE TenantId=@Tenant AND LocationId=@Vehicle) AS VehicleLotOpenings
+                    FROM dbo.StockRight r JOIN dbo.StockPool p
+                        ON p.TenantId=r.TenantId AND p.StockLocationId=r.StockLocationId AND p.SkuId=r.SkuId
+                    WHERE r.TenantId=@Tenant AND r.Id=@Original
+                    """;
+                journey["opening-before-effects"] = await Rows(openingEffectsSql, openingArgs);
+                var beforeEffects = Assert.Single(journey["opening-before-effects"].EnumerateArray());
+                foreach (string name in new[] { "SuccessorRights", "Executions", "SuccessorReserves", "Manifests", "VehicleLotOpenings" })
+                    Assert.Equal(0, beforeEffects.GetProperty(name).GetInt32());
+                Assert.Equal(1, beforeEffects.GetProperty("Transfers").GetInt32());
+                journey["opening-before-rows"] = await Rows(openingRowsSql, openingArgs);
+                journey["opening-before-balance"] = await Rows(openingBalanceSql, openingArgs);
+                Assert.Empty(journey["opening-before-rows"].EnumerateArray());
+                Assert.Empty(journey["opening-before-balance"].EnumerateArray());
+
+                using var peerWarehouse = RecoveryClient(nextHost.BaseAddress, peer, WarehouseActor, "warehouse", key);
+                await Denied(nextField, openRoute, nextOpeningInput, HttpStatusCode.Forbidden, "day2-opening-role-denial");
+                await Denied(peerWarehouse, openRoute, nextOpeningInput, HttpStatusCode.Forbidden, "day2-opening-peer-denial");
+                var wrongRight = await Command(nextKho, openRoute, nextOpeningInput with { CommandId = Guid.NewGuid(), RightId = aRight },
+                    "day2-opening-wrong-right", HttpStatusCode.UnprocessableEntity);
+                Rejected(wrongRight, "C3_RESERVATION_NOT_ELIGIBLE");
+                var unconfirmed = await Command(nextKho, openRoute, nextOpeningInput with { CommandId = Guid.NewGuid(), Confirmed = false },
+                    "day2-opening-unconfirmed", HttpStatusCode.UnprocessableEntity);
+                Rejected(unconfirmed, "A_VEHICLE_CONFIRMATION_REQUIRED");
+                journey["opening-denied-effects"] = await Rows(openingEffectsSql, openingArgs);
+                Assert.True(JsonElement.DeepEquals(journey["opening-before-effects"], journey["opening-denied-effects"]));
+                Assert.Empty((await Rows(openingRowsSql, openingArgs)).EnumerateArray());
+                Assert.Empty((await Rows(openingBalanceSql, openingArgs)).EnumerateArray());
+
+                var nextOpen = await Command(nextKho, openRoute, nextOpeningInput, "day2-open-a");
                 Assert.Equal("APPLIED", nextOpen.Status);
+                Assert.Equal("A_VEHICLE_OPENED", nextOpen.OutcomeCode);
+                Assert.Null(nextOpen.SourceId);
+                Assert.False(nextOpen.Replayed);
+                journey["opening-applied-effects"] = await Rows(openingEffectsSql, openingArgs);
+                Assert.True(JsonElement.DeepEquals(journey["opening-before-effects"], journey["opening-applied-effects"]));
+                journey["opening-applied-rows"] = await Rows(openingRowsSql, openingArgs);
+                journey["opening-applied-balance"] = await Rows(openingBalanceSql, openingArgs);
+                var openedRow = Assert.Single(journey["opening-applied-rows"].EnumerateArray());
+                Assert.Equal(0m, openedRow.GetProperty("BaseQuantity").GetDecimal());
+                Assert.Equal(0m, openedRow.GetProperty("CostAmount").GetDecimal());
+                var openedBalance = Assert.Single(journey["opening-applied-balance"].EnumerateArray());
+                Assert.Equal(0m, openedBalance.GetProperty("OnHandBaseQuantity").GetDecimal());
+                Assert.Equal(0m, openedBalance.GetProperty("OnHandCostAmount").GetDecimal());
+                journey["opening-command"] = await Rows("""
+                    SELECT c.Id,c.CommandId,c.Status,c.OutcomeCode,c.ActorId,s.LoadTripId,s.RoleCode
+                    FROM dbo.BusinessCommand c JOIN dbo.C2CommandScope s ON s.TenantId=c.TenantId AND s.CommandRowId=c.Id
+                    WHERE c.TenantId=@Tenant AND c.CommandId=@Command AND c.ActorId=@Actor
+                    """, new { Tenant = tenant, Command = nextOpeningInput.CommandId.ToString("N"), Actor = WarehouseActor });
+                var openingCommandRow = Assert.Single(journey["opening-command"].EnumerateArray());
+                Assert.Equal("APP03-A-VEHICLE-" + openingCommandRow.GetProperty("Id").GetGuid().ToString("N"),
+                    openedRow.GetProperty("SnapshotCode").GetString());
+
+                var openingReplay = await Command(nextKho, openRoute, nextOpeningInput, "day2-opening-replay");
+                Assert.True(openingReplay.Replayed);
+                Assert.Equal(nextOpen.OutcomeCode, openingReplay.OutcomeCode);
+                Assert.Null(openingReplay.SourceId);
+                var openingLookup = await Get(nextKho, "/api/synthetic/app02c3/trips/" + nextTrip +
+                    "/commands/" + nextOpeningInput.CommandId, "day2-opening-lookup");
+                Assert.Equal("A_VEHICLE_OPENED", openingLookup.GetProperty("outcomeCode").GetString());
+                await Denied(nextKho, openRoute, nextOpeningInput with { Confirmed = false },
+                    HttpStatusCode.Conflict, "day2-opening-conflict");
+                var duplicateOpen = await Command(nextKho, openRoute, nextOpeningInput with { CommandId = Guid.NewGuid() },
+                    "day2-opening-duplicate", HttpStatusCode.UnprocessableEntity);
+                Rejected(duplicateOpen, "A_VEHICLE_OPENING_NOT_ELIGIBLE");
+                var afterOpenRights = await Get(nextKho, rightsRoute, "day2-opening-rights-after");
+                var stillPending = Assert.Single(afterOpenRights.EnumerateArray());
+                Assert.Equal(nextRight, stillPending.GetProperty("id").GetGuid());
+                Assert.Equal(3m, ReadNumber(stillPending.GetProperty("warehouseHeld")));
+                Assert.False(stillPending.TryGetProperty("vehicleOpeningRequired", out var openingRequired) && openingRequired.GetBoolean());
+                journey["opening-replayed-effects"] = await Rows(openingEffectsSql, openingArgs);
+                journey["opening-replayed-rows"] = await Rows(openingRowsSql, openingArgs);
+                journey["opening-replayed-balance"] = await Rows(openingBalanceSql, openingArgs);
+                Assert.True(JsonElement.DeepEquals(journey["opening-before-effects"], journey["opening-replayed-effects"]));
+                Assert.True(JsonElement.DeepEquals(journey["opening-applied-rows"], journey["opening-replayed-rows"]));
+                Assert.True(JsonElement.DeepEquals(journey["opening-applied-balance"], journey["opening-replayed-balance"]));
+                await Stock("day2-opened-zero", nextVehicle, 8, 96000, 0, 0, 3);
                 var nextLoad = new C3LoadInput(Guid.NewGuid(), nextTrip, [new(nextRight, 3, 3)]);
                 Guid loadSource = Applied(await Command(nextKho, "/api/synthetic/app02c3/load", nextLoad, "day2-load-a"));
                 Guid nextManifest = await ManifestFor(nextRight);
@@ -655,7 +769,7 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.True(JsonElement.DeepEquals(journey["closure-before"], journey["closure-after"]));
                 observations.Add(new { stage = "day2-identity", result = new { aOrder, aConfirm, aRight, aManifest, nextTrip,
                     nextVehicle, binding, follow, nextRight, nextManifest, nextSource, nextDelivery, nextReport,
-                    deliveryCommandId = deliveryInput.CommandId, loadSource } });
+                    deliveryCommandId = deliveryInput.CommandId, openingCommandId = nextOpeningInput.CommandId, loadSource } });
             }
             peerAfter = await B01E1PeerDigest(peerCs);
             Assert.Equal(peerBefore, peerAfter);
@@ -694,28 +808,37 @@ public sealed partial class B01BCommandJourneyTests
             async Task Denied(HttpClient client, string url, object? input, HttpStatusCode expected, string stage)
             {
                 using var response = input is null ? await client.GetAsync(url, ct) : await client.PostAsJsonAsync(url, input, ct);
-                observations.Add(new { stage, result = new { httpStatus = (int)response.StatusCode } });
+                string responseBody = await response.Content.ReadAsStringAsync(ct);
+                observations.Add(new { stage, result = new { httpStatus = (int)response.StatusCode, responseBody } });
                 Assert.Equal(expected, response.StatusCode);
             }
 
             async Task<JsonElement> Get(HttpClient client, string url, string stage)
             {
                 using var response = await client.GetAsync(url, ct);
+                string responseBody = await response.Content.ReadAsStringAsync(ct);
+                if (response.StatusCode != HttpStatusCode.OK)
+                    observations.Add(new { stage = stage + "-http", result = new { httpStatus = (int)response.StatusCode, responseBody } });
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-                var result = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+                var result = JsonSerializer.Deserialize<JsonElement>(responseBody);
                 observations.Add(new { stage, result });
                 return result;
             }
-            async Task<JsonElement> Post(HttpClient client, string url, object input, string stage)
+            async Task<JsonElement> Post(HttpClient client, string url, object input, string stage,
+                HttpStatusCode expected = HttpStatusCode.OK)
             {
                 using var response = await client.PostAsJsonAsync(url, input, ct);
-                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-                var result = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+                string responseBody = await response.Content.ReadAsStringAsync(ct);
+                if (response.StatusCode != HttpStatusCode.OK || response.StatusCode != expected)
+                    observations.Add(new { stage = stage + "-http", result = new { httpStatus = (int)response.StatusCode, responseBody } });
+                Assert.Equal(expected, response.StatusCode);
+                var result = JsonSerializer.Deserialize<JsonElement>(responseBody);
                 observations.Add(new { stage, result });
                 return result;
             }
-            async Task<BusinessCommandOutcome> Command(HttpClient client, string url, object input, string stage)
-                => (await Post(client, url, input, stage)).Deserialize<BusinessCommandOutcome>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            async Task<BusinessCommandOutcome> Command(HttpClient client, string url, object input, string stage,
+                HttpStatusCode expected = HttpStatusCode.OK)
+                => (await Post(client, url, input, stage, expected)).Deserialize<BusinessCommandOutcome>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         }
         finally
         {

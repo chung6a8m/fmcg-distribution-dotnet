@@ -39,13 +39,11 @@ public sealed partial class App01a2CommandService
         {
             var tripScope = await FindTrip(db, tx, tenant, trip, ct);
             if (!IsPreparedTrip(tripScope) || await HasLegacyManifest(db, tx, tenant, trip, ct)) return [];
-            var rights = (await EligibleC3Rights(db, tx, tenant, [trip], null, ct, connections.UsesApp05Successor)).ToArray();
+            bool successor = connections.UsesApp05Successor;
+            var rights = (await EligibleC3Rights(db, tx, tenant, [trip], null, ct, successor)).ToArray();
             if (connections.UsesDevF03) rights = await WithEligibleC3Lots(db, tx, tenant, rights, ct);
-            if (connections.UsesApp03BusinessDay && tripScope!.BusinessDate.Date ==
-                await db.ExecuteScalarAsync<DateTime>(Sql($"SELECT {App03FieldB.BusinessDate}", null, tx, ct)))
-                rights = await WithAOpeningAvailability(db, tx, tenant, tripScope.VehicleLocationId!.Value, rights, ct);
-            if (!connections.UsesApp05Successor) return rights;
-            var pending = await PendingHeldExecution(db, tx, tenant, trip, null, ct);
+            IEnumerable<HeldExecutionCandidate> pending = successor
+                ? await PendingHeldExecution(db, tx, tenant, trip, null, ct) : [];
             var held = new List<C3RightView>();
             foreach (var candidate in pending)
             {
@@ -59,7 +57,11 @@ public sealed partial class App01a2CommandService
                 }
                 held.Add(view);
             }
-            return [..rights, ..held];
+            C3RightView[] all = [..rights, ..held];
+            if (connections.UsesApp03BusinessDay && tripScope!.BusinessDate.Date ==
+                await db.ExecuteScalarAsync<DateTime>(Sql($"SELECT {App03FieldB.BusinessDate}", null, tx, ct)))
+                all = await WithAOpeningAvailability(db, tx, tenant, trip, tripScope.VehicleLocationId!.Value, all, successor, ct);
+            return all;
         }, ct);
 
     private static async Task<C3RightView[]> WithEligibleC3Lots(SqlConnection db, SqlTransaction tx, string tenant,

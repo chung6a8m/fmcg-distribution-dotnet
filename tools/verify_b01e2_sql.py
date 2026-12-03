@@ -23,6 +23,7 @@ def verify(r, source, checkout, run, attempt):
         "day1-loaded": (3, 36000, 7, 84000, 3, 1),
         "day1-b-sold": (3, 36000, 5, 60000, 3, 1),
         "day1-closed": (8, 96000, 0, 0, 8, 3),
+        "day2-opened-zero": (8, 96000, 0, 0, 8, 3),
         "day2-loaded": (5, 60000, 3, 36000, 5, 0),
         "day2-delivered": (5, 60000, 0, 0, 5, 0),
     }.items():
@@ -84,6 +85,48 @@ def verify(r, source, checkout, run, attempt):
             pending["LotNeverLoaded"], pending["LotReturned"], pending["Code"]) == (0, 3, 0, 3, "EARLY") and
             eqid(pending["LotId"], al["LotId"]) and eqid(pending["OriginalRightId"], ids["aRight"]) and
             eqid(pending["SuccessorRightId"], ids["nextRight"]) and eqid(pending["BindingId"], ids["binding"]), "returned HELD transfer")
+    # F231-03: an opening is only zero physical stock, never execution.
+    before = one(o["day2-opening-rights-before"], "transferred-only view")
+    after = one(o["day2-opening-rights-after"], "still pending after opening")
+    for view in (before, after):
+        require(eqid(view["id"], ids["nextRight"]) and eqid(view["orderId"], ids["aOrder"]) and
+                eqid(view["warehouseId"], r["warehouse"]) and eqid(view["skuId"], r["sku"]) and
+                Decimal(view["warehouseHeld"]) == 3 and Decimal(view["loaded"]) == 0, "pending view identity")
+    require(before["vehicleOpeningRequired"] is True and not after.get("vehicleOpeningRequired", False), "opening projection")
+    effects = one(j["opening-before-effects"], "pre-open effects")
+    require((effects["OriginGranted"], effects["OriginConsumed"], effects["OriginReleased"],
+             effects["OriginStatus"], effects["PoolQ"], effects["Held"], effects["Transfers"]) ==
+            (3, 0, 0, "HELD", 8, 3, 1), "pre-open HELD")
+    require(all(effects[k] == 0 for k in ("SuccessorRights", "Executions", "SuccessorReserves", "Manifests", "VehicleLotOpenings")),
+            "no preexisting successor execution")
+    require(all(j[k] == j["opening-before-effects"] for k in
+                ("opening-denied-effects", "opening-applied-effects", "opening-replayed-effects")), "opening has no business effects")
+    require(not j["opening-before-rows"] and not j["opening-before-balance"], "opening originally absent")
+    opening = one(j["opening-applied-rows"], "zero opening")
+    balance = one(j["opening-applied-balance"], "zero balance")
+    command = one(j["opening-command"], "durable opening command")
+    require(eqid(opening["StockLocationId"], ids["nextVehicle"]) and eqid(opening["SkuId"], r["sku"]) and
+            (opening["BaseQuantity"], opening["CostAmount"]) == (0, 0) and
+            eqid(balance["StockLocationId"], ids["nextVehicle"]) and eqid(balance["SkuId"], r["sku"]) and
+            (balance["OnHandBaseQuantity"], balance["OnHandCostAmount"]) == (0, 0), "zero opening identity and amounts")
+    require(command["CommandId"].lower() == ids["openingCommandId"].replace("-", "").lower() and
+            command["Status"] == "APPLIED" and command["OutcomeCode"] == "A_VEHICLE_OPENED" and
+            command["RoleCode"] == "warehouse" and eqid(command["LoadTripId"], ids["nextTrip"]) and
+            opening["SnapshotCode"] == "APP03-A-VEHICLE-" + command["Id"].replace("-", "").lower(), "opening command lineage")
+    require(j["opening-applied-rows"] == j["opening-replayed-rows"] == j["successor-opening"] and
+            j["opening-applied-balance"] == j["opening-replayed-balance"], "no duplicate or reset")
+    for stage in ("day2-open-a", "day2-opening-replay", "day2-opening-lookup"):
+        result = o[stage]
+        require(result["status"] == "APPLIED" and result["outcomeCode"] == "A_VEHICLE_OPENED" and
+                result.get("sourceId") is None and result["replayed"] == (stage != "day2-open-a"), stage)
+    for stage, status in (("day2-opening-role-denial", 403), ("day2-opening-peer-denial", 403),
+                          ("day2-opening-conflict", 409)):
+        require(o[stage]["httpStatus"] == status and "responseBody" in o[stage], stage)
+    for stage, reason in (("day2-opening-wrong-right", "C3_RESERVATION_NOT_ELIGIBLE"),
+                          ("day2-opening-unconfirmed", "A_VEHICLE_CONFIRMATION_REQUIRED"),
+                          ("day2-opening-duplicate", "A_VEHICLE_OPENING_NOT_ELIGIBLE")):
+        require(o[stage + "-http"]["httpStatus"] == 422 and o[stage]["status"] == "REJECTED" and
+                o[stage]["reasonCode"] == reason and json.loads(o[stage + "-http"]["responseBody"]) == o[stage], stage)
     e = one(j["execution"], "materialization")
     require(all(eqid(e[k], v) for k, v in {"RightId": ids["nextRight"], "BindingId": ids["binding"],
         "OriginalRightId": ids["aRight"], "OriginTripId": r["trip"], "DestinationTripId": ids["nextTrip"],
