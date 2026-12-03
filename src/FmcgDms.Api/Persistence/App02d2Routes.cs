@@ -51,6 +51,25 @@ internal static class App02d2Routes
             var outcome = await service.PostD2Sale(user, input, ct);
             return outcome.Status == "CONFLICT" ? Results.Conflict(outcome) : Results.Ok(outcome);
         });
+        // Explicit test-only lane. Persistent DEV and production hosts do not
+        // map these endpoints. The service repeats profile/ownership checks.
+        if (app.Environment.IsEnvironment("IntegrationTest")
+            && app.Configuration.GetValue<bool>("App03:B01BVerifier")
+            && app.Configuration.GetValue<bool>("App03:B01DVerifier"))
+        {
+            group.MapPost("/b01d/preview", async (D2SaleInput input, ClaimsPrincipal user,
+                App01c2BPostingService service, CancellationToken ct) =>
+            {
+                var (preview, outcome) = await service.PreviewB01DSale(user, input, ct);
+                return preview is null ? Results.UnprocessableEntity(outcome) : Results.Ok(preview);
+            });
+            group.MapPost("/b01d/sales", async (D2SaleInput input, ClaimsPrincipal user,
+                App01c2BPostingService service, CancellationToken ct) =>
+            {
+                var outcome = await service.PostB01DSale(user, input, ct);
+                return outcome.Status == "CONFLICT" ? Results.Conflict(outcome) : Results.Ok(outcome);
+            });
+        }
         group.MapGet("/sales/{producerId}/{commandId}", async (string producerId, string commandId, Guid tripId,
             ClaimsPrincipal user, App01c2BPostingService service, CancellationToken ct) =>
             await service.GetD2SaleOutcome(user, tripId, producerId, commandId, ct) is { } outcome

@@ -21,6 +21,8 @@ public sealed class TenantConnections(IConfiguration config, IHostEnvironment ho
     // enabled by the normal APP-03 launcher.
     internal bool UsesB01BVerifier { get; } = host.IsEnvironment("IntegrationTest")
         && config.GetValue<bool>("App03:B01BVerifier");
+    internal bool UsesB01DVerifier { get; } = host.IsEnvironment("IntegrationTest")
+        && config.GetValue<bool>("App03:B01BVerifier") && config.GetValue<bool>("App03:B01DVerifier");
     internal bool UsesApp03Field { get; } = config["App03:Profile"] is
         App03A1Profile.FieldName or App03A1Profile.SettlementName or App03A1Profile.FinanceName
         or App03A1Profile.CloseReadinessName or App03A1Profile.TripClosureName or App03A1Profile.SuccessorName;

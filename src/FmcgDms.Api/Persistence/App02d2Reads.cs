@@ -18,12 +18,17 @@ public sealed partial class App01c2BPostingService
         """;
 
     private async Task<T> ReadD2<T>(ClaimsPrincipal user, Guid? trip,
-        Func<SqlConnection, SqlTransaction, string, string, Task<T>> read, CancellationToken ct)
+        Func<SqlConnection, SqlTransaction, string, string, Task<T>> read, CancellationToken ct, bool b01d = false)
     {
         string tenant = App02a3Sql.Tenant(user);
         string actor = App02a3Sql.Actor(user);
         await using var db = await OpenD2(user, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        if (b01d)
+        {
+            await App02a3Sql.RequireRole(db, tx, tenant, actor, "sales", ct);
+            await LockAsync(db, tx, "APP03:GR:WRITE:" + tenant, ct);
+        }
         if (trip is Guid tripId)
         {
             await RequireD2Writer(db, tx, tenant, actor, tripId, ct);

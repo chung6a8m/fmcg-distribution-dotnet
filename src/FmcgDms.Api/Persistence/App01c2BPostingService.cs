@@ -56,6 +56,8 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
     private sealed class ManifestRight
     {
         public Guid ManifestLineId { get; set; }
+        public Guid WarehouseLocationId { get; set; }
+        public Guid VehicleLocationId { get; set; }
         public Guid LoadSourceLineId { get; set; }
         public Guid StockRightId { get; set; }
         public Guid SkuId { get; set; }
@@ -147,6 +149,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
         {
             fields.Add(("SelectionId", d2.SelectionId.ToString("N")));
             fields.Add(("OutletId", d2.OutletId?.ToString("N") ?? ""));
+            if (d2.B01D) fields.Add(("Profile", "B01D_LOT_VND_V1"));
         }
         await using SqlConnection db = d2 is null
             ? await connections.OpenSyntheticScratchAsync(principal, ct)
@@ -158,6 +161,12 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
             string key = "APP01A2:" + Convert.ToHexString(SHA256.HashData(
                 Encoding.UTF8.GetBytes(tenant + "\0" + request.ProducerId + "\0" + request.CommandId)));
             bool mixedRuntime = d2 is not null && (connections.UsesApp02d3 || d2.Field);
+            // Same receipt/load/lot domain order as the B01B warehouse commands.
+            if (d2 is { B01D: true })
+            {
+                await App02a3Sql.RequireRole(db, tx, tenant, actor, "sales", ct);
+                await LockAsync(db, tx, "APP03:GR:WRITE:" + tenant, ct);
+            }
             if (mixedRuntime)
                 await RequireD2Writer(db, tx, tenant, actor, request.TripId, ct);
             await LockAsync(db, tx, key, ct);
@@ -261,14 +270,15 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
             if (request.PendingBankEvidenceRef is not null || request.CustomerCreditReservationId is not null
                 || request.BaseQuantity != decimal.Truncate(request.BaseQuantity))
                 return BusinessCommandOutcome.Rejected("APP03_B_UNSUPPORTED_INPUT");
-            if (!await db.ExecuteScalarAsync<bool>(Sql($"""
+            if (!d2.B01D && !await db.ExecuteScalarAsync<bool>(Sql($"""
                 SELECT CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM dbo.Sku k WITH (HOLDLOCK)
                     WHERE k.TenantId=@Tenant AND k.Id=@SkuId AND k.IsActive=1 AND {App03FieldB.EligibleSku(connections.UsesApp03Settlement)})
                     THEN 1 ELSE 0 END);
                 """, new { Tenant = tenant, request.SkuId }, tx, ct)))
                 return BusinessCommandOutcome.Rejected("APP03_B_SKU_UNSUPPORTED");
-            var price = await App01a2CommandService.ReadFieldBPrice(db, tx, tenant, actor,
-                request.CustomerId, request.SkuId, ct);
+            var price = d2.B01D
+                ? await App01a2CommandService.ReadB01CPrice(db, tx, tenant, actor, request.CustomerId, request.SkuId, ct)
+                : await App01a2CommandService.ReadFieldBPrice(db, tx, tenant, actor, request.CustomerId, request.SkuId, ct);
             if (price is null) return BusinessCommandOutcome.Rejected("APP03_B_PRICE_PLAN_REQUIRED");
             d2 = d2 with { FieldPrice = price };
             request = request with { UnitPrice = price.UnitPrice };
@@ -365,7 +375,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
 
         var right = await db.QuerySingleOrDefaultAsync<ManifestRight>(Sql($"""
             SELECT l.Id AS ManifestLineId,l.LoadSourceLineId,l.StockRightId,
-                l.SkuId,l.LoadedBaseQuantity,
+                l.SkuId,l.WarehouseLocationId,l.VehicleLocationId,l.LoadedBaseQuantity,
                 r.GrantedBaseQuantity,r.ConsumedBaseQuantity,r.ReleasedBaseQuantity,
                 r.Status AS RightStatus
             FROM dbo.TripManifestLine l WITH (UPDLOCK,HOLDLOCK)
@@ -415,6 +425,14 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
             || right.GrantedBaseQuantity - right.ConsumedBaseQuantity
                 - right.ReleasedBaseQuantity < request.BaseQuantity)
             return BusinessCommandOutcome.Rejected("B_QUOTA_INSUFFICIENT");
+
+        B01DLotPick[]? lotPicks = null;
+        if (d2 is { B01D: true })
+        {
+            lotPicks = await PlanB01DLotIssue(db, tx, tenant, request, right, trip, ct);
+            if (lotPicks is null)
+                return BusinessCommandOutcome.Rejected("B01D_LOT_SOURCE_OR_FEFO_INVALID");
+        }
 
         var vehicle = await db.QuerySingleOrDefaultAsync<Balance>(Sql($"""
             SELECT b.OnHandBaseQuantity,b.OnHandCostAmount,
@@ -597,6 +615,9 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 Sku = request.SkuId, Source = sourceId, SourceLine = sourceLine,
                 Qty = request.BaseQuantity, Payable = payable, Cost = cost,
                 Date = trip.BusinessDate, D2Selection = d2?.SelectionId }, tx, ct));
+
+        if (lotPicks is not null)
+            await WriteB01DLotIssue(db, tx, tenant, deliveryId, lotPicks, ct);
 
         if (d2?.Price is { } price)
             await RecordD3Price(db, tx, tenant, deliveryId, request, price, ct);

@@ -35,7 +35,7 @@ public sealed partial class App01a2CommandService
         string tenant, string actor, Guid customerId, Guid skuId, CancellationToken ct) =>
         ReadFieldBPriceCore(db, tx, tenant, actor, customerId, skuId, ct, false);
 
-    // Not wired into any sale route. B01D owns admission.
+    // B01D isolated verifier uses this separate B price; legacy Field B remains on its own reader.
     internal static Task<FieldBPrice?> ReadB01CPrice(SqlConnection db, SqlTransaction tx,
         string tenant, string actor, Guid customerId, Guid skuId, CancellationToken ct) =>
         ReadFieldBPriceCore(db, tx, tenant, actor, customerId, skuId, ct, true);
