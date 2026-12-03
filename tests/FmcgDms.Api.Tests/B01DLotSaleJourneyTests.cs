@@ -1,0 +1,360 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Dapper;
+using FmcgDms.Api.Persistence;
+using FmcgDms.Api.Tenancy;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Xunit;
+
+namespace FmcgDms.Api.Tests;
+
+public sealed partial class B01BCommandJourneyTests
+{
+    // Internal setup uses real command services; signed TestServer is used
+    // for B sale, preview and recovery. No browser, OS restart or live cash
+    // verifier is implied by this scratch-only test.
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public async Task B01D_signed_lot_sale_atomic_posting_and_recovery(string tenant)
+    {
+        const string route = "/api/synthetic/app02d2/b01d/sales";
+        const string preview = "/api/synthetic/app02d2/b01d/preview";
+        const string legacy = "/api/synthetic/app02d2/sales";
+        await using var scratch = new SqlScratchFixture();
+        await scratch.InitializeAsync();
+        string directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), scratch.Nonce)).FullName;
+        string clock = Path.Combine(directory, "clock.utc");
+        string peer = tenant == "tenant-a" ? "tenant-b" : "tenant-a";
+        string cs = tenant == "tenant-a" ? scratch.TenantAConnectionString : scratch.TenantBConnectionString;
+        string peerCs = tenant == "tenant-a" ? scratch.TenantBConnectionString : scratch.TenantAConnectionString;
+        var observations = new List<object>();
+        var checkpoints = new List<object>();
+        var raw = new Dictionary<string, JsonElement>();
+        bool completed = false;
+        string? peerBefore = null, peerAfter = null;
+        Guid sku = Guid.Empty, warehouse = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty, right = Guid.Empty;
+        Guid manifest = Guid.Empty, plan = Guid.Empty, source = Guid.Empty;
+        try
+        {
+            await File.WriteAllTextAsync(clock, ClockStart, ct);
+            foreach (var (id, dbCs) in new[] { (tenant, cs), (peer, peerCs) })
+            {
+                await using var owned = new SqlConnection(dbCs);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    CREATE TABLE dbo.LocalDemoOwner(RunId char(32) NOT NULL PRIMARY KEY);
+                    INSERT dbo.LocalDemoOwner VALUES(@Nonce);
+                    """, new { scratch.Nonce }, cancellationToken: ct));
+                ScratchMigrator.MigrateApp03A1(dbCs, id, scratch.Nonce, field: true, settlement: true,
+                    finance: true, closeReadiness: true, tripClosure: true, successor: true);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    INSERT dbo.App02ActorRoleGrant(TenantId,ActorId,RoleCode,IsActive,ChangedBy) VALUES
+                        (@Tenant,@WarehouseActor,'warehouse',1,'B01D-fixture'),
+                        (@Tenant,@SalesActor,'sales',1,'B01D-fixture'),
+                        (@Tenant,@CashierActor,'cashier',1,'B01D-fixture');
+                    """, new { Tenant = id, WarehouseActor, SalesActor, CashierActor }, cancellationToken: ct));
+            }
+            var cfg = Configuration(scratch, clock);
+            cfg["App03:B01DVerifier"] = "true";
+            cfg["App02D4:Nonce"] = scratch.Nonce;
+            cfg["App02D4:PartnerKey"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            cfg["App02D4:Origin"] = "http://127.0.0.1:51889";
+            cfg["urls"] = "http://127.0.0.1:51889";
+            var connections = new TenantConnections(cfg, new TestEnvironment());
+            Assert.True(connections.UsesB01DVerifier);
+            var c1 = new App02c1Service(connections);
+            var commands = new App01a2CommandService(connections);
+            var sales = Principal(tenant, SalesActor, "sales");
+            var wh = Principal(tenant, WarehouseActor, "warehouse");
+            var checker = Principal(tenant, Checker, App03CommercialRules.CheckerRole);
+            await using var db = new SqlConnection(cs);
+            await db.OpenAsync(ct);
+            (trip, vehicle) = await PrepareTrip(db, tenant, "B01D-T", new DateTime(2026, 11, 23));
+
+            sku = Applied(await c1.CreateSku(sales, new(Guid.NewGuid(), "B01D-SKU", "B01D lot SKU", "EA"), ct));
+            warehouse = Applied(await c1.SaveWarehouse(wh, new(Guid.NewGuid(), null, null, "B01D-MAIN"), ct));
+            string version = (await c1.Warehouses(wh, ct)).Single(w => w.Id == warehouse).Version;
+            Guid ready = Applied(await c1.PrepareReceipt(wh, new(Guid.NewGuid(), warehouse, version, sku, "EA", "1", true), ct));
+            Applied(await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01D-EARLY", null, true,
+                [new(sku, "4", "EARLY", "2026-11-24", "12000")]), ct));
+            Applied(await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01D-LATE", null, true,
+                [new(sku, "6", "LATE", "2026-11-30", "12000")]), ct));
+            Applied(await c1.PromoteSalesStock(wh,
+                new(Guid.NewGuid(), ready, warehouse, sku, version, "10", "120000", true), ct));
+            Guid customer = Applied(await c1.SaveCustomer(sales,
+                new(Guid.NewGuid(), null, null, "B01D-C", "B01D customer"), ct));
+            var from = DateTimeOffset.Parse(ClockStart);
+            var aInput = new App03CommercialProposalInput(Guid.NewGuid(), customer, 0, from,
+                from.AddDays(7), "EXCLUSIVE", "0", 7, "1000000", [new(sku, "18000", "0")], true);
+            Guid aProposal = Applied(await c1.ProposeCommercial(sales, aInput, ct));
+            string aHash = (await c1.CommercialCatalog(checker, ct)).Proposals.Single(x => x.Id == aProposal).Hash;
+            Applied(await c1.ApproveCommercial(checker, new(Guid.NewGuid(), aProposal, aHash, true), ct));
+            var address = new C1Address("VN", "HN", "DEV", "01 B01D", "Receiver");
+            Guid selection = Applied(await c1.SelectAddress(sales,
+                new(Guid.NewGuid(), customer, null, null, null, address), ct));
+            Guid order = Applied(await commands.DraftC2(sales, new(Guid.NewGuid(), customer, trip, selection, [new(sku, 3)]), ct));
+            Guid confirm = Applied(await commands.ConfirmC2(sales, new(Guid.NewGuid(), order), ct));
+            Guid line = await db.QuerySingleAsync<Guid>(new CommandDefinition(
+                "SELECT Id FROM dbo.AOrderLine WHERE TenantId=@Tenant AND AOrderId=@Order",
+                new { Tenant = tenant, Order = order }, cancellationToken: ct));
+            Applied(await commands.ReserveC2(wh, new C2ReserveInput(Guid.NewGuid(), order, line, warehouse, 3, confirm), ct));
+            Guid quotaSource = Applied(await commands.GrantB01BQuota(wh, NewQuota(trip, warehouse, sku, 5), ct));
+            right = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT r.Id FROM dbo.StockRight r JOIN dbo.BusinessSourceLine l
+                    ON l.TenantId=r.TenantId AND l.Id=r.BusinessSourceLineId
+                WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='B';
+                """, new { Tenant = tenant, Source = quotaSource }, cancellationToken: ct));
+            Assert.Equal("APPLIED", (await commands.OpenB01BVehicle(wh,
+                new(Guid.NewGuid(), trip, right, true), ct)).Status);
+            Applied(await commands.LoadB01B(wh, new C3LoadInput(Guid.NewGuid(), trip, [new(right, 5, 4)]), ct));
+            manifest = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT Id FROM dbo.TripManifestLine WHERE TenantId=@Tenant AND StockRightId=@Right;
+                """, new { Tenant = tenant, Right = right }, cancellationToken: ct));
+
+            // Existing guarded D2 address binding and trusted cash-witness
+            // fixture boundary. The selection is a real C1 command; no sale
+            // or payment posting is pre-seeded. Evidence is not supplied by
+            // a client verification flag.
+            Guid shipTo = Guid.NewGuid();
+            await db.ExecuteAsync(new CommandDefinition("""
+                INSERT dbo.ShipToSnapshot(Id,TenantId,CustomerId,DisplayName,Address,CapturedAtUtc)
+                VALUES(@ShipTo,@Tenant,@Customer,@Recipient,@Address,@Now);
+                INSERT dbo.D2ShipToBinding(TenantId,CustomerId,ShipToSnapshotId,SelectionId)
+                VALUES(@Tenant,@Customer,@ShipTo,@Selection);
+                INSERT dbo.VerifiedCashEvidence(TenantId,EvidenceRef,TripId,CustomerId,ShipToSnapshotId,
+                    PaymentMethod,VerificationStatus,VerifiedAmount,VerifiedBy,VerifiedAtUtc)
+                SELECT @Tenant,w.Ref,@Trip,@Customer,@ShipTo,'CASH','VERIFIED',40000,@CashierActor,@Now
+                FROM (VALUES ('B01D-CASH-1'),('B01D-CASH-2'),('B01D-CASH-3')) w(Ref);
+                """, new { Tenant = tenant, Customer = customer, ShipTo = shipTo, Selection = selection,
+                    Trip = trip, address.Recipient, Address = string.Join(", ", address.Line, address.Locality,
+                        address.Region, address.Country), Now = from.UtcDateTime, CashierActor }, cancellationToken: ct));
+            foreach (var (id, dbCs) in new[] { (tenant, cs), (peer, peerCs) })
+            {
+                await using var owned = new SqlConnection(dbCs);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    CREATE TABLE dbo.LocalApp03Bootstrap(Slot int PRIMARY KEY CHECK(Slot=1), Version varchar(40) NOT NULL);
+                    INSERT dbo.LocalApp03Bootstrap VALUES(1,@DayVersion);
+                    CREATE TABLE dbo.LocalApp05Bootstrap(Slot int PRIMARY KEY CHECK(Slot=1), Version varchar(40) NOT NULL);
+                    INSERT dbo.LocalApp05Bootstrap VALUES(1,@CloseVersion);
+                    CREATE TABLE dbo.LocalApp05TripBootstrap(TripId uniqueidentifier PRIMARY KEY REFERENCES dbo.Trip(Id));
+                    INSERT dbo.LocalApp05TripBootstrap SELECT Id FROM dbo.Trip WHERE TenantId=@Tenant AND BusinessDate IS NOT NULL;
+                    """, new { Tenant = id, DayVersion = App03A1Profile.DayBootstrapVersion,
+                        CloseVersion = App03A1Profile.CloseReadinessBootstrapVersion }, cancellationToken: ct));
+            }
+            peerBefore = await Digest(peerCs);
+            using var baseFactory = scratch.CreateFactory();
+            using var factory = baseFactory.WithWebHostBuilder(builder =>
+                builder.ConfigureAppConfiguration((_, config) => config.AddConfiguration(cfg)));
+            using var http = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, SalesActor, ["sales"]);
+            using var other = SqlScratchFixture.WithTenant(factory.CreateClient(), peer, SalesActor, ["sales"]);
+            using var warehouseHttp = SqlScratchFixture.WithTenant(factory.CreateClient(), tenant, WarehouseActor, ["warehouse"]);
+
+            D2SaleInput NewSale(string cash = "B01D-CASH-1", decimal qty = 2, decimal amount = 40000) =>
+                new(SalesActor, Guid.NewGuid().ToString("N"), "B01D-S-" + Guid.NewGuid().ToString("N"),
+                    trip, customer, shipTo, selection, null, manifest, sku, qty, amount, cash);
+
+            // Literal independent oracle order: MAIN Q/V, vehicle Q/V,
+            // pool Q/allocated/free, A held, B consumed, deliveries, cash,
+            // allocation, AR gross/applied/net, COGS, custody, issue EARLY/LATE.
+            decimal[] loaded = [6,72000,4,48000,6,4,2,3,0,0,0,0,0,0,0,0,0,0,0];
+            decimal[] sold = [6,72000,2,24000,6,4,2,3,2,1,40000,40000,40000,40000,0,24000,40000,1,1];
+            decimal[] soldAll = [6,72000,0,0,6,4,2,3,4,2,80000,80000,80000,80000,0,48000,80000,1,3];
+            await Check("loaded", loaded);
+            var disabled = Configuration(scratch, clock);
+            Assert.False(new TenantConnections(disabled, new TestEnvironment()).UsesB01DVerifier);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new App01c2BPostingService(
+                new TenantConnections(disabled, new TestEnvironment())).PostB01DSale(sales, NewSale(), ct));
+            Rejected(await Send(http, route, NewSale()), "APP03_B_PRICE_PLAN_REQUIRED");
+
+            var bInput = aInput with { CommandId = Guid.NewGuid(), ExpectedVersion = 1, TermsDays = 0,
+                CreditCap = "0", Quotes = [new(sku, "20000", "0")] };
+            Guid bProposal = Applied(await c1.ProposeCommercial(sales, bInput, ct, b: true));
+            string bHash = (await c1.CommercialCatalog(checker, ct, b: true)).Proposals.Single(x => x.Id == bProposal).Hash;
+            plan = Applied(await c1.ApproveCommercial(checker,
+                new(Guid.NewGuid(), bProposal, bHash, true), ct, b: true));
+            Rejected(await Send(http, legacy, NewSale()), "APP03_B_SKU_UNSUPPORTED");
+            Rejected(await Send(http, route, NewSale(amount: 39999)), "APP03_B_EXACT_CASH_REQUIRED");
+            Rejected(await Send(http, route, NewSale("MISSING")), "CASH_EVIDENCE_NOT_VERIFIED");
+            Rejected(await Send(http, route, NewSale(qty: 0.5m, amount: 10000)), "APP03_B_UNSUPPORTED_INPUT");
+            Rejected(await Send(http, route, NewSale() with { TripManifestLineId = Guid.NewGuid() }), "B_LOADED_RIGHT_NOT_FOUND");
+            using (var denied = await other.PostAsJsonAsync(route, NewSale(), ct))
+                Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            using (var denied = await warehouseHttp.PostAsJsonAsync(route, NewSale(), ct))
+                Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            var sale = NewSale();
+            using (var result = await http.PostAsJsonAsync(preview, sale, ct))
+            {
+                Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+                var value = (await result.Content.ReadFromJsonAsync<D2SalePreview>(ct))!;
+                Assert.Equal(40000m, value.Payable);
+                Assert.Equal(40000m, value.ReceiptApplied);
+                Assert.Equal(0m, value.Receivable);
+                Assert.Equal(24000m, value.Cost);
+                observations.Add(new { stage = "preview", value });
+            }
+            await Check("no-posting-before-sale", loaded);
+
+            string beforeRollback = await Digest(cs);
+            await db.ExecuteAsync(new CommandDefinition("""
+                CREATE TRIGGER dbo.TR_B01D_Rollback ON dbo.F03LotIssue AFTER INSERT AS
+                BEGIN
+                    SET NOCOUNT ON;
+                    THROW 51995,'B01D controlled issue rollback.',1;
+                END;
+                """, cancellationToken: ct));
+            try
+            {
+                var fault = await Assert.ThrowsAsync<SqlException>(() =>
+                    new App01c2BPostingService(connections).PostB01DSale(sales, sale, ct));
+                Assert.Equal(51995, fault.Number);
+                Assert.Equal(beforeRollback, await Digest(cs));
+                using var absent = await http.GetAsync(OutcomeUrl(sale), ct);
+                Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
+                observations.Add(new { stage = "rollback", fault = fault.Number, digest = beforeRollback });
+            }
+            finally { await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_B01D_Rollback;", cancellationToken: ct)); }
+            await Check("rollback-no-effects", loaded);
+            source = Applied(await Send(http, route, sale));
+            await Check("first-sale", sold);
+            using (var lookup = await http.GetAsync(OutcomeUrl(sale), ct))
+            {
+                Assert.Equal(HttpStatusCode.OK, lookup.StatusCode);
+                var stored = (await lookup.Content.ReadFromJsonAsync<BusinessCommandOutcome>(ct))!;
+                Assert.Equal(source, stored.SourceId);
+                Assert.True(stored.Replayed);
+            }
+            var replay = await Send(http, route, sale);
+            Assert.True(replay.Replayed);
+            Assert.Equal(source, replay.SourceId);
+            Assert.Equal("CONFLICT", (await Send(http, route, sale with { ReceivedCashAmount = 39999 }, 409)).Status);
+            Assert.Equal("CONFLICT", (await Send(http, legacy, sale, 409)).Status);
+            Rejected(await Send(http, route, NewSale()), "CASH_EVIDENCE_ALREADY_USED");
+            await Check("replay-no-duplicate", sold);
+
+            // Revoke the actual grant; neither replay nor lookup is authorized.
+            await db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.App02ActorRoleGrant SET IsActive=0 WHERE TenantId=@Tenant AND ActorId=@SalesActor AND RoleCode='sales';
+                """, new { Tenant = tenant, SalesActor }, cancellationToken: ct));
+            using (var denied = await http.GetAsync(OutcomeUrl(sale), ct)) Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            using (var denied = await http.PostAsJsonAsync(route, sale, ct)) Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            await db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.App02ActorRoleGrant SET IsActive=1 WHERE TenantId=@Tenant AND ActorId=@SalesActor AND RoleCode='sales';
+                """, new { Tenant = tenant, SalesActor }, cancellationToken: ct));
+
+            // Two different signed commands and witnesses compete for the
+            // remaining two loaded units. Exactly one may consume them.
+            var race = await Task.WhenAll(Send(http, route, NewSale("B01D-CASH-2")),
+                Send(http, route, NewSale("B01D-CASH-3")));
+            Assert.Single(race, x => x.Status == "APPLIED");
+            Assert.Single(race, x => x.Status == "REJECTED" && x.ReasonCode == "B_QUOTA_INSUFFICIENT");
+            observations.Add(new { stage = "race", outcomes = race });
+            await Check("race-no-oversale", soldAll);
+
+            foreach (var (name, query) in new[] {
+                ("deliveries", "SELECT * FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND StockRightId=@Right ORDER BY Id"),
+                ("pricing", "SELECT p.* FROM dbo.App03BSalePricing p JOIN dbo.SaleDelivery d ON d.TenantId=p.TenantId AND d.Id=p.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY p.SaleDeliveryId"),
+                ("issues", "SELECT i.*,l.Code FROM dbo.F03LotIssue i JOIN dbo.SaleDelivery d ON d.TenantId=i.TenantId AND d.Id=i.DeliveryId JOIN dbo.F03Lot l ON l.TenantId=i.TenantId AND l.Id=i.LotId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY i.DeliveryId,i.LotId"),
+                ("receipts", "SELECT c.* FROM dbo.CashReceipt c JOIN dbo.SaleDelivery d ON d.TenantId=c.TenantId AND d.Id=c.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY c.Id"),
+                ("allocations", "SELECT a.* FROM dbo.ReceiptAllocation a JOIN dbo.CashReceipt c ON c.TenantId=a.TenantId AND c.Id=a.CashReceiptId JOIN dbo.SaleDelivery d ON d.TenantId=c.TenantId AND d.Id=c.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY a.Id"),
+                ("receivables", "SELECT a.* FROM dbo.ReceivableOpenItem a JOIN dbo.SaleDelivery d ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY a.Id"),
+                ("ledger", "SELECT e.* FROM dbo.LedgerEffect e JOIN dbo.SaleDelivery d ON d.TenantId=e.TenantId AND d.BusinessSourceLineId=e.BusinessSourceLineId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY e.Id"),
+                ("commands", "SELECT c.*,s.TripId FROM dbo.BusinessCommand c JOIN dbo.D2SaleCommandScope s ON s.TenantId=c.TenantId AND s.CommandRowId=c.Id WHERE c.TenantId=@Tenant AND s.TripId=@Trip ORDER BY c.Id")
+            })
+            {
+                string json = await db.QuerySingleAsync<string>(new CommandDefinition(
+                    "SELECT ISNULL((" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES),N'[]')",
+                    new { Tenant = tenant, Right = right, Trip = trip }, cancellationToken: ct));
+                raw[name] = ParseB01CEvidenceRows(json);
+            }
+            Assert.Equal(2, raw["deliveries"].GetArrayLength());
+            Assert.Equal(2, raw["pricing"].GetArrayLength());
+            Assert.All(raw["pricing"].EnumerateArray(), p =>
+            {
+                Assert.Equal(plan, p.GetProperty("PlanId").GetGuid());
+                Assert.Equal("VND", p.GetProperty("Currency").GetString());
+                Assert.Equal(20000m, p.GetProperty("UnitPrice").GetDecimal());
+            });
+            Assert.Equal(3, raw["issues"].GetArrayLength());
+            Assert.Equal(2, raw["receipts"].GetArrayLength());
+            Assert.Equal(2, raw["allocations"].GetArrayLength());
+            Assert.Equal(2, raw["receivables"].GetArrayLength());
+            Assert.Equal(12, raw["ledger"].GetArrayLength());
+            peerAfter = await Digest(peerCs);
+            Assert.Equal(peerBefore, peerAfter);
+            completed = true;
+
+            string OutcomeUrl(D2SaleInput input) => legacy + "/" + input.ProducerId + "/" + input.CommandId + "?tripId=" + trip;
+            async Task<BusinessCommandOutcome> Send(HttpClient client, string url, D2SaleInput input, int expected = 200)
+            {
+                using var response = await client.PostAsJsonAsync(url, input, ct);
+                var result = (await response.Content.ReadFromJsonAsync<BusinessCommandOutcome>(ct))!;
+                lock (observations) observations.Add(new { url, input.CommandId, expected, actual = (int)response.StatusCode, result });
+                Assert.Equal(expected, (int)response.StatusCode);
+                return result;
+            }
+            async Task Check(string stage, decimal[] expected)
+            {
+                await using var read = new SqlConnection(cs);
+                var row = (IDictionary<string, object>)await read.QuerySingleAsync(new CommandDefinition("""
+                    SELECT w.OnHandBaseQuantity AS mainQ,w.OnHandCostAmount AS mainV,
+                        v.OnHandBaseQuantity AS vehicleQ,v.OnHandCostAmount AS vehicleV,
+                        p.OnHandBaseQuantity AS poolQ,p.AllocatedBaseQuantity AS allocated,
+                        p.OnHandBaseQuantity-p.AllocatedBaseQuantity AS free,
+                        (SELECT SUM(GrantedBaseQuantity-ConsumedBaseQuantity-ReleasedBaseQuantity)
+                            FROM dbo.StockRight WHERE TenantId=@Tenant AND SkuId=@Sku AND RightKind='A') AS aHeld,
+                        r.ConsumedBaseQuantity AS bConsumed,
+                        (SELECT COUNT(*) FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND StockRightId=@Right) AS deliveries,
+                        COALESCE((SELECT SUM(c.ReceivedAmount) FROM dbo.CashReceipt c JOIN dbo.SaleDelivery d
+                            ON d.TenantId=c.TenantId AND d.Id=c.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right),0) AS cash,
+                        COALESCE((SELECT SUM(a.AppliedAmount) FROM dbo.ReceiptAllocation a JOIN dbo.CashReceipt c
+                            ON c.TenantId=a.TenantId AND c.Id=a.CashReceiptId JOIN dbo.SaleDelivery d
+                            ON d.TenantId=c.TenantId AND d.Id=c.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right),0) AS allocatedCash,
+                        COALESCE((SELECT SUM(a.OriginalAmount) FROM dbo.ReceivableOpenItem a JOIN dbo.SaleDelivery d
+                            ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right),0) AS gross,
+                        COALESCE((SELECT SUM(a.AppliedAmount) FROM dbo.ReceivableOpenItem a JOIN dbo.SaleDelivery d
+                            ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right),0) AS applied,
+                        COALESCE((SELECT SUM(a.OutstandingAmount) FROM dbo.ReceivableOpenItem a JOIN dbo.SaleDelivery d
+                            ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right),0) AS net,
+                        COALESCE((SELECT SUM(e.AmountDelta) FROM dbo.LedgerEffect e JOIN dbo.SaleDelivery d
+                            ON d.TenantId=e.TenantId AND d.BusinessSourceLineId=e.BusinessSourceLineId
+                            WHERE d.TenantId=@Tenant AND d.StockRightId=@Right AND e.EffectKey='COGS'),0) AS cogs,
+                        COALESCE((SELECT SUM(e.AmountDelta) FROM dbo.LedgerEffect e JOIN dbo.SaleDelivery d
+                            ON d.TenantId=e.TenantId AND d.BusinessSourceLineId=e.BusinessSourceLineId
+                            WHERE d.TenantId=@Tenant AND d.StockRightId=@Right AND e.EffectKey='CASH-CUSTODY'),0) AS custody,
+                        COALESCE((SELECT SUM(i.Quantity) FROM dbo.F03LotIssue i JOIN dbo.SaleDelivery d
+                            ON d.TenantId=i.TenantId AND d.Id=i.DeliveryId JOIN dbo.F03Lot l
+                            ON l.TenantId=i.TenantId AND l.Id=i.LotId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right AND l.Code='EARLY'),0) AS early,
+                        COALESCE((SELECT SUM(i.Quantity) FROM dbo.F03LotIssue i JOIN dbo.SaleDelivery d
+                            ON d.TenantId=i.TenantId AND d.Id=i.DeliveryId JOIN dbo.F03Lot l
+                            ON l.TenantId=i.TenantId AND l.Id=i.LotId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right AND l.Code='LATE'),0) AS late
+                    FROM dbo.PhysicalStockBalance w
+                    JOIN dbo.PhysicalStockBalance v ON v.TenantId=w.TenantId AND v.SkuId=w.SkuId AND v.StockLocationId=@Vehicle
+                    JOIN dbo.StockPool p ON p.TenantId=w.TenantId AND p.StockLocationId=w.StockLocationId AND p.SkuId=w.SkuId
+                    JOIN dbo.StockRight r ON r.TenantId=w.TenantId AND r.Id=@Right
+                    WHERE w.TenantId=@Tenant AND w.StockLocationId=@Warehouse AND w.SkuId=@Sku;
+                    """, new { Tenant = tenant, Sku = sku, Warehouse = warehouse, Vehicle = vehicle, Right = right },
+                    cancellationToken: ct));
+                var actual = row.Values.Select(Convert.ToDecimal).ToArray();
+                checkpoints.Add(new { stage, columns = row.Keys.ToArray(), expected, actual });
+                Assert.Equal(expected, actual);
+            }
+        }
+        finally
+        {
+            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01d-{tenant}-lot-sale",
+                new { schema = "DEV_B01D_LOT_SALE_SQL_V1", scope = "SIGNED_TESTSERVER_SQL_ISOLATED",
+                    tenant, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
+                        Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
+                    workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
+                    runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, peerBefore, peerAfter, observations, checkpoints, raw },
+                CancellationToken.None);
+            File.Delete(clock);
+            Directory.Delete(directory);
+        }
+    }
+}
