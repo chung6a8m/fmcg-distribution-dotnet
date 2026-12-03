@@ -514,7 +514,8 @@ public sealed partial class B01BCommandJourneyTests
         return client;
     }
 
-    private static async Task<App01e4ApiProcess> StartB01BProcess(SqlScratchFixture scratch, string key, CancellationToken ct)
+    private static async Task<App01e4ApiProcess> StartB01BProcess(SqlScratchFixture scratch, string key, CancellationToken ct,
+        bool b01d = false, bool browser = false)
     {
         string? root = AppContext.BaseDirectory;
         while (root is not null && !File.Exists(Path.Combine(root, "FmcgDms.slnx")))
@@ -535,6 +536,8 @@ public sealed partial class B01BCommandJourneyTests
         start.ArgumentList.Add(assembly);
         start.ArgumentList.Add(scratch.Nonce);
         start.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (b01d) start.ArgumentList.Add("b01d");
+        start.Environment["B01D_VERIFIER_BROWSER"] = browser ? "1" : "0";
         start.Environment["ASPNETCORE_ENVIRONMENT"] = "IntegrationTest";
         start.Environment["DOTNET_ENVIRONMENT"] = "IntegrationTest";
         start.Environment["ASPNETCORE_PREVENTHOSTINGSTARTUP"] = "true";
@@ -557,7 +560,10 @@ public sealed partial class B01BCommandJourneyTests
                     if (response.IsSuccessStatusCode)
                     {
                         var body = await response.Content.ReadFromJsonAsync<JsonElement>(ready.Token);
-                        Assert.Equal("B01B_TEST_PROCESS_ONLY", body.GetProperty("scope").GetString());
+                        if (b01d)
+                            Assert.Equal("B01D_TEST_PROCESS_ONLY", body.GetProperty("verifierScope").GetString());
+                        else
+                            Assert.Equal("B01B_TEST_PROCESS_ONLY", body.GetProperty("scope").GetString());
                         Assert.Equal(scratch.Nonce, body.GetProperty("nonce").GetString());
                         Assert.Equal(host.Pid, body.GetProperty("pid").GetInt32());
                         return host;

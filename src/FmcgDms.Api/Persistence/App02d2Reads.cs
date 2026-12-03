@@ -18,12 +18,17 @@ public sealed partial class App01c2BPostingService
         """;
 
     private async Task<T> ReadD2<T>(ClaimsPrincipal user, Guid? trip,
-        Func<SqlConnection, SqlTransaction, string, string, Task<T>> read, CancellationToken ct)
+        Func<SqlConnection, SqlTransaction, string, string, Task<T>> read, CancellationToken ct, bool b01d = false)
     {
         string tenant = App02a3Sql.Tenant(user);
         string actor = App02a3Sql.Actor(user);
         await using var db = await OpenD2(user, ct);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        if (b01d)
+        {
+            await App02a3Sql.RequireRole(db, tx, tenant, actor, "sales", ct);
+            await LockAsync(db, tx, "APP03:GR:WRITE:" + tenant, ct);
+        }
         if (trip is Guid tripId)
         {
             await RequireD2Writer(db, tx, tenant, actor, tripId, ct);
@@ -119,6 +124,8 @@ public sealed partial class App01c2BPostingService
                 SELECT CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM dbo.Trip WHERE TenantId=@Tenant AND Id=@Trip
                     AND BusinessDate={App03FieldB.BusinessDate}) THEN 1 ELSE 0 END);
                 """, new { Tenant = tenant, Trip = tripId }, tx, ct)) : null;
+            if (B01DEnabled && currentDay == true)
+                presentedLines = presentedLines.Concat(await ReadB01DWorkspaceLines(db, tx, tenant, tripId, ct)).ToArray();
             D2CashOption[]? cash = currentDay == true ? (await db.QueryAsync<D2CashOption>(Sql($"""
                 SELECT e.EvidenceRef,e.CustomerId,e.ShipToSnapshotId,e.VerifiedAmount AS Amount
                 FROM dbo.VerifiedCashEvidence e
@@ -142,8 +149,8 @@ public sealed partial class App01c2BPostingService
             return new D2Workspace(tripId, presentedLines, selections.GroupBy(s => (s.CustomerId, s.CustomerLabel))
                 .Select(c => new D2CustomerOption(c.Key.CustomerId, c.Key.CustomerLabel, c
                     .Select(s => new D2SelectionOption(s.SelectionId, s.ShipToSnapshotId, s.OutletId, s.Label)).ToArray()))
-                .ToArray(), cash, recent, currentDay);
-        }, ct);
+                .ToArray(), cash, recent, currentDay) { LotSaleVerifier = B01DEnabled };
+        }, ct, b01d: B01DEnabled);
 
     private sealed record D2StoredOutcome(string Status, string OutcomeCode, string? ReasonCode, Guid? SourceId);
 

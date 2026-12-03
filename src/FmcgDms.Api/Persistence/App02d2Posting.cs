@@ -13,7 +13,7 @@ public sealed partial class App01c2BPostingService
     private const decimal D2FixtureUnitPrice = 10m;
     private sealed record D2PostingContext(Guid SelectionId, Guid? OutletId, D2PreviewResult? Preview = null,
         bool D3Mode = false, D3Price? Price = null, bool D3Runtime = false, bool Field = false,
-        App01a2CommandService.FieldBPrice? FieldPrice = null);
+        App01a2CommandService.FieldBPrice? FieldPrice = null, bool B01D = false);
     private sealed class D2PreviewResult
     {
         internal D2SalePreview? Value { get; set; }

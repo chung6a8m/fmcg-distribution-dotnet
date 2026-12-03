@@ -7,14 +7,14 @@ const d2Api = '/api/synthetic/app02d2'
 type Trip = { tripId: string; label: string; canSell?: boolean }
 type Line = {
   tripManifestLineId: string; skuId: string; availableQuantity: number | string; unitPrice: number | string | null
-  skuLabel: string
+  skuLabel: string; lotTracked?: boolean
 }
 type Selection = { selectionId: string; shipToSnapshotId: string; outletId: string | null; label: string; outletLabel?: string }
 type Customer = { customerId: string; label: string; selections: Selection[] }
 type Cash = { evidenceRef: string; customerId: string; shipToSnapshotId: string; amount: number }
 type SaleSource = { sourceId: string; commandId: string; quantity: number; payable: number }
 type Catalog = {
-  tripId: string; lines: Line[]; customers: Customer[]; verifiedCash?: Cash[]; recentSales?: SaleSource[]; currentDay?: boolean
+  tripId: string; lines: Line[]; customers: Customer[]; verifiedCash?: Cash[]; recentSales?: SaleSource[]; currentDay?: boolean; lotSaleVerifier?: boolean
 }
 type Session = { identity: Identity; token: string; trips: Trip[] }
 type SaleInput = {
@@ -23,6 +23,8 @@ type SaleInput = {
   outletId: string | null; tripManifestLineId: string; skuId: string; baseQuantity: number
   receivedCashAmount: number; verificationEvidenceRef: string
   pendingBankEvidenceRef: string | null; customerCreditReservationId: string | null
+  // Local recovery metadata only. Never serialize it into the strict D2 DTO.
+  lane?: 'lot-v1'
 }
 type Preview = {
   payable: number; receiptApplied: number; creditApplied: number; receivable: number; creditIssued: number; pendingBank: boolean
@@ -59,8 +61,19 @@ function restore(identity: Identity, resultTrip?: string): SaleInput | null {
     if (!stored) return null
     const command = JSON.parse(stored) as SaleInput
     return command.producerId === identity.actorId && guidPattern.test(command.commandId) &&
-      guidPattern.test(command.tripId) && (!resultTrip || command.tripId === resultTrip) ? command : null
+      guidPattern.test(command.tripId) && (command.lane === undefined || command.lane === 'lot-v1') &&
+      (!resultTrip || command.tripId === resultTrip) ? command : null
   } catch { return null }
+}
+
+function salePath(command: SaleInput, action: 'preview' | 'sales') {
+  return command.lane === 'lot-v1' ? '/b01d/' + action : '/' + action
+}
+
+function salePayload(command: SaleInput) {
+  // Keep the stored original lane on replay; only the server DTO is sent.
+  const { lane: _lane, ...payload } = command
+  return JSON.stringify(payload)
 }
 
 function value(data: FormData, key: string) {
@@ -200,7 +213,7 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
     const bankRef = paymentMode === 'bank' ? value(data, 'bankRef') : null
     const cashRef = paymentMode === 'cash' ? value(data, 'cashRef') : ''
     const creditRef = paymentMode === 'cash' ? value(data, 'creditRef') || null : null
-    if (!customer || !selection || !line || !validPositive(quantity, 3) ||
+    if (!customer || !selection || !line || (line.lotTracked && (!field || !catalog.lotSaleVerifier)) || !validPositive(quantity, 3) ||
         (field && (!witness || !Number.isInteger(Number(quantity)))) ||
         (paymentMode === 'bank' ? !bankRef : !cashRef || !validPositive(cash, 4)) ||
         (creditRef && !guidPattern.test(creditRef))) {
@@ -215,11 +228,12 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
       tripManifestLineId: line.tripManifestLineId, skuId: line.skuId, baseQuantity: Number(quantity),
       receivedCashAmount: paymentMode === 'bank' ? 0 : Number(cash), verificationEvidenceRef: cashRef,
       pendingBankEvidenceRef: bankRef, customerCreditReservationId: creditRef,
+      ...(line.lotTracked ? { lane: 'lot-v1' as const } : {}),
     }
     const token = session.token
     void work(async () => {
       setSource('')
-      const response = await requestSalesApi(d2Api, token, '/preview', JSON.stringify(command))
+      const response = await requestSalesApi(d2Api, token, salePath(command, 'preview'), salePayload(command))
       if ([401, 403, 404].includes(response.status)) throw new HttpError(response.status)
       const result = await response.json() as Preview & { status?: string; reasonCode?: string }
       if (!response.ok || result.status === 'REJECTED') {
@@ -244,8 +258,8 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
       setSource('')
       try {
         const path = lookup ?
-          `/sales/${encodeURIComponent(command.producerId)}/${encodeURIComponent(command.commandId)}?tripId=${encodeURIComponent(command.tripId)}` : '/sales'
-        const response = await requestSalesApi(d2Api, token, path, lookup ? undefined : JSON.stringify(command))
+          `/sales/${encodeURIComponent(command.producerId)}/${encodeURIComponent(command.commandId)}?tripId=${encodeURIComponent(command.tripId)}` : salePath(command, 'sales')
+        const response = await requestSalesApi(d2Api, token, path, lookup ? undefined : salePayload(command))
         if (response.status === 401 || response.status === 403) {
           setNotice('Quyền bán hiện hành không hợp lệ. Yêu cầu gốc được giữ để tra cứu.')
           return
@@ -294,6 +308,7 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
   const selection = customer?.selections.find(item => item.selectionId === selectionId)
   const cashOptions = catalog?.verifiedCash?.filter(item => item.customerId === customerId
     && item.shipToSnapshotId === selection?.shipToSnapshotId) ?? []
+  const visibleLines = catalog?.lines.filter(line => !line.lotTracked || (field && catalog.lotSaleVerifier)) ?? []
   const Page = field ? 'section' : 'main'
 
   return <Page className={field ? 'sales-pane' : 'page c1-page sales-pane'}>
@@ -308,7 +323,8 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
         }}>Đổi phiên DEV</Button>}
       </div>
     </header> : <header><h2>Bán và giao hàng B</h2>
-      <p>EA nguyên, hàng không quản lý lô. Thanh toán đủ bằng tiền mặt đã xác minh, theo giá VND và thuế suất 0% của dữ liệu DEV.</p>
+      <p>{catalog?.lotSaleVerifier ? 'Verifier B01D · EA nguyên, dòng hàng theo lô xuất FEFO. Giá B đã duyệt, tiền mặt VND đã xác minh.' :
+        'EA nguyên, hàng không quản lý lô. Thanh toán đủ bằng tiền mặt đã xác minh, theo giá VND và thuế suất 0% của dữ liệu DEV.'}</p>
     </header>}
     {!session ? workspaceToken ? <Button disabled={blocked} onClick={() => connectToken(workspaceToken)}>Tải chuyến bán B</Button>
       : <form className="panel panel-content c1-sign-in" onSubmit={signIn}>
@@ -326,11 +342,11 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
           <Button disabled={blocked} onClick={() => resolve(latest, true)}>Mở lại kết quả</Button>}
       </section>
       {catalog && <section className="panel panel-content" aria-label="Thông tin giao dịch">
-        {catalog.lines.length ? <form key={catalog.tripId} onSubmit={showPreview}>
+        {visibleLines.length ? <form key={catalog.tripId} onSubmit={showPreview}>
           <fieldset className="sales-filter" disabled={busy || !!pending || !!review}>
-            <Choices name="manifest" label="Dòng hàng B" options={catalog.lines.map(line => ({
+            <Choices name="manifest" label="Dòng hàng B" options={visibleLines.map(line => ({
               id: line.tripManifestLineId,
-              label: `${line.skuLabel} · Còn ${line.availableQuantity} EA` + (field ? '' : ` · Giá ${line.unitPrice}`),
+              label: `${line.skuLabel} · Còn ${line.availableQuantity} EA` + (line.lotTracked ? ' · Lô / FEFO' : '') + (field ? '' : ` · Giá ${line.unitPrice}`),
             }))} />
             <Choices name="customer" label="Khách hàng" value={customerId}
               options={catalog.customers.map(item => ({ id: item.customerId, label: item.label }))}
@@ -362,6 +378,7 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
       {review && <section className="panel panel-content" aria-labelledby="b-sale-review">
         <h2 id="b-sale-review">Xác nhận giao dịch</h2>
         <ul>
+          {review.command.lane === 'lot-v1' && <li>Hàng theo lô · Giá B được server kiểm tra khi ghi.</li>}
           <li>Phải trả {money(review.preview.payable)}</li>
           {review.preview.pendingBank && <li>Ngân hàng chờ xác minh</li>}
           <li>Tiền đã xác minh áp vào giao dịch {money(review.preview.receiptApplied)}</li>
@@ -377,6 +394,7 @@ export function BSaleWorkspace({ workspaceToken, startTrip, requestedTrip, onTri
       {pending && <section className="panel panel-content" aria-labelledby="b-sale-recovery">
         <h2 id="b-sale-recovery">Khôi phục yêu cầu</h2>
         {field && <p>Chuyến nguồn: {tripLabel(pending.tripId)}</p>}
+        {pending.lane === 'lot-v1' && <p>Yêu cầu bán B theo lô — giữ nguyên đường gửi gốc.</p>}
         <p className="c3-source">Mã yêu cầu {pending.commandId}</p>
         <div className="button-row">
           <Button disabled={blocked} onClick={() => resolve(pending, true)}>Tra cứu yêu cầu</Button>
