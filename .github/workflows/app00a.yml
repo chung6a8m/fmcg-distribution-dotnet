@@ -811,6 +811,8 @@ jobs:
         run: ./scripts/Verify-App02A4.ps1
       - name: Fail closed on B01D raw lot sale, return and TCP recovery
         run: python -B tools/verify_b01d_sql.py --mode core --source "${{ github.event.pull_request.head.sha || github.sha }}"
+      - name: Fail closed on B01E.1 signed daily close raw evidence
+        run: python -B tools/verify_b01e1_sql.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Verify MTP test evidence exists
         shell: pwsh
         run: |
