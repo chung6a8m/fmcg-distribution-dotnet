@@ -180,7 +180,8 @@ internal static class B01E3AdmissionEvidence
             var sql = new List<WarehouseCommand>();
             foreach (var receipt in receipts)
                 sql.Add(await Warehouse(receipt, receipts.Single(r => r.Tenant != receipt.Tenant)));
-            Require(businessAfter.SequenceEqual(await DevF01Evidence.Capture(run, BusinessTables)), "Stop changed business rows.");
+            var businessAfterStop = await DevF01Evidence.Capture(run, BusinessTables);
+            Require(businessAfter.SequenceEqual(businessAfterStop), "Stop changed business rows.");
             var stage = new Stage(phase, date, host.WebUrl, host.ApiPid, host.VitePid, receipts.ToArray(),
                 dbBefore, dbAfter, sql.ToArray(), businessBefore, businessAfter, denials.ToArray(),
                 api.HasExited, vite.HasExited, oldCredentialStatus);
