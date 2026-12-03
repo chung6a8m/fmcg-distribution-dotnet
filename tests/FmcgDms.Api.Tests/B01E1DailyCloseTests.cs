@@ -415,10 +415,10 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(3m, bRight.GetProperty("ReleasedBaseQuantity").GetDecimal());
             if (mixed)
             {
-                var aRight = Assert.Single(raw["aRights"].EnumerateArray());
-                Assert.Equal(3m, aRight.GetProperty("GrantedBaseQuantity").GetDecimal());
-                Assert.Equal(0m, aRight.GetProperty("ConsumedBaseQuantity").GetDecimal());
-                Assert.Equal(0m, aRight.GetProperty("ReleasedBaseQuantity").GetDecimal());
+                var originARight = Assert.Single(raw["aRights"].EnumerateArray());
+                Assert.Equal(3m, originARight.GetProperty("GrantedBaseQuantity").GetDecimal());
+                Assert.Equal(0m, originARight.GetProperty("ConsumedBaseQuantity").GetDecimal());
+                Assert.Equal(0m, originARight.GetProperty("ReleasedBaseQuantity").GetDecimal());
             }
             else Assert.Empty(raw["aRights"].EnumerateArray());
             var released = Assert.Single(raw["release"].EnumerateArray());
@@ -461,13 +461,15 @@ public sealed partial class B01BCommandJourneyTests
                 await File.WriteAllTextAsync(clock, from.AddDays(1).UtcDateTime.ToString("O"), ct);
                 await using var nextHost = await StartB01BProcess(scratch, key, ct, b01d: true, b01e: true);
                 Assert.NotEqual(firstPid, nextHost.Pid);
-                Assert.Equal(dbBefore, await RecoveryDbIdentity(cs));
-                Assert.Equal(peerIdentity, await RecoveryDbIdentity(peerCs));
+                var dbAfter = await RecoveryDbIdentity(cs);
+                var peerAfterRestart = await RecoveryDbIdentity(peerCs);
+                Assert.Equal(dbBefore, dbAfter);
+                Assert.Equal(peerIdentity, peerAfterRestart);
                 string afterRestart = await B01E1PeerDigest(cs);
                 Assert.Equal(beforeRestart, afterRestart);
                 observations.Add(new { stage = "day2-restart", result = new { firstPid, nextPid = nextHost.Pid,
                     firstExited = true, dbIdentityStable = true, peerIdentityStable = true, beforeRestart, afterRestart,
-                    businessDate = "2026-11-24" } });
+                    dbBefore, dbAfter, peerIdentity, peerAfterRestart, businessDate = "2026-11-24" } });
                 using var nextOps = RecoveryClient(nextHost.BaseAddress, tenant, opsActor, "tenant_ops", key);
                 using var nextKho = RecoveryClient(nextHost.BaseAddress, tenant, WarehouseActor, "warehouse", key);
                 using var nextField = RecoveryClient(nextHost.BaseAddress, tenant, SalesActor, "sales", key);
@@ -481,10 +483,20 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Equal("APPLIED", historical.GetProperty("status").GetString());
                 string unchanged = await B01E1PeerDigest(cs);
                 await Denied(nextField, saleUrl, sale with { BaseQuantity = 1 }, HttpStatusCode.Conflict, "day2-b-conflict");
-                Assert.Equal(unchanged, await B01E1PeerDigest(cs));
+                var afterBConflict = await B01E1PeerDigest(cs);
+                Assert.Equal(unchanged, afterBConflict);
+                observations.Add(new { stage = "day2-b-conflict-stable", result = new { before = unchanged, after = afterBConflict } });
 
                 string successorRoute = tripUrl + "/a-remainders/" + aLine;
+                var beforePeerDenial = await B01E1PeerDigest(cs);
+                var peerBeforeDenial = await B01E1PeerDigest(peerCs);
                 await Denied(nextPeer, successorRoute + "/successors", null, HttpStatusCode.Forbidden, "day2-peer-successors");
+                var afterPeerDenial = await B01E1PeerDigest(cs);
+                var peerAfterDenial = await B01E1PeerDigest(peerCs);
+                Assert.Equal(beforePeerDenial, afterPeerDenial);
+                Assert.Equal(peerBeforeDenial, peerAfterDenial);
+                observations.Add(new { stage = "day2-peer-denial-stable", result = new { before = beforePeerDenial,
+                    after = afterPeerDenial, peerBefore = peerBeforeDenial, peerAfter = peerAfterDenial } });
                 var state = await Get(nextOps, successorRoute + "/successors", "day2-successors");
                 Assert.Equal(aConfirm, state.GetProperty("confirmSourceId").GetGuid());
                 Assert.Equal(3m, ReadNumber(state.GetProperty("remaining")));
@@ -508,7 +520,9 @@ public sealed partial class B01BCommandJourneyTests
                 string transferDigest = await B01E1PeerDigest(cs);
                 await Denied(nextOps, successorRoute + "/transfer-held", transfer with { Quantity = 2 },
                     HttpStatusCode.Conflict, "day2-transfer-conflict");
-                Assert.Equal(transferDigest, await B01E1PeerDigest(cs));
+                var afterTransferConflict = await B01E1PeerDigest(cs);
+                Assert.Equal(transferDigest, afterTransferConflict);
+                observations.Add(new { stage = "day2-transfer-conflict-stable", result = new { before = transferDigest, after = afterTransferConflict } });
                 journey["transfer-pending"] = await Rows("""
                     SELECT h.*,l.LotId,l.NeverLoaded AS LotNeverLoaded,l.Returned AS LotReturned,k.Code
                     FROM dbo.App05AHeldTransfer h JOIN dbo.App05AHeldTransferLot l
@@ -594,9 +608,14 @@ public sealed partial class B01BCommandJourneyTests
                 var nextReady = await Get(nextOps, nextUrl, "day2-ready");
                 Assert.True(nextReady.GetProperty("canClose").GetBoolean());
                 Assert.Equal("READY", nextReady.GetProperty("state").GetString());
-                var nextClose = await Post(nextOps, nextUrl + "/close",
-                    new { commandId = Guid.NewGuid(), expectedRevision = nextReady.GetProperty("revision").GetString() }, "day2-close");
+                var nextCloseInput = new { commandId = Guid.NewGuid(), expectedRevision = nextReady.GetProperty("revision").GetString() };
+                var nextClose = await Post(nextOps, nextUrl + "/close", nextCloseInput, "day2-close");
                 Assert.Equal("CLOSED", nextClose.GetProperty("status").GetString());
+                var nextCloseReplay = await Post(nextOps, nextUrl + "/close", nextCloseInput, "day2-close-replay");
+                Assert.True(JsonElement.DeepEquals(nextClose, nextCloseReplay));
+                var nextClosure = await Get(nextOps, nextUrl + "/closure", "day2-successor-closure");
+                Assert.True(JsonElement.DeepEquals(nextClose, nextClosure.GetProperty("closure")));
+                Assert.Equal(0, nextClosure.GetProperty("currentOpenWorkCount").GetInt32());
                 var originLookup = await Get(nextOps, tripUrl + "/closure", "day2-origin-closure");
                 Assert.True(JsonElement.DeepEquals(closeReceipt, originLookup.GetProperty("closure")));
                 Assert.Equal(0, originLookup.GetProperty("currentOpenWorkCount").GetInt32());
@@ -623,7 +642,12 @@ public sealed partial class B01BCommandJourneyTests
                     ("confirmed-after", "SELECT * FROM dbo.AConfirmedLineSnapshot WHERE TenantId=@Tenant AND AOrderLineId=@Line"),
                     ("closure-after", "SELECT TenantId,TripId,ClosureId,ActorId,CommandId,ExpectedRevision,Status,OpenWorkCount,HandoffId,JSON_QUERY(Snapshot) AS Snapshot FROM dbo.App05TripClosure WHERE TenantId=@Tenant AND TripId=@Trip"),
                     ("final-trips", "SELECT Id,Status,BusinessDate FROM dbo.Trip WHERE TenantId=@Tenant AND Id IN (@Trip,@NextTrip)"),
-                    ("final-deliveries", "SELECT Id,TripId,RightKind,BaseQuantity,PayableAmount,BusinessSourceId FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND SkuId=@Sku"),
+                    ("successor-closure", "SELECT TenantId,TripId,ClosureId,ActorId,CommandId,ExpectedRevision,Status,OpenWorkCount,HandoffId,JSON_QUERY(Snapshot) AS Snapshot FROM dbo.App05TripClosure WHERE TenantId=@Tenant AND TripId=@NextTrip"),
+                    ("successor-unload", "SELECT * FROM dbo.D3TripUnload WHERE TenantId=@Tenant AND TripId=@NextTrip"),
+                    ("successor-opening", "SELECT SnapshotCode,BaseQuantity,CostAmount,StockLocationId,SkuId FROM dbo.PhysicalStockOpening WHERE TenantId=@Tenant AND StockLocationId=@NextVehicle AND SkuId=@Sku"),
+                    ("successor-cash", "SELECT (SELECT COUNT(*) FROM dbo.CashReceipt WHERE TenantId=@Tenant AND TripId=@NextTrip) AS Receipts,(SELECT COUNT(*) FROM dbo.CashHandoverOffer WHERE TenantId=@Tenant AND TripId=@NextTrip) AS Offers,(SELECT COUNT(*) FROM dbo.CashHandoverAcceptance WHERE TenantId=@Tenant AND TripId=@NextTrip) AS Acceptances,(SELECT COUNT(*) FROM dbo.LedgerEffect e JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId WHERE s.TenantId=@Tenant AND s.TripId=@NextTrip AND e.LedgerKind IN ('CUSTODY','FUND')) AS LedgerEffects"),
+                    ("final-balances", "SELECT StockLocationId,OnHandBaseQuantity,OnHandCostAmount FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant AND SkuId=@Sku"),
+                    ("final-deliveries", "SELECT Id,TripId,RightKind,BaseQuantity,PayableAmount,CostAmount,BusinessDate,BusinessSourceId FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND SkuId=@Sku"),
                     ("final-pool", "SELECT OnHandBaseQuantity,AllocatedBaseQuantity FROM dbo.StockPool WHERE TenantId=@Tenant AND StockLocationId=@Warehouse AND SkuId=@Sku")
                 })
                     journey[name] = await Rows(query, args);

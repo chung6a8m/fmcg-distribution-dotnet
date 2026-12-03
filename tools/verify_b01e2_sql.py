@@ -46,9 +46,20 @@ def verify(r, source, checkout, run, attempt):
             eqid(ret["StockRightId"], ids["aRight"]) and eqid(ret["TripManifestLineId"], ids["aManifest"]) and
             eqid(ret["LotId"], al["LotId"]) and eqid(ret["TripUnloadId"], r["raw"]["closure"][0]["HandoffId"]), "returned A lineage")
     restart = o["day2-restart"]
-    require(restart["firstPid"] != restart["nextPid"] and restart["firstExited"] is True and
-            restart["dbIdentityStable"] is True and restart["peerIdentityStable"] is True and
-            restart["beforeRestart"] == restart["afterRestart"] and restart["businessDate"] == "2026-11-24", "restart")
+    def digest(value):
+        return isinstance(value, str) and len(value) == 64 and all(c in "0123456789ABCDEF" for c in value)
+    require(restart["firstPid"] > 0 and restart["nextPid"] > 0 and restart["firstPid"] != restart["nextPid"] and
+            restart["firstExited"] is True and restart["dbIdentityStable"] is True and restart["peerIdentityStable"] is True and
+            digest(restart["beforeRestart"]) and restart["beforeRestart"] == restart["afterRestart"] and
+            restart["businessDate"] == "2026-11-24", "restart")
+    main_db, peer_db = restart["dbBefore"], restart["peerIdentity"]
+    require(main_db == restart["dbAfter"] and peer_db == restart["peerAfterRestart"] and
+            main_db["databaseId"] != peer_db["databaseId"], "database identity across restart")
+    for db, tenant, slot in ((main_db, r["tenant"], "A" if r["tenant"] == "tenant-a" else "B"),
+                             (peer_db, "tenant-b" if r["tenant"] == "tenant-a" else "tenant-a",
+                              "B" if r["tenant"] == "tenant-a" else "A")):
+        require(db["nonce"] == db["owner"] == r["fixtureNonce"] and db["tenant"] == tenant and
+                db["name"] == f"Fmcg_App00_{r['fixtureNonce']}_{slot}" and db["versions"], "owned database identity")
     require(eqid(o["day2-historical-b-lookup"]["sourceId"], r["source"]), "historical B lookup")
     for stage, expected in {
         "day2-b-conflict": 409, "day2-peer-successors": 403, "day2-transfer-conflict": 409,
@@ -56,7 +67,12 @@ def verify(r, source, checkout, run, attempt):
         "day2-revoked-b-replay": 403, "day2-revoked-a-lookup": 403, "day2-revoked-a-replay": 403,
     }.items():
         require(o[stage]["httpStatus"] == expected, stage)
-    require(o["day2-denials-stable"]["before"] == o["day2-denials-stable"]["after"], "no denial effects")
+    for stage in ("day2-b-conflict-stable", "day2-peer-denial-stable",
+                  "day2-transfer-conflict-stable", "day2-denials-stable"):
+        witness = o[stage]
+        require(digest(witness["before"]) and witness["before"] == witness["after"], stage)
+    peer_denial = o["day2-peer-denial-stable"]
+    require(digest(peer_denial["peerBefore"]) and peer_denial["peerBefore"] == peer_denial["peerAfter"], "peer denial effects")
     require(o["day2-bind"] == o["day2-bind-replay"] and o["day2-transfer"] == o["day2-transfer-replay"], "successor exact replay")
     b = one(j["binding"], "binding")
     require(b["Quantity"] == 3 and all(eqid(b[k], v) for k, v in {
@@ -95,7 +111,12 @@ def verify(r, source, checkout, run, attempt):
                 "StockRightId": ids["nextRight"], "AOrderId": ids["aOrder"], "AOrderLineId": r["aLine"],
                 "TripManifestLineId": ids["nextManifest"], "BusinessSourceId": ids["nextSource"]}.items()), "A delivery lineage")
     ar = one(j["successor-ar"], "A receivable")
-    require(eqid(ar["SaleDeliveryId"], ids["nextDelivery"]) and ar["OutstandingAmount"] == 54000, "A receivable")
+    require(eqid(ar["SaleDeliveryId"], ids["nextDelivery"]) and
+            eqid(ar["BusinessSourceLineId"], d["BusinessSourceLineId"]) and
+            ar["TenantId"] == r["tenant"] and ar["RightKind"] == "A" and
+            (ar["OriginalAmount"], ar["AppliedAmount"], ar["OutstandingAmount"]) == (54000, 0, 54000) and
+            d["BusinessDate"][:10] == "2026-11-24" and ar["DueBusinessDate"][:10] == "2026-12-01" and
+            d["CostAmount"] == 36000, "A receivable, frozen terms and cost")
     f = one(j["successor-finance"], "A D4 line")
     require(f["Status"] == "RECONCILED_OK" and eqid(f["DeliveryId"], ids["nextDelivery"]) and
             eqid(f["ReportId"], ids["nextReport"]) and eqid(f["SourceLineId"], d["BusinessSourceLineId"]), "A accounting lineage")
@@ -107,14 +128,50 @@ def verify(r, source, checkout, run, attempt):
             eqid(o["day2-load-replay"]["sourceId"], ids["loadSource"]), "original-command recovery")
     require(j["confirmed-before"] == j["confirmed-after"] and len(j["confirmed-before"]) == 1 and
             j["closure-before"] == j["closure-after"] == r["raw"]["closure"], "immutable confirmation and closure")
+    confirmed = one(j["confirmed-before"], "original confirmation")
+    require(confirmed["TenantId"] == r["tenant"] and
+            (confirmed["ConfirmedBaseQuantity"], confirmed["UnitPriceSnapshot"], confirmed["TermsDaysSnapshot"]) == (3, 18000, 7) and
+            all(eqid(confirmed[k], v) for k, v in {"AOrderId": ids["aOrder"], "AOrderLineId": r["aLine"],
+                "TripId": r["trip"], "ConfirmBusinessSourceId": ids["aConfirm"], "SkuId": r["sku"]}.items()), "frozen A confirmation")
     require(o["day2-origin-closure"]["closure"] == o["close"] and o["day2-origin-closure"]["currentOpenWorkCount"] == 0, "original closure remains immutable")
     work = one([x for x in o["day2-work"]["work"] if eqid(x["tripId"], r["trip"]) and eqid(x["sourceId"], r["aLine"])], "completed work")
     require(work["status"] == "COMPLETED" and len(work["completionSourceIds"]) == 1 and
             eqid(work["completionSourceIds"][0], ids["nextSource"]), "source-bound work resolution")
     require(o["day2-ready"]["canClose"] is True and o["day2-close"]["status"] == "CLOSED", "successor close")
-    require(Counter(x["Status"] for x in j["final-trips"]) == Counter({"CLOSED": 1, "CLOSED_WITH_OPEN_CASES": 1}), "final trips")
-    require(Counter((x["RightKind"], x["BaseQuantity"], x["PayableAmount"]) for x in j["final-deliveries"]) ==
-            Counter({("A", 3, 54000): 1, ("B", 2, 40000): 1}), "exactly two sales / no duplicate")
+    close = o["day2-close"]
+    closure = one(j["successor-closure"], "SQL successor closure")
+    require(close == o["day2-close-replay"] == o["day2-successor-closure"]["closure"] and
+            o["day2-successor-closure"]["currentOpenWorkCount"] == 0 and
+            closure["TenantId"] == r["tenant"] and closure["ActorId"] == "b01e1-ops" and
+            closure["Status"] == "CLOSED" and closure["OpenWorkCount"] == close["openWorkCount"] == 0 and
+            eqid(closure["TripId"], ids["nextTrip"]) and closure["Snapshot"] == close["snapshot"] and
+            closure["ExpectedRevision"].upper() == o["day2-ready"]["revision"].upper(), "SQL successor closure scope")
+    for sql_key, http_key in (("TripId", "tripId"), ("ClosureId", "closureId"), ("CommandId", "commandId"), ("HandoffId", "handoffId")):
+        require(eqid(closure[sql_key], close[http_key]), "successor closure " + sql_key)
+    unload = one(j["successor-unload"], "successor unload")
+    require(eqid(unload["Id"], closure["HandoffId"]) and eqid(unload["TripId"], ids["nextTrip"]) and
+            eqid(unload["Id"], o["day2-unload"]["sourceId"]), "successor handoff")
+    opening = one(j["successor-opening"], "successor opening")
+    require(opening["SnapshotCode"].startswith("APP03-A-VEHICLE-") and
+            (opening["BaseQuantity"], opening["CostAmount"]) == (0, 0) and
+            eqid(opening["StockLocationId"], ids["nextVehicle"]) and eqid(opening["SkuId"], r["sku"]), "successor vehicle opening")
+    cash = one(j["successor-cash"], "successor cash")
+    require(all(cash[k] == 0 for k in ("Receipts", "Offers", "Acceptances", "LedgerEffects")), "no A cash or custody effects")
+    require(len(j["final-trips"]) == 2 and not eqid(r["trip"], ids["nextTrip"]), "distinct trips")
+    for trip_id, status, date in ((r["trip"], "CLOSED_WITH_OPEN_CASES", "2026-11-23"), (ids["nextTrip"], "CLOSED", "2026-11-24")):
+        trip_row = one([x for x in j["final-trips"] if eqid(x["Id"], trip_id)], "final trip")
+        require(trip_row["Status"] == status and trip_row["BusinessDate"][:10] == date, "final trip identity/date")
+    require(len(j["final-deliveries"]) == 2, "exactly two sales / no duplicate")
+    for delivery_id, trip_id, source_id, expected in (
+            (r["delivery"], r["trip"], r["source"], ("B", 2, 40000, 24000)),
+            (ids["nextDelivery"], ids["nextTrip"], ids["nextSource"], ("A", 3, 54000, 36000))):
+        row = one([x for x in j["final-deliveries"] if eqid(x["Id"], delivery_id)], "final delivery")
+        require(eqid(row["TripId"], trip_id) and eqid(row["BusinessSourceId"], source_id) and
+                tuple(row[k] for k in ("RightKind", "BaseQuantity", "PayableAmount", "CostAmount")) == expected, "final delivery lineage")
+    require(len(j["final-balances"]) == 3 and not eqid(r["vehicle"], ids["nextVehicle"]), "three distinct final locations")
+    for loc, expected in ((r["warehouse"], (5, 60000)), (r["vehicle"], (0, 0)), (ids["nextVehicle"], (0, 0))):
+        row = one([x for x in j["final-balances"] if eqid(x["StockLocationId"], loc)], "final balance")
+        require((row["OnHandBaseQuantity"], row["OnHandCostAmount"]) == expected, "final physical conservation")
     pool = one(j["final-pool"], "final pool")
     require((pool["OnHandBaseQuantity"], pool["AllocatedBaseQuantity"]) == (5, 0), "final pool conservation")
 
@@ -127,7 +184,10 @@ def main():
     require(len(paths) == 2, "expected two B01E.2 raw receipts")
     receipts = [json.loads(p.read_text(encoding="utf-8-sig"), parse_float=Decimal) for p in paths]
     require(Counter(r["tenant"] for r in receipts) == Counter({"tenant-a": 1, "tenant-b": 1}), "E2 tenant inventory")
-    require(len({r["fixtureNonce"] for r in receipts}) == 2, "distinct E2 nonces")
+    e1_paths = sorted(Path("tests/FmcgDms.Api.Tests/bin/Release").glob("**/TestResults/LAB-E02/b01e1-*.json"))
+    require(len(e1_paths) == 4, "expected four E1 regression receipts")
+    e1 = [json.loads(p.read_text(encoding="utf-8-sig"), parse_float=Decimal) for p in e1_paths]
+    require(len({r["fixtureNonce"] for r in e1 + receipts}) == 6, "distinct E1/E2 nonces")
     for r in receipts:
         verify(r, args.source, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     print("B01E.2: 2/2 exact-source fully mixed vehicle and successor raw receipts reconciled.")
