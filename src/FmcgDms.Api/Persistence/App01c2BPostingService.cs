@@ -56,6 +56,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
     private sealed class ManifestRight
     {
         public Guid ManifestLineId { get; set; }
+        public string SkuLabel { get; set; } = "";
         public Guid WarehouseLocationId { get; set; }
         public Guid VehicleLocationId { get; set; }
         public Guid LoadSourceLineId { get; set; }

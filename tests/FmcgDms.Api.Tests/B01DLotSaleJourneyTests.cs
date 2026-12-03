@@ -191,6 +191,14 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
             using (var denied = await warehouseHttp.PostAsJsonAsync(route, NewSale(), ct))
                 Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            var catalog = (await http.GetFromJsonAsync<D2Workspace>("/api/synthetic/app02d2/trips/" + trip, ct))!;
+            Assert.True(catalog.LotSaleVerifier);
+            var lotLine = Assert.Single(catalog.Lines);
+            Assert.Equal(manifest, lotLine.TripManifestLineId);
+            Assert.True(lotLine.LotTracked);
+            Assert.Equal(4m, lotLine.AvailableQuantity);
+            Assert.Null(lotLine.UnitPrice);
+            observations.Add(new { stage = "field-catalog-before", lotLine, catalog.LotSaleVerifier });
             var sale = NewSale();
             using (var result = await http.PostAsJsonAsync(preview, sale, ct))
             {
@@ -226,6 +234,10 @@ public sealed partial class B01BCommandJourneyTests
             await Check("rollback-no-effects", loaded);
             source = Applied(await Send(http, route, sale));
             await Check("first-sale", sold);
+            var afterCatalog = (await http.GetFromJsonAsync<D2Workspace>("/api/synthetic/app02d2/trips/" + trip, ct))!;
+            Assert.Equal(2m, Assert.Single(afterCatalog.Lines).AvailableQuantity);
+            Assert.Equal(source, Assert.Single(afterCatalog.RecentSales!).SourceId);
+            observations.Add(new { stage = "field-catalog-after", afterCatalog.Lines, afterCatalog.RecentSales });
             using (var lookup = await http.GetAsync(OutcomeUrl(sale), ct))
             {
                 Assert.Equal(HttpStatusCode.OK, lookup.StatusCode);
