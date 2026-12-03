@@ -134,7 +134,7 @@ internal sealed partial class App02d1Dev
 
     private async Task<bool> CaptureD2SetupLoadOutcome(Scene scene, string role, C3LoadInput load,
         D2PeerWitness.Ticket ticket, D2LoadObservation before, int? httpStatus, Guid? httpSource,
-        Exception? failure, DateTimeOffset sentUtc, DateTimeOffset terminalUtc)
+        bool appliedResponse, Exception? failure, DateTimeOffset sentUtc, DateTimeOffset terminalUtc)
     {
         string producer = D2LoadProducer(Actor(scene.Tenant, role));
         string commandId = load.CommandId.ToString("N");
@@ -145,7 +145,7 @@ internal sealed partial class App02d1Dev
             var submitted = load.Lines?.OfType<C3LoadLine>().Select(l => new D2LoadSubmitted(l.RightId, l.Quantity)).ToArray() ?? [];
             var disposition = D2SetupLoadReconciliation.Verify(before.Sql, after.Sql, scene.Trip,
                 scene.Sku, scene.Main, scene.Truck, sourceNumber, submitted);
-            bool exactResponse = failure is null && httpStatus == 200 && httpSource.HasValue &&
+            bool exactResponse = failure is null && httpStatus == 200 && appliedResponse && httpSource.HasValue &&
                 disposition.State == "COMMITTED_APPLIED_EXACT" && after.Sql?.Commands.Single().SourceId == httpSource;
             await Save(D2SetupLoadPath(ticket, "outcome"), new
             {
@@ -154,7 +154,7 @@ internal sealed partial class App02d1Dev
                 ciRun = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
                 ciAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                 correlationId = ticket.Id, ticket.ApiPid, ticket.VitePid, ticket.StartedUtc,
-                sentUtc, terminalUtc, httpStatus, httpSource, exception = failure?.GetType().Name,
+                sentUtc, terminalUtc, httpStatus, httpSource, appliedResponse, exception = failure?.GetType().Name,
                 scene.Tenant, scene.Trip, producer, commandId, sourceNumber,
                 state = disposition.State, gap = disposition.Gap, exactResponse, after
             });

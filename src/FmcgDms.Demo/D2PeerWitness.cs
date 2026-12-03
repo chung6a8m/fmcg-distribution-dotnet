@@ -169,9 +169,13 @@ internal sealed class D2PeerWitness : IAsyncDisposable
                 if (!expected.Add(id)) throw new InvalidOperationException("Duplicate setup Load correlation.");
             }
         }
-        if (expected.Count == 0 || starts.Length != expected.Count || ends.Length != expected.Count)
+        // D2 Initialize seeds one upgrade and six browser scenes per tenant.
+        // Each of those fourteen scenes has the original B10/B20 Load pair.
+        if (expected.Count != 28 || starts.Length != expected.Count || ends.Length != expected.Count)
             throw new InvalidOperationException("D2 setup Load receipt inventory incomplete.");
         var tenants = new HashSet<string>(StringComparer.Ordinal);
+        var intervals = new List<(string Tenant, DateTimeOffset Sent, DateTimeOffset Terminal)>();
+        var commandKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (string id in expected)
         {
             using var start = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-setup-load-{id}-start.json")));
@@ -180,6 +184,17 @@ internal sealed class D2PeerWitness : IAsyncDisposable
             var s = start.RootElement; var e = end.RootElement; var c = client.RootElement;
             string tenant = s.GetProperty("tenant").GetString()!;
             tenants.Add(tenant);
+            var sent = e.GetProperty("sentUtc").GetDateTimeOffset();
+            var terminal = e.GetProperty("terminalUtc").GetDateTimeOffset();
+            intervals.Add((tenant, sent, terminal));
+            string commandKey = tenant + "/" + s.GetProperty("producer").GetString() + "/" + s.GetProperty("commandId").GetString();
+            if (!commandKeys.Add(commandKey) || terminal < sent ||
+                s.GetProperty("before").GetProperty("endedUtc").GetDateTimeOffset() > sent ||
+                e.GetProperty("after").GetProperty("startedUtc").GetDateTimeOffset() < terminal ||
+                s.GetProperty("producer").GetString() != e.GetProperty("producer").GetString() ||
+                s.GetProperty("sourceNumber").GetString() != e.GetProperty("sourceNumber").GetString() ||
+                c.GetProperty("source").GetString() != source || c.GetProperty("runId").GetString() != runId)
+                throw new InvalidOperationException("D2 setup Load source/time identity mismatch.");
             if (s.GetProperty("correlationId").GetString() != id || e.GetProperty("correlationId").GetString() != id ||
                 c.GetProperty("id").GetString() != id || c.GetProperty("route").GetString() != "D1_LOAD" ||
                 e.GetProperty("tenant").GetString() != tenant || c.GetProperty("tenant").GetString() != tenant ||
@@ -195,20 +210,33 @@ internal sealed class D2PeerWitness : IAsyncDisposable
         {
             using var startup = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-peer-setup-{tenant}-observer.json")));
             using var cleanup = JsonDocument.Parse(File.ReadAllText(Path.Combine(output, $"d2-peer-setup-{tenant}-cleanup.json")));
-            if (startup.RootElement.GetProperty("status").GetString() != "ready" ||
+            if (intervals.Count(x => x.Tenant == tenant) != 14 ||
+                startup.RootElement.GetProperty("source").GetString() != source ||
+                startup.RootElement.GetProperty("runId").GetString() != runId ||
+                startup.RootElement.GetProperty("tenant").GetString() != tenant ||
+                cleanup.RootElement.GetProperty("source").GetString() != source ||
+                cleanup.RootElement.GetProperty("runId").GetString() != runId ||
+                cleanup.RootElement.GetProperty("tenant").GetString() != tenant ||
+                startup.RootElement.GetProperty("status").GetString() != "ready" ||
                 cleanup.RootElement.GetProperty("cleanup").GetString() == "unconfirmed" ||
                 cleanup.RootElement.GetProperty("exitCode").GetInt32() != 0)
                 throw new InvalidOperationException("D2 setup SQL observer incomplete.");
-            bool usable = false, ended = false;
+            bool usable = false, ended = false, started = false;
+            var sampleTimes = new List<DateTimeOffset>();
             foreach (string line in File.ReadLines(Path.Combine(output, $"d2-peer-setup-{tenant}-sql.ndjson")))
             {
                 using var row = JsonDocument.Parse(line);
                 var v = row.RootElement;
                 string? kind = v.GetProperty("event").GetString();
+                if (kind == "start")
+                    started = v.GetProperty("source").GetString() == source &&
+                        v.GetProperty("runId").GetString() == runId &&
+                        v.GetProperty("tenant").GetString() == tenant;
                 if (kind == "sample")
                 {
                     if (v.GetProperty("truncated").GetBoolean()) throw new InvalidOperationException("D2 setup SQL sample truncated.");
                     usable = true;
+                    sampleTimes.Add(v.GetProperty("utc").GetDateTimeOffset());
                 }
                 if (kind is "sampleUnavailable" or "unavailable")
                     throw new InvalidOperationException("D2 setup SQL sample unavailable.");
@@ -216,7 +244,10 @@ internal sealed class D2PeerWitness : IAsyncDisposable
                     ended = v.GetProperty("reason").GetString() == "parentEnded" &&
                         v.GetProperty("finalSampleStatus").GetString() == "usable";
             }
-            if (!usable || !ended) throw new InvalidOperationException("D2 setup SQL sample inventory incomplete.");
+            if (!started || !usable || !ended ||
+                intervals.Where(x => x.Tenant == tenant).Any(x =>
+                    !sampleTimes.Any(t => t <= x.Sent) || !sampleTimes.Any(t => t >= x.Terminal)))
+                throw new InvalidOperationException("D2 setup SQL sample inventory incomplete.");
         }
         Write("d2-setup-inventory.json", new { schema = "D2_SETUP_INVENTORY_V1", source, runId,
             loadCount = expected.Count, correlations = expected.Order().ToArray(), tenants = tenants.Order().ToArray() });

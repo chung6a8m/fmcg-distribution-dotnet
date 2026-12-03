@@ -293,6 +293,7 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
         }
         int? diagnosticStatus = null;
         Guid? sourceId = null;
+        bool appliedResponse = false;
         Exception? diagnosticFailure = null;
         Reply result;
         DateTimeOffset sentUtc = DateTimeOffset.UtcNow;
@@ -305,6 +306,11 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
             result=new Reply(response.StatusCode,parsed);
             sourceId=parsed.ValueKind==JsonValueKind.Object && parsed.TryGetProperty("sourceId",out var value) &&
                 value.ValueKind==JsonValueKind.String && value.TryGetGuid(out Guid id) ? id : null;
+            if (setupLoad is not null)
+                appliedResponse = parsed.ValueKind == JsonValueKind.Object &&
+                    parsed.TryGetProperty("status", out var state) && state.ValueKind == JsonValueKind.String && state.GetString() == "APPLIED" &&
+                    parsed.TryGetProperty("outcomeCode", out var outcome) && outcome.ValueKind == JsonValueKind.String && outcome.GetString() == "MANIFEST_LOADED" &&
+                    parsed.TryGetProperty("replayed", out var replay) && replay.ValueKind == JsonValueKind.False;
             lock(http) http.Add(new(s.Tenant,role,method.Method,path,(int)response.StatusCode,result.Reason,sourceId));
         }
         catch (Exception ex)
@@ -320,7 +326,7 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
             if (setupLoad is not null)
             {
                 bool exact = await CaptureD2SetupLoadOutcome(s, role, setupLoad, ticket!, before!,
-                    diagnosticStatus, sourceId, diagnosticFailure, sentUtc, terminalUtc);
+                    diagnosticStatus, sourceId, appliedResponse, diagnosticFailure, sentUtc, terminalUtc);
                 // A parsed non-OK response must still reach the original Post
                 // assertion. A transport exception must remain the original.
                 if (diagnosticFailure is null && diagnosticStatus == 200 && !exact)
