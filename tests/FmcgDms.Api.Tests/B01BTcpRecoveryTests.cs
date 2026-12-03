@@ -515,8 +515,9 @@ public sealed partial class B01BCommandJourneyTests
     }
 
     private static async Task<App01e4ApiProcess> StartB01BProcess(SqlScratchFixture scratch, string key, CancellationToken ct,
-        bool b01d = false, bool browser = false)
+        bool b01d = false, bool browser = false, bool b01e = false)
     {
+        if (b01e && (!b01d || browser)) throw new ArgumentException("B01E requires explicit isolated HTTP mode.");
         string? root = AppContext.BaseDirectory;
         while (root is not null && !File.Exists(Path.Combine(root, "FmcgDms.slnx")))
             root = Directory.GetParent(root)?.FullName;
@@ -536,7 +537,7 @@ public sealed partial class B01BCommandJourneyTests
         start.ArgumentList.Add(assembly);
         start.ArgumentList.Add(scratch.Nonce);
         start.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        if (b01d) start.ArgumentList.Add("b01d");
+        if (b01d) start.ArgumentList.Add(b01e ? "b01e" : "b01d");
         start.Environment["B01D_VERIFIER_BROWSER"] = browser ? "1" : "0";
         start.Environment["ASPNETCORE_ENVIRONMENT"] = "IntegrationTest";
         start.Environment["DOTNET_ENVIRONMENT"] = "IntegrationTest";
@@ -561,7 +562,7 @@ public sealed partial class B01BCommandJourneyTests
                     {
                         var body = await response.Content.ReadFromJsonAsync<JsonElement>(ready.Token);
                         if (b01d)
-                            Assert.Equal("B01D_TEST_PROCESS_ONLY", body.GetProperty("verifierScope").GetString());
+                            Assert.Equal(b01e ? "B01E_TEST_PROCESS_ONLY" : "B01D_TEST_PROCESS_ONLY", body.GetProperty("verifierScope").GetString());
                         else
                             Assert.Equal("B01B_TEST_PROCESS_ONLY", body.GetProperty("scope").GetString());
                         Assert.Equal(scratch.Nonce, body.GetProperty("nonce").GetString());
