@@ -134,6 +134,12 @@ public sealed class F03LotLineageTests
             // B01B source-bound no-sale exit planner uses the same real
             // immutable right/load proof, but these remain relational fixtures.
             Assert.True(await B01BLotExit.IsTracked(db, tx, tenant, ids.RightB, ct));
+            // The actual pre-Field migration profile must remain supported.
+            // Positive consumption without its pricing schema cannot pass.
+            Assert.Null(await db.ExecuteScalarAsync<int?>(new CommandDefinition(
+                "SELECT OBJECT_ID(N'dbo.App03BSalePricing',N'U');", transaction: tx, cancellationToken: ct)));
+            Assert.True(await B01BLotExit.ValidIssues(db, tx, tenant, ids.RightB, 0, ct));
+            Assert.False(await B01BLotExit.ValidIssues(db, tx, tenant, ids.RightB, 1, ct));
             var exit = Assert.IsType<B01BLotExitItem[]>(await B01BLotExit.ReadPlan(
                 db, tx, tenant, ids.Warehouse, ids.Sku, ids.RightB, 3, 2, false, ct));
             var lot = Assert.Single(exit);

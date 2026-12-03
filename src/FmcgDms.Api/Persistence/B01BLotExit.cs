@@ -105,9 +105,36 @@ internal static class B01BLotExit
 
     // Proof is deliberately per delivery AND per manifest/lot. A right-wide
     // aggregate cannot authorize moving an issue from one loaded line to another.
-    internal static Task<bool> ValidIssues(SqlConnection db, SqlTransaction tx, string tenant,
-        Guid right, decimal consumed, CancellationToken ct) =>
-        db.ExecuteScalarAsync<bool>(new CommandDefinition("""
+    internal static async Task<bool> ValidIssues(SqlConnection db, SqlTransaction tx, string tenant,
+        Guid right, decimal consumed, CancellationToken ct)
+    {
+        var scope = new { Tenant = tenant, Right = right, Consumed = consumed };
+        if (consumed < 0 || consumed % 1 != 0)
+            return false;
+        // F03/no-sale profiles precede the APP-03 field pricing migration.
+        // Do not bind optional sale tables in this branch, even in a SQL
+        // conditional: SQL Server can resolve object names before evaluating it.
+        // Prove absence by both the delivery's right and its manifest's right.
+        if (consumed == 0)
+            return await db.ExecuteScalarAsync<bool>(new CommandDefinition("""
+                SELECT CONVERT(bit,CASE WHEN NOT EXISTS(
+                    SELECT 1 FROM dbo.SaleDelivery d
+                    WHERE d.TenantId=@Tenant AND (d.StockRightId=@Right OR EXISTS(
+                        SELECT 1 FROM dbo.TripManifestLine m
+                        WHERE m.TenantId=d.TenantId AND m.Id=d.TripManifestLineId
+                            AND m.StockRightId=@Right))
+                ) THEN 1 ELSE 0 END);
+                """, scope, tx, cancellationToken: ct));
+
+        // A positive consumption claim requires the field pricing schema and
+        // the full source/receipt/ledger proof below. Never treat its absence
+        // as a successful no-sale proof or silently migrate the database.
+        if (!await db.ExecuteScalarAsync<bool>(new CommandDefinition("""
+                SELECT CONVERT(bit,CASE WHEN OBJECT_ID(N'dbo.App03BSalePricing',N'U') IS NOT NULL
+                    THEN 1 ELSE 0 END);
+                """, transaction: tx, cancellationToken: ct)))
+            return false;
+        return await db.ExecuteScalarAsync<bool>(new CommandDefinition("""
             SELECT CONVERT(bit,CASE WHEN
                 @Consumed=COALESCE((SELECT SUM(d.BaseQuantity) FROM dbo.SaleDelivery d
                     WHERE d.TenantId=@Tenant AND d.StockRightId=@Right),0)
@@ -178,7 +205,8 @@ internal static class B01BLotExit
                         WHERE d.TenantId=m.TenantId AND d.TripManifestLineId=m.Id AND i.LotId=l.LotId)
                 )
                 THEN 1 ELSE 0 END);
-            """, new { Tenant = tenant, Right = right, Consumed = consumed }, tx, cancellationToken: ct));
+            """, scope, tx, cancellationToken: ct));
+    }
 
     private sealed record CommittedRelease(Guid RightId, Guid? SourceId, decimal Granted,
         decimal Consumed, decimal Released, string Status, decimal Loaded);
