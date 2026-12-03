@@ -1089,6 +1089,16 @@ jobs:
           if ($receipts.Count -ne 4 -or $junit.Count -ne 4) { throw 'Missing distinct B01D browser artifacts.' }
           python -B tools/verify_b01d_sql.py --mode browser --source "${{ github.event.pull_request.head.sha || github.sha }}"
           if ($LASTEXITCODE -ne 0) { throw 'B01D raw browser/SQL reconciliation failed.' }
+      - name: B01E.3 isolated positive browser role journey and SQL
+        shell: pwsh
+        env:
+          B01E3_BROWSER_VERIFY: '1'
+          APP02A4_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          dotnet test --project tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 4 -- --filter-method 'FmcgDms.Api.Tests.B01BCommandJourneyTests.B01E3_signed_operational_witness_journey' --report-trx
+          if ($LASTEXITCODE -ne 0) { throw 'B01E3 positive browser/SQL failed.' }
+          python -B tools/verify_b01e3_browser_sql.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
+          if ($LASTEXITCODE -ne 0) { throw 'B01E3 positive browser raw gate failed.' }
       - name: Verify APP-03 read diagnostics boundaries
         run: node --test web/tests/app03-read-http.test.mjs web/tests/app03-read-reporter.test.mjs web/tests/app03-resume-proxy.test.mjs
       - name: Verify APP-03 real Vite diagnostic transport and launcher boundary
@@ -1159,6 +1169,7 @@ jobs:
           path: |
             web/test-results-app02c5/
             web/test-results/b01d/
+            web/test-results/b01e3-browser/
             TestResults/app03-1a/
             TestResults/app03-2/
             TestResults/app03-3/

@@ -56,6 +56,8 @@ public sealed partial class B01BCommandJourneyTests
         var raw = new Dictionary<string, JsonElement>();
         var journey = new Dictionary<string, JsonElement>();
         var witness = new Dictionary<string, JsonElement>();
+        bool browserVerify = operationalWitnesses && Environment.GetEnvironmentVariable("B01E3_BROWSER_VERIFY") == "1";
+        var browserInputs = new Dictionary<string, JsonElement>();
         Guid aOrder = Guid.Empty, aConfirm = Guid.Empty, aRight = Guid.Empty, aManifest = Guid.Empty;
         Guid nextTrip = Guid.Empty, nextVehicle = Guid.Empty;
         bool completed = false;
@@ -198,10 +200,13 @@ public sealed partial class B01BCommandJourneyTests
             }
             var bInput = aInput with { CommandId = Guid.NewGuid(), ExpectedVersion = 1, TermsDays = 0,
                 EffectiveUntilUtc = from.AddHours(2), CreditCap = "0", Quotes = [new(sku, "20000", "0")] };
-            Guid bProposal = Applied(await c1.ProposeCommercial(sales, bInput, ct, b: true));
-            string bHash = (await c1.CommercialCatalog(checker, ct, b: true)).Proposals.Single(x => x.Id == bProposal).Hash;
-            plan = Applied(await c1.ApproveCommercial(checker,
-                new(Guid.NewGuid(), bProposal, bHash, true), ct, b: true));
+            if (!browserVerify)
+            {
+                Guid bProposal = Applied(await c1.ProposeCommercial(sales, bInput, ct, b: true));
+                string bHash = (await c1.CommercialCatalog(checker, ct, b: true)).Proposals.Single(x => x.Id == bProposal).Hash;
+                plan = Applied(await c1.ApproveCommercial(checker,
+                    new(Guid.NewGuid(), bProposal, bHash, true), ct, b: true));
+            }
             // Only admission/scope witnesses are provisioned directly. No
             // sale, cash handover, accounting, return, or close is seeded.
             await db.ExecuteAsync(new CommandDefinition("""
@@ -235,7 +240,7 @@ public sealed partial class B01BCommandJourneyTests
                     """, new { Tenant = tenant, Accountant = accountant, SalesActor }, cancellationToken: ct));
             peerBefore = await B01E1PeerDigest(peerCs);
             string key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-            await using var host = await StartB01BProcess(scratch, key, ct, b01d: true, b01e: true);
+            await using var host = await StartB01BProcess(scratch, key, ct, b01d: true, browser: browserVerify, b01e: true);
             using var field = RecoveryClient(host.BaseAddress, tenant, SalesActor, "sales", key);
             using var cashier = RecoveryClient(host.BaseAddress, tenant, CashierActor, "cashier", key);
             using var kho = RecoveryClient(host.BaseAddress, tenant, WarehouseActor, "warehouse", key);
@@ -248,6 +253,19 @@ public sealed partial class B01BCommandJourneyTests
             const string d3 = "/api/synthetic/app02d3";
             const string d4 = "/api/synthetic/app02d4/accounting";
             const string saleUrl = "/api/synthetic/app02d2/b01d/sales";
+            if (browserVerify)
+            {
+                using var priceChecker = RecoveryClient(host.BaseAddress, tenant, Checker, App03CommercialRules.CheckerRole, key);
+                const string commercial = "/api/synthetic/app03/commercial-b";
+                var proposal = await Post(field, commercial + "/propose", bInput, "browser-price-propose");
+                Assert.Equal("APPLIED", proposal.GetProperty("code").GetString());
+                Guid priceProposalId = proposal.GetProperty("id").GetGuid();
+                string proposalHash = (await c1.CommercialCatalog(checker, ct, b: true)).Proposals.Single(x => x.Id == priceProposalId).Hash;
+                var approved = await Post(priceChecker, commercial + "/approve",
+                    new App03CommercialApproveInput(Guid.NewGuid(), priceProposalId, proposalHash, true), "browser-price-approve");
+                Assert.Equal("APPLIED", approved.GetProperty("code").GetString());
+                plan = approved.GetProperty("id").GetGuid();
+            }
             if (fullyMixed)
             {
                 var opened = await Command(kho, "/api/synthetic/app02c3/open-a-vehicle",
@@ -293,6 +311,7 @@ public sealed partial class B01BCommandJourneyTests
                 var select = new C1SelectionInput(Guid.NewGuid(), customer, null, null, null,
                     new C1Address("VN", "HN", "DEV", "01 B01E3", "Receiver"));
                 var selected = await Post(field, "/api/synthetic/app02c1/ship-to-selections", select, "witness-select");
+                select = Actual("witness-select", select);
                 Assert.Equal("APPLIED", selected.GetProperty("code").GetString());
                 selection = selected.GetProperty("id").GetGuid();
                 var binding = new B01E3AddressInput(Guid.NewGuid(), trip, customer, selection, null);
@@ -300,6 +319,8 @@ public sealed partial class B01BCommandJourneyTests
                 await Denied(peerField, witnessRoute + "/address", binding, HttpStatusCode.Forbidden, "witness-peer-bind");
                 await Denied(kho, witnessRoute + "/address", binding, HttpStatusCode.Forbidden, "witness-warehouse-bind");
                 var bound = await Post(field, witnessRoute + "/address", binding, "witness-bind");
+                binding = Actual("witness-bind", binding);
+                bindId = binding.CommandId;
                 Assert.Equal("APPLIED", bound.GetProperty("code").GetString());
                 shipTo = bound.GetProperty("id").GetGuid();
                 Assert.Equal(shipTo, (await Post(field, witnessRoute + "/address", binding, "witness-bind-replay")).GetProperty("id").GetGuid());
@@ -311,6 +332,9 @@ public sealed partial class B01BCommandJourneyTests
                 proposalId = propose.CommandId;
                 cashRef = App02c1Service.B01E3CashRef(proposalId);
                 var pending = await Post(field, witnessRoute + "/cash", propose, "witness-propose");
+                propose = Actual("witness-propose", propose);
+                proposalId = propose.CommandId;
+                cashRef = App02c1Service.B01E3CashRef(proposalId);
                 Assert.Equal(proposalId, pending.GetProperty("id").GetGuid());
                 Assert.Equal("APPLIED", pending.GetProperty("code").GetString());
                 var pendingReplay = await Post(field, witnessRoute + "/cash", propose, "witness-propose-replay");
@@ -337,6 +361,8 @@ public sealed partial class B01BCommandJourneyTests
                     approval with { CommandId = Guid.NewGuid(), Amount = 39999m }, "witness-wrong-amount", HttpStatusCode.NotFound);
                 Assert.Equal("B01E3_CASH_SCOPE_INVALID", wrongAmount.GetProperty("code").GetString());
                 var verified = await Post(verifier, witnessRoute + "/verify", approval, "witness-verify");
+                approval = Actual("witness-verify", approval);
+                verifyId = approval.CommandId;
                 Assert.Equal("APPLIED", verified.GetProperty("code").GetString());
                 Assert.Equal(proposalId, verified.GetProperty("id").GetGuid());
                 var verifiedReplay = await Post(verifier, witnessRoute + "/verify", approval, "witness-verify-replay");
@@ -387,6 +413,7 @@ public sealed partial class B01BCommandJourneyTests
                 "B01E1-S-" + Guid.NewGuid().ToString("N"), trip, customer, shipTo, selection,
                 null, manifest, sku, 2, 40000, cashRef);
             source = Applied(await Command(field, saleUrl, sale, "sale"));
+            sale = Actual("sale", sale);
             delivery = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
                 SELECT Id FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND BusinessSourceId=@Source;
                 """, new { Tenant = tenant, Source = source }, cancellationToken: ct));
@@ -418,6 +445,7 @@ public sealed partial class B01BCommandJourneyTests
                     "B01E1-A-" + Guid.NewGuid().ToString("N"), trip, offer, 40000), "accept"));
             var unload = NewUnload(trip);
             Guid returned = Applied(await Command(kho, d3 + "/unload", unload, "return"));
+            unload = Actual("return", unload);
             var returnReplay = await Command(kho, d3 + "/unload", unload, "return-replay");
             Assert.True(returnReplay.Replayed);
             Assert.Equal(returned, returnReplay.SourceId);
@@ -445,6 +473,7 @@ public sealed partial class B01BCommandJourneyTests
                 new { from = from.AddMinutes(-1), cutoff, asOf = cutoff, unknownScope = false, requestId = reportId },
                 "reconcile");
             Assert.Equal("RECONCILED_OK", reconciled.GetProperty("report").GetProperty("status").GetString());
+            if (browserVerify) reportId = browserInputs["reconcile"].GetProperty("requestId").GetGuid();
             Assert.Equal(reportId, reconciled.GetProperty("report").GetProperty("id").GetGuid());
 
             var readyToClose = await Get(ops, tripUrl, "ready");
@@ -473,9 +502,10 @@ public sealed partial class B01BCommandJourneyTests
             Assert.True(readyToClose.GetProperty("canClose").GetBoolean());
             var close = new { commandId = Guid.NewGuid(), expectedRevision = readyToClose.GetProperty("revision").GetString() };
             var closeReceipt = await Post(ops, tripUrl + "/close", close, "close");
-            var closeReplay = await Post(ops, tripUrl + "/close", close, "close-replay");
+            var closeReplay = await Post(ops, tripUrl + "/close", BrowserOriginal("close", close), "close-replay");
             Assert.True(JsonElement.DeepEquals(closeReceipt, closeReplay));
-            Assert.Equal(close.commandId, closeReceipt.GetProperty("commandId").GetGuid());
+            Assert.Equal(browserVerify ? browserInputs["close"].GetProperty("commandId").GetGuid() : close.commandId,
+                closeReceipt.GetProperty("commandId").GetGuid());
             Assert.Equal(trip, closeReceipt.GetProperty("tripId").GetGuid());
             var closed = await Get(ops, tripUrl, "closed");
             string expectedStatus = mixed ? "CLOSED_WITH_OPEN_CASES" : "CLOSED";
@@ -595,7 +625,7 @@ public sealed partial class B01BCommandJourneyTests
                 await host.DisposeAsync();
                 Assert.True(host.SnapshotState().Exited);
                 await File.WriteAllTextAsync(clock, from.AddDays(1).UtcDateTime.ToString("O"), ct);
-                await using var nextHost = await StartB01BProcess(scratch, key, ct, b01d: true, b01e: true);
+                await using var nextHost = await StartB01BProcess(scratch, key, ct, b01d: true, browser: browserVerify, b01e: true);
                 Assert.NotEqual(firstPid, nextHost.Pid);
                 var dbAfter = await RecoveryDbIdentity(cs);
                 var peerAfterRestart = await RecoveryDbIdentity(peerCs);
@@ -646,6 +676,7 @@ public sealed partial class B01BCommandJourneyTests
                 var bind = new App05CloseReadiness.SuccessorInput(Guid.NewGuid(), nextTrip, aConfirm, 3, null, null,
                     follow, state.GetProperty("revision").GetString());
                 var bound = await Post(nextOps, successorRoute + "/assign-successor", bind, "day2-bind");
+                bind = Actual("day2-bind", bind);
                 Assert.Equal("APPLIED", bound.GetProperty("outcome").GetString());
                 Guid binding = bound.GetProperty("bindingId").GetGuid();
                 var boundReplay = await Post(nextOps, successorRoute + "/assign-successor", bind, "day2-bind-replay");
@@ -654,6 +685,7 @@ public sealed partial class B01BCommandJourneyTests
                 var transfer = new App05CloseReadiness.SuccessorInput(Guid.NewGuid(), nextTrip, aConfirm, 3, binding, aRight,
                     follow, state.GetProperty("revision").GetString());
                 var transferred = await Post(nextOps, successorRoute + "/transfer-held", transfer, "day2-transfer");
+                transfer = Actual("day2-transfer", transfer);
                 Assert.Equal("APPLIED", transferred.GetProperty("outcome").GetString());
                 Guid nextRight = transferred.GetProperty("successorRightId").GetGuid();
                 var transferReplay = await Post(nextOps, successorRoute + "/transfer-held", transfer, "day2-transfer-replay");
@@ -746,6 +778,7 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Empty((await Rows(openingBalanceSql, openingArgs)).EnumerateArray());
 
                 var nextOpen = await Command(nextKho, openRoute, nextOpeningInput, "day2-open-a");
+                nextOpeningInput = Actual("day2-open-a", nextOpeningInput);
                 Assert.Equal("APPLIED", nextOpen.Status);
                 Assert.Equal("A_VEHICLE_OPENED", nextOpen.OutcomeCode);
                 Assert.Null(nextOpen.SourceId);
@@ -795,6 +828,7 @@ public sealed partial class B01BCommandJourneyTests
                 await Stock("day2-opened-zero", nextVehicle, 8, 96000, 0, 0, 3);
                 var nextLoad = new C3LoadInput(Guid.NewGuid(), nextTrip, [new(nextRight, 3, 3)]);
                 Guid loadSource = Applied(await Command(nextKho, "/api/synthetic/app02c3/load", nextLoad, "day2-load-a"));
+                nextLoad = Actual("day2-load-a", nextLoad);
                 Guid nextManifest = await ManifestFor(nextRight);
                 var loadReplay = await Command(nextKho, "/api/synthetic/app02c3/load", nextLoad, "day2-load-replay");
                 Assert.True(loadReplay.Replayed);
@@ -808,6 +842,7 @@ public sealed partial class B01BCommandJourneyTests
                 var deliveryInput = new C4DeliveryInput(Guid.NewGuid(), nextTrip, nextManifest,
                     line.GetProperty("shipToVersion").GetInt32(), 3);
                 Guid nextSource = Applied(await Command(nextField, c4 + "/deliver", deliveryInput, "day2-deliver-a"));
+                deliveryInput = Actual("day2-deliver-a", deliveryInput);
                 string deliveryLookup = c4 + "/trips/" + nextTrip + "/commands/" + deliveryInput.CommandId;
                 var stored = await Get(nextField, deliveryLookup, "day2-a-lookup");
                 Assert.Equal(nextSource, stored.GetProperty("sourceId").GetGuid());
@@ -859,6 +894,7 @@ public sealed partial class B01BCommandJourneyTests
                     new { from = from.AddDays(1).AddMinutes(-1), cutoff = cutoff2, asOf = cutoff2,
                         unknownScope = false, requestId = nextReport }, "day2-reconcile");
                 Assert.Equal("RECONCILED_OK", nextRecon.GetProperty("report").GetProperty("status").GetString());
+                if (browserVerify) nextReport = browserInputs["day2-reconcile"].GetProperty("requestId").GetGuid();
                 string nextUrl = "/api/synthetic/app05/trip-close/trips/" + nextTrip;
                 var nextReady = await Get(nextOps, nextUrl, "day2-ready");
                 Assert.True(nextReady.GetProperty("canClose").GetBoolean());
@@ -866,11 +902,16 @@ public sealed partial class B01BCommandJourneyTests
                 var nextCloseInput = new { commandId = Guid.NewGuid(), expectedRevision = nextReady.GetProperty("revision").GetString() };
                 var nextClose = await Post(nextOps, nextUrl + "/close", nextCloseInput, "day2-close");
                 Assert.Equal("CLOSED", nextClose.GetProperty("status").GetString());
-                var nextCloseReplay = await Post(nextOps, nextUrl + "/close", nextCloseInput, "day2-close-replay");
+                var nextCloseReplay = await Post(nextOps, nextUrl + "/close", BrowserOriginal("day2-close", nextCloseInput), "day2-close-replay");
                 Assert.True(JsonElement.DeepEquals(nextClose, nextCloseReplay));
                 var nextClosure = await Get(nextOps, nextUrl + "/closure", "day2-successor-closure");
                 Assert.True(JsonElement.DeepEquals(nextClose, nextClosure.GetProperty("closure")));
                 Assert.Equal(0, nextClosure.GetProperty("currentOpenWorkCount").GetInt32());
+                if (browserVerify)
+                {
+                    using var freshOwner = RecoveryClient(nextHost.BaseAddress, tenant, ownerActor, "owner", key);
+                    await Get(freshOwner, "/api/synthetic/app03/owner-overview", "browser-restart-owner");
+                }
                 var originLookup = await Get(nextOps, tripUrl + "/closure", "day2-origin-closure");
                 Assert.True(JsonElement.DeepEquals(closeReceipt, originLookup.GetProperty("closure")));
                 Assert.Equal(0, originLookup.GetProperty("currentOpenWorkCount").GetInt32());
@@ -921,7 +962,7 @@ public sealed partial class B01BCommandJourneyTests
                     await host.DisposeAsync();
                     Assert.True(host.SnapshotState().Exited);
                     string nextKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-                    await using var resumed = await StartB01BProcess(scratch, nextKey, ct, b01d: true, b01e: true);
+                    await using var resumed = await StartB01BProcess(scratch, nextKey, ct, b01d: true, browser: browserVerify, b01e: true);
                     var identityAfter = await RecoveryDbIdentity(cs);
                     Assert.Equal(identityBefore, identityAfter);
                     Assert.NotEqual(firstPid, resumed.Pid);
@@ -931,6 +972,11 @@ public sealed partial class B01BCommandJourneyTests
                     await Denied(stale, witnessRoute + "/sales/" + trip + "/commands/" + bindId, null,
                         HttpStatusCode.Unauthorized, "witness-stale-token");
                     await WitnessLookups(freshField, freshVerifier, "witness-restart");
+                    if (browserVerify)
+                    {
+                        using var freshOwner = RecoveryClient(resumed.BaseAddress, tenant, ownerActor, "owner", nextKey);
+                        await Get(freshOwner, "/api/synthetic/app03/owner-overview", "browser-restart-owner");
+                    }
                     observations.Add(new { stage = "witness-restart-identity", result = new { firstPid, nextPid = resumed.Pid,
                         identityBefore, identityAfter } });
                 }
@@ -1022,8 +1068,21 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Equal(expected, response.StatusCode);
             }
 
+            T Actual<T>(string stage, T fallback) => browserInputs.TryGetValue(stage, out var value)
+                ? value.Deserialize<T>(new JsonSerializerOptions(JsonSerializerDefaults.Web))! : fallback;
+            object BrowserOriginal(string stage, object fallback) =>
+                browserInputs.TryGetValue(stage, out var value) ? value : fallback;
+
             async Task<JsonElement> Get(HttpClient client, string url, string stage)
             {
+                if (browserVerify && stage is "owner-report" or "browser-restart-owner")
+                {
+                    var browserResult = await RunB01E3BrowserStep(client, scratch.Nonce, tenant, stage, url,
+                        new { tripId = trip }, ct);
+                    var actual = browserResult.GetProperty("response");
+                    observations.Add(new { stage, result = actual });
+                    return actual;
+                }
                 using var response = await client.GetAsync(url, ct);
                 string responseBody = await response.Content.ReadAsStringAsync(ct);
                 if (response.StatusCode != HttpStatusCode.OK)
@@ -1036,6 +1095,14 @@ public sealed partial class B01BCommandJourneyTests
             async Task<JsonElement> Post(HttpClient client, string url, object input, string stage,
                 HttpStatusCode expected = HttpStatusCode.OK)
             {
+                if (browserVerify && expected == HttpStatusCode.OK && IsB01E3BrowserPost(stage))
+                {
+                    var browserResult = await RunB01E3BrowserStep(client, scratch.Nonce, tenant, stage, url, input, ct);
+                    browserInputs.Add(stage, browserResult.GetProperty("request"));
+                    var actual = browserResult.GetProperty("response");
+                    observations.Add(new { stage, result = actual });
+                    return actual;
+                }
                 using var response = await client.PostAsJsonAsync(url, input, ct);
                 string responseBody = await response.Content.ReadAsStringAsync(ct);
                 if (response.StatusCode != HttpStatusCode.OK || response.StatusCode != expected)
@@ -1052,11 +1119,11 @@ public sealed partial class B01BCommandJourneyTests
         finally
         {
             await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, operationalWitnesses
-                    ? $"b01e3-witness-{tenant}-{(mixed ? "mixed" : "b-only")}"
+                    ? $"b01e3-{(browserVerify ? "browser" : "witness")}-{tenant}-{(mixed ? "mixed" : "b-only")}"
                     : fullyMixed ? $"b01e2-{tenant}-fully-mixed" : $"b01e1-{tenant}-{(mixed ? "mixed-held" : "b-only")}",
                 new { schema = operationalWitnesses ? "DEV_B01E3_WITNESS_JOURNEY_SQL_V1"
                     : fullyMixed ? "DEV_B01E2_MIXED_NEXTDAY_SQL_V1" : "DEV_B01E1_DAILY_CLOSE_SQL_V1",
-                    scope = "SIGNED_KESTREL_SQL_ISOLATED", operationalWitnesses,
+                    scope = "SIGNED_KESTREL_SQL_ISOLATED", operationalWitnesses, browserVerify,
                     tenant, mixed, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
                         Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
                         Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
