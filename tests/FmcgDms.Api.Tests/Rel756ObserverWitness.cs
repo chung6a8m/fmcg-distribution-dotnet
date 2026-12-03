@@ -24,7 +24,11 @@ public sealed partial class App01e2CrossCommandRaceTests
             "SELECT snapshot_isolation_state FROM sys.databases WHERE database_id=DB_ID()"));
     }
 
-    private void Rel756AssertCommittedWhileWriterActive(Rel756Scene scene, Rel756RetryState committed)
+    private sealed record Rel756SnapshotProofRow(string Tenant, Guid CReceipt, int WriterSpid,
+        Rel756RetryState Committed, DateTime TentativeStateChangedAtUtc, Rel756RetryState Observed);
+
+    private void Rel756AssertCommittedWhileWriterActive(Rel756Scene scene, Rel756RetryState committed,
+        List<Rel756SnapshotProofRow> proofs)
     {
         using var writer = Open(scene.Tenant);
         writer.Open();
@@ -39,7 +43,15 @@ public sealed partial class App01e2CrossCommandRaceTests
             // The exclusive lock is deliberately still held. A single
             // versioned read must see the previous committed state, not the
             // writer's tentative change; no retry/NOLOCK or sleep.
+            var tentative = writer.QuerySingle<DateTime>("""
+                SELECT StateChangedAtUtc FROM dbo.App02EventProgress
+                WHERE TenantId=@Tenant AND ReceiptId=@CReceipt
+                """, new { scene.Tenant, scene.CReceipt }, tx);
+            int writerSpid = writer.ExecuteScalar<int>("SELECT @@SPID", transaction: tx);
             var observed = Rel756Read(scene);
+            proofs.Add(new(scene.Tenant, scene.CReceipt, writerSpid, committed, tentative, observed));
+            Assert.Equal(committed.StateChangedAtUtc.AddSeconds(1), tentative);
+            Assert.NotEqual(tentative, observed.StateChangedAtUtc);
             Assert.Equal(committed.StateChangedAtUtc, observed.StateChangedAtUtc);
             Assert.Equal(committed.Status, observed.Status);
             Assert.Equal(committed.ReasonCode, observed.ReasonCode);
@@ -56,9 +68,16 @@ public sealed partial class App01e2CrossCommandRaceTests
     private sealed record Rel756ObserverReceipt(string Tenant, Rel75XeObservation? Observation, string? Error);
 
     private static async Task<Rel756ObserverReceipt> Rel756CaptureObserver(
-        Rel75DeadlockCapture capture, string tenant, int workerPid)
+        Rel75DeadlockCapture capture, string tenant, int? workerPid, int peerDatabaseId)
     {
-        try { return new(tenant, await capture.CaptureAsync([workerPid], Environment.ProcessId), null); }
+        try
+        {
+            int? peer = peerDatabaseId > 0 ? peerDatabaseId : null;
+            var observation = workerPid is int pid
+                ? await capture.CaptureAsync([pid], Environment.ProcessId, peer)
+                : await capture.CaptureAsync([Environment.ProcessId], otherOwnedDatabaseId: peer);
+            return new(tenant, observation, null);
+        }
         catch (Exception ex) { return new(tenant, null, ex.GetType().Name); }
     }
 }

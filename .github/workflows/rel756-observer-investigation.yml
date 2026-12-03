@@ -68,10 +68,24 @@ jobs:
           $count = 0
           $correct = $false
           $outcome = 'UNKNOWN'
+          $redacted = @()
+          $counters = $null
           if ($trx.Count -eq 1) {
             [xml]$doc = Get-Content $trx[0].FullName -Raw
             $rows = @($doc.SelectNodes("//*[local-name()='UnitTestResult']"))
             $count = $rows.Count
+            $counter = $doc.SelectSingleNode("//*[local-name()='Counters']")
+            if ($null -ne $counter) {
+              $counters = @{ total = [int]$counter.total; executed = [int]$counter.executed
+                passed = [int]$counter.passed; failed = [int]$counter.failed; notExecuted = [int]$counter.notExecuted }
+            }
+            # Redact TRX: retain exact method identity, IDs, duration and
+            # terminal outcome; never emit arbitrary error text or output.
+            $redacted = @($rows | ForEach-Object {
+              @{ testId = [string]$_.testId; executionId = [string]$_.executionId
+                methodMatches = $_.testName -clike '*Rel756_due_retry_recovers_without_new_intake_on_startup_and_live_worker_both_tenants'
+                outcome = [string]$_.outcome; duration = [string]$_.duration }
+            })
             if ($count -eq 1) {
               $correct = $rows[0].testName -clike '*Rel756_due_retry_recovers_without_new_intake_on_startup_and_live_worker_both_tenants'
               if ($rows[0].outcome -cin @('Passed','Failed')) { $outcome = $rows[0].outcome }
@@ -82,8 +96,11 @@ jobs:
             workflow = $env:GITHUB_SHA; run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT
             locking = $env:REL756_LOCKING_OBSERVER; trxCount = $trx.Count; testCount = $count
             correctMethod = $correct; outcome = $outcome; exitCode = $exitCode
+            checkout = (git rev-parse HEAD).Trim(); counters = $counters; results = $redacted
           } | ConvertTo-Json | Set-Content (Join-Path $receiptDir 'execution.json') -Encoding utf8NoBOM
-          if ($count -ne 1 -or -not $correct -or $outcome -cne 'Passed' -or $exitCode -ne 0) {
+          if ($count -ne 1 -or -not $correct -or $outcome -cne 'Passed' -or $exitCode -ne 0 -or
+              $null -eq $counters -or $counters.total -ne 1 -or $counters.executed -ne 1 -or
+              $counters.passed -ne 1 -or $counters.failed -ne 0 -or $counters.notExecuted -ne 0) {
             throw 'Recovery sample failed or did not execute exactly one test'
           }
       - name: Retain redacted XE and SQL receipts including failure
