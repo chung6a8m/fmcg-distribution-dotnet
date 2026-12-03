@@ -503,6 +503,14 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
             d2Now, ct);
         if (payment is null)
             return BusinessCommandOutcome.Rejected(rejection!);
+        // Operational witness references are not interchangeable with the older
+        // fixture witness namespace. Check original address, maker and checker
+        // commands in this same posting transaction before applying any effects.
+        if (App02c1Service.IsB01E3CashReference(request.VerificationEvidenceRef)
+            && (d2 is not { B01D: true } || !await App02c1Service.HasB01E3CashProof(
+                db, tx, tenant, actor, request.TripId, request.CustomerId, request.ShipToSnapshotId,
+                d2.SelectionId, d2.OutletId, request.VerificationEvidenceRef, request.ReceivedCashAmount, ct)))
+            return BusinessCommandOutcome.Rejected("B01E3_CASH_PROVENANCE_INVALID");
         decimal creditDue = payable - payment.TotalApplied;
         Guid? d2Approval = null;
         if (d2 is not null && creditDue > 0)

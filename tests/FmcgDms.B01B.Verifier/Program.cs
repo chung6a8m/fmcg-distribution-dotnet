@@ -140,6 +140,7 @@ if (b01d)
 if (b01e)
 {
     App05CloseReadiness.Map(app);
+    B01E3WitnessRoutes.Map(app);
     App02c4Routes.Map(app); // Existing C4 authority; isolated B01E verifier only.
     app.Services.GetRequiredService<App02d4Runtime>().Map(app);
 }

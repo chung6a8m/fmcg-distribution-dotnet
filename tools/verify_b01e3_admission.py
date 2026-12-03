@@ -19,6 +19,7 @@ TABLES = {
 ROUTES = {
     "/__b01b-verifier/quota", "/__b01b-verifier/open", "/__b01b-verifier/load",
     "/api/synthetic/app02d2/b01d/preview", "/api/synthetic/app02d2/b01d/sales",
+    "/__b01e3-witness/address", "/__b01e3-witness/cash", "/__b01e3-witness/verify",
 }
 
 
@@ -147,7 +148,7 @@ def verify(folder, source, head, run_id, attempt):
             for tenant in TENANTS), "browser JUnit inventory mismatch")
         need(all(not any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))
                  for case in cases), "browser JUnit contains unsuccessful tests")
-    print("B01E.3 containment raw gate PASS: 3 phases, 6 browser cases, 30 direct denials; Owner lot-write disabled.")
+    print("B01E.3 containment raw gate PASS: 3 phases, 6 browser cases, 48 direct denials; Owner lot-write disabled.")
 
 
 def main():

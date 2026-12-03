@@ -22,7 +22,8 @@ internal static class B01E3AdmissionEvidence
     private static readonly string[] VerifierRoutes =
     [
         "/__b01b-verifier/quota", "/__b01b-verifier/open", "/__b01b-verifier/load",
-        "/api/synthetic/app02d2/b01d/preview", "/api/synthetic/app02d2/b01d/sales"
+        "/api/synthetic/app02d2/b01d/preview", "/api/synthetic/app02d2/b01d/sales",
+        "/__b01e3-witness/address", "/__b01e3-witness/cash", "/__b01e3-witness/verify"
     ];
     private sealed record AddressOriginal(Guid CustomerId, Guid CustomerCommandId, Guid SelectionId, Guid SelectionCommandId, string Code);
     private sealed record AddressSql(string Tenant, Guid CustomerId, string Code, Guid CustomerCommandId,
