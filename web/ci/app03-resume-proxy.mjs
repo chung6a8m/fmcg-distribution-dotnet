@@ -1,4 +1,4 @@
-// Only the two observed read routes and a canonical correlation ID are published.
+// Only the two observed read routes, fixed upgrade replay route, and a canonical correlation ID are published.
 // Never log request URLs, credentials, payloads, socket addresses or exception messages.
 
 const header = 'x-fmcg-app03-catalog-witness'
@@ -7,8 +7,9 @@ const routes = new Set(['/api/synthetic/app02c1/session', '/api/synthetic/app02c
 export function resumeIdentity(req) {
   const route = req.url?.split('?')[0]
   const id = req.headers[header]
-  return req.method === 'GET' && route && routes.has(route)
-    && typeof id === 'string' && id.length === 32 && /^[0-9a-f]{32}$/.test(id) ? { route, id } : null
+  const eligible = req.method === 'GET' && route && routes.has(route)
+    || req.method === 'POST' && route === '/api/synthetic/app02c4/deliver'
+  return eligible && typeof id === 'string' && id.length === 32 && /^[0-9a-f]{32}$/.test(id) ? { route, id } : null
 }
 
 const safeProxyError = error => ['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH'].includes(error?.code) ? error.code : 'other'

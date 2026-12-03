@@ -84,13 +84,13 @@ internal static partial class App03FieldEvidence
     }
 
     internal static async Task<UpgradeReview> CheckUpgrade(DemoRun run, App03DevHost host, Predecessor before,
-        CancellationToken ct)
+        CancellationToken ct, App03SettlementHttpWitness.Context? replayWitness = null)
     {
         var after = await CaptureUpgrade(run, ct);
         var delivery = before.Delivery;
         var outcome = await Read<BusinessCommandOutcome>(host,
             C4 + $"/trips/{delivery.TripId}/commands/{delivery.CommandId}", ct);
-        var replay = await Read<BusinessCommandOutcome>(host, C4 + "/deliver", ct, delivery);
+        var replay = await Read<BusinessCommandOutcome>(host, C4 + "/deliver", ct, delivery, replayWitness: replayWitness);
         var ar = (await Read<C4ArView[]>(host, C4 + $"/trips/{delivery.TripId}/ar", ct)).Single();
         var afterReplay = await CaptureUpgrade(run, ct);
         if (!Same(before.Snapshot, after) || !Same(after, afterReplay)
@@ -128,9 +128,11 @@ internal static partial class App03FieldEvidence
     }
 
     private static async Task<T> Read<T>(App03DevHost host, string path, CancellationToken ct,
-        object? input = null, string? token = null)
+        object? input = null, string? token = null, App03SettlementHttpWitness.Context? replayWitness = null)
     {
-        using var response = await Send(host, path, ct, input, token);
+        using var response = replayWitness is null ? await Send(host, path, ct, input, token)
+            : await App03SettlementHttpWitness.ObserveUpgradeReplay(replayWitness, host.ApiPid, host.VitePid,
+                host.Client.Timeout, ct, id => Send(host, path, ct, input, token, id));
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<T>(cancellationToken: ct)
             ?? throw new InvalidOperationException($"Missing upgrade evidence response for {path}.");

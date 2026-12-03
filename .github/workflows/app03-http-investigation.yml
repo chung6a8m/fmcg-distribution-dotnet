@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/app03-http-investigation.yml'
+      - 'src/FmcgDms.Demo/App03FieldUpgradeEvidence.cs'
   workflow_dispatch:
 
 permissions:
@@ -24,6 +25,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - name: Record diagnostic source, attempt and arm
+        shell: pwsh
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SCENARIO: ${{ matrix.scenario }}
+          ARM: ${{ matrix.arm }}
+          ITERATION: ${{ matrix.iteration }}
+        run: ./scripts/Write-App03HttpComparisonReceipt.ps1 -Phase Initialize
+      - name: Verify early-failure diagnostic evidence retention
+        shell: pwsh
+        run: ./tests/ci/Test-App03HttpComparisonReceipt.ps1
       - name: Use runner temporary NuGet package directory
         shell: pwsh
         run: |
@@ -87,28 +99,9 @@ jobs:
       - name: Verify APP-03 diagnostic boundaries
         run: node --test web/tests/app03-resume-proxy.test.mjs web/tests/app03-resume-vite.integration.test.mjs
       - name: Verify APP-03 SQL observer error classification
+        id: setup_complete
         shell: powershell
         run: ./tests/ci/Test-App03SqlReadErrors.ps1
-      - name: Record diagnostic source, attempt and arm
-        shell: pwsh
-        env:
-          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          SCENARIO: ${{ matrix.scenario }}
-          ARM: ${{ matrix.arm }}
-          ITERATION: ${{ matrix.iteration }}
-        run: |
-          $checkout = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $checkout -cne $env:GITHUB_SHA) { throw 'Unexpected checkout.' }
-          New-Item -ItemType Directory -Path TestResults -Force | Out-Null
-          $receipt = [ordered]@{
-            schema = 'APP03_HTTP_COMPARISON_V1'; sourceHead = $env:SOURCE_HEAD; checkout = $checkout
-            run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT
-            scenario = $env:SCENARIO; arm = $env:ARM; iteration = [int]$env:ITERATION
-            witnessEnabled = ($env:ARM -ceq 'instrumented')
-            utc = [DateTime]::UtcNow.ToString('O')
-          }
-          $receipt | ConvertTo-Json | Set-Content TestResults/app03-http-comparison.json -Encoding utf8
-          Write-Host "Diagnostic only: source=$env:SOURCE_HEAD checkout=$checkout run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT scenario=$env:SCENARIO arm=$env:ARM iteration=$env:ITERATION"
       - name: Execute original scenario once (does not substitute Full CI)
         id: scenario
         shell: pwsh
@@ -122,14 +115,10 @@ jobs:
         if: always()
         shell: pwsh
         env:
+          SETUP_OUTCOME: ${{ steps.setup_complete.outcome }}
           SCENARIO_OUTCOME: ${{ steps.scenario.outcome }}
-        run: |
-          if (Test-Path -LiteralPath TestResults/app03-http-comparison.json -PathType Leaf) {
-            $receipt = Get-Content -LiteralPath TestResults/app03-http-comparison.json -Raw | ConvertFrom-Json
-            $receipt | Add-Member -NotePropertyName scenarioOutcome -NotePropertyValue $env:SCENARIO_OUTCOME
-            $receipt | Add-Member -NotePropertyName endedUtc -NotePropertyValue ([DateTime]::UtcNow.ToString('O'))
-            $receipt | ConvertTo-Json | Set-Content TestResults/app03-http-comparison.json -Encoding utf8
-          }
+          ORIGINAL_JOB_STATUS: ${{ job.status }}
+        run: ./scripts/Write-App03HttpComparisonReceipt.ps1 -Phase Finalize
       - name: Preserve diagnostic evidence even on failure
         if: always()
         uses: actions/upload-artifact@v7
@@ -142,4 +131,5 @@ jobs:
             web/test-results-app03-5/
             web/test-results-app03-6/
             TestResults/localdb*/
+            TestResults/LAB-E02/*.json
           if-no-files-found: warn

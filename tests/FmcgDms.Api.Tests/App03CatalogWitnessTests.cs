@@ -267,6 +267,88 @@ public sealed class App03CatalogWitnessTests : IDisposable
         return document.RootElement.Clone();
     }
 
+    [Fact]
+    public async Task Upgrade_replay_preserves_post_response_and_disabled_path()
+    {
+        int calls = 0;
+        using var disabled = await App03SettlementHttpWitness.ObserveUpgradeReplay(null, 1, 2,
+            TimeSpan.FromSeconds(3), CancellationToken.None, id =>
+            {
+                Assert.Null(id);
+                calls++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            });
+        Assert.Empty(Directory.GetFiles(output));
+        using var expected = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        using var observed = await App03SettlementHttpWitness.ObserveUpgradeReplay(new(output, "source", "run"), 1, 2,
+            TimeSpan.FromSeconds(3), CancellationToken.None, id =>
+            {
+                Assert.NotNull(id);
+                calls++;
+                return Task.FromResult(expected);
+            });
+        Assert.Same(expected, observed);
+        Assert.Equal(2, calls);
+        var start = UpgradeRecord("start");
+        var end = UpgradeRecord("end");
+        Assert.Equal(start.GetProperty("id").GetString(), end.GetProperty("id").GetString());
+        Assert.Equal("APP03_UPGRADE_REPLAY_HTTP_V1", end.GetProperty("schema").GetString());
+        Assert.Equal("POST", end.GetProperty("method").GetString());
+        Assert.Equal(App03SettlementHttpWitness.UpgradeReplayRoute, end.GetProperty("route").GetString());
+        Assert.Equal("RESPONSE_RECEIVED", end.GetProperty("outcome").GetString());
+        Assert.Equal("NOT_APPLICABLE", end.GetProperty("assertion").GetString());
+        Assert.Equal(503, end.GetProperty("status").GetInt32());
+    }
+
+    [Fact]
+    public async Task Upgrade_replay_timeout_retains_failure_without_resending()
+    {
+        using var handler = new NeverRespond();
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(50) };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            App03SettlementHttpWitness.ObserveUpgradeReplay(new(output, "source", "run"), 1, 2,
+                client.Timeout, CancellationToken.None, id =>
+                    client.PostAsync("http://localhost" + App03SettlementHttpWitness.UpgradeReplayRoute,
+                        new StringContent("private-body"))));
+        Assert.Equal(1, handler.Calls);
+        var end = UpgradeRecord("end");
+        Assert.Equal("HTTP_TIMEOUT", end.GetProperty("outcome").GetString());
+        Assert.Equal(JsonValueKind.Null, end.GetProperty("status").ValueKind);
+        Assert.DoesNotContain("private", end.GetRawText());
+    }
+
+    [Fact]
+    public async Task Api_trace_allows_only_fixed_upgrade_post_and_redacts_payload()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Method = HttpMethods.Post;
+        context.Request.Path = App03SettlementHttpWitness.UpgradeReplayRoute;
+        context.Request.QueryString = new QueryString("?value=private-query");
+        context.Request.Headers["Authorization"] = "Bearer private-token";
+        context.Request.Headers[App03SettlementHttpWitness.Header] = Guid.NewGuid().ToString("N");
+        var lines = new List<string>();
+        await App03CatalogTrace.Observe(context, () => Task.CompletedTask, lines.Add);
+        Assert.Equal(2, lines.Count);
+        Assert.All(lines, line =>
+        {
+            Assert.Contains(App03SettlementHttpWitness.UpgradeReplayRoute, line);
+            Assert.DoesNotContain("private", line);
+        });
+        lines.Clear();
+        context.Request.Method = HttpMethods.Get;
+        await App03CatalogTrace.Observe(context, () => Task.CompletedTask, lines.Add);
+        context.Request.Method = HttpMethods.Post;
+        context.Request.Path = "/api/synthetic/app02c4/amend-shipto";
+        await App03CatalogTrace.Observe(context, () => Task.CompletedTask, lines.Add);
+        Assert.Empty(lines);
+    }
+
+    private JsonElement UpgradeRecord(string phase)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(Directory.GetFiles(output, $"upgrade-replay-http-*-{phase}.json").Single()));
+        return doc.RootElement.Clone();
+    }
+
     public void Dispose() => Directory.Delete(output, recursive: true);
 
     private sealed class NeverRespond : HttpMessageHandler

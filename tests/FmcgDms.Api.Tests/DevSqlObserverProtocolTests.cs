@@ -8,6 +8,16 @@ public sealed class DevSqlObserverProtocolTests : IDisposable
 {
     private readonly string file = Path.GetTempFileName();
 
+    [Fact]
+    public void Upgrade_scope_is_restricted_to_app03_field_and_settlement()
+    {
+        Assert.True(DevSqlObserverProtocol.IsScope("app03-5", "upgrade"));
+        Assert.True(DevSqlObserverProtocol.IsScope("app03-6", "upgrade"));
+        Assert.False(DevSqlObserverProtocol.IsScope("app03-4", "upgrade"));
+        Assert.False(DevSqlObserverProtocol.IsScope("app02c4", "upgrade"));
+        Assert.False(DevSqlObserverProtocol.IsScope("app03-5", "../upgrade"));
+    }
+
     private static readonly DateTimeOffset Epoch = new(2026, 11, 28, 17, 0, 0, TimeSpan.Zero);
 
     private void WriteProof(string kind = "sample", bool truncated = false, string source = "source",

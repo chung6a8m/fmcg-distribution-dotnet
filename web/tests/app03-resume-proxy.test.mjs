@@ -7,10 +7,13 @@ const id = 'abcdef0123456789'.repeat(2)
 const request = (route = '/api/synthetic/app02c1/session', method = 'GET', value = id) =>
   ({ method, url: route, headers: { 'x-fmcg-app03-catalog-witness': value, authorization: 'private-token' } })
 
-test('only fixed GET routes and canonical IDs are eligible', () => {
+test('only fixed GET and upgrade replay POST routes with canonical IDs are eligible', () => {
   for (const route of ['/api/synthetic/app02c1/session', '/api/synthetic/app02c2/catalog'])
     assert.deepEqual(resumeIdentity(request(route + '?private=value')), { route, id })
-  for (const req of [request('/api/private'), request(undefined, 'POST'), request(undefined, 'GET', id.toUpperCase()),
+  const replay = '/api/synthetic/app02c4/deliver'
+  assert.deepEqual(resumeIdentity(request(replay + '?private=value', 'POST')), { route: replay, id })
+  for (const req of [request('/api/private'), request(undefined, 'POST'), request(replay, 'GET'),
+    request('/api/synthetic/app02c4/amend-shipto', 'POST'), request(undefined, 'GET', id.toUpperCase()),
     request(undefined, 'GET', id + '\n'), request(undefined, 'GET', [id, id]), request(undefined, 'GET', 'private-id')])
     assert.equal(resumeIdentity(req), null)
 })

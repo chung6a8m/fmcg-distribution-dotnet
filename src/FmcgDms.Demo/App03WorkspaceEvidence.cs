@@ -33,16 +33,16 @@ internal static class App03WorkspaceEvidence
                 await Stop();
                 active = await Open("Resume");
                 await Stop();
-                active = await Open("Resume", enableSettlement: true);
-                upgrade = await App03FieldEvidence.CheckUpgrade(run, active, predecessor, ct);
+                active = await Open("Resume", enableSettlement: true, enableUpgradeWitness: resumeWitness is not null);
+                upgrade = await CheckUpgrade(active, predecessor);
                 await App03SettlementEvidence.CheckGiftOnlyDraft(run, active, predecessor.Delivery.TripId, evidence.FullName, ct);
             }
             else if (field)
             {
                 var predecessor = await App03FieldEvidence.CheckPredecessor(run, active, ct);
                 await Stop();
-                active = await Open("Resume", verifyField: true);
-                upgrade = await App03FieldEvidence.CheckUpgrade(run, active, predecessor, ct);
+                active = await Open("Resume", verifyField: true, enableUpgradeWitness: resumeWitness is not null);
+                upgrade = await CheckUpgrade(active, predecessor);
             }
             if (handoff || field || settlement) await App03HandoffEvidence.Prepare(run, ct);
             var start = new ProcessStartInfo("node")
@@ -150,9 +150,17 @@ internal static class App03WorkspaceEvidence
             try { Console.Error.WriteLine("APP-03 secondary cleanup failed; preserving primary failure."); } catch { }
         }
 
+        async Task<App03FieldEvidence.UpgradeReview> CheckUpgrade(App03DevHost active, App03FieldEvidence.Predecessor predecessor)
+        {
+            // Distinct pre-browser scope: never overwrite the existing post-NextDay receipt.
+            await using var observer = resumeWitness is null ? null
+                : await DevSqlObserver.Start(root, source, run.Id, profile, "upgrade", "tenant-a", ct);
+            return await App03FieldEvidence.CheckUpgrade(run, active, predecessor, ct, resumeWitness);
+        }
+
         async Task<App03DevHost> Open(string operation, bool verifyField = false, bool startBeforeField = false,
             bool enableSettlement = false, bool enableFinance = false, bool enableCatalogWitness = false,
-            string resumeCheckpoint = "")
+            string resumeCheckpoint = "", bool enableUpgradeWitness = false)
         {
             var ready = new TaskCompletionSource<App03DevHost>(TaskCreationOptions.RunContinuationsAsynchronously);
             host = App03DevSession.Run(operation, root, source, run.Id, active =>
@@ -161,7 +169,8 @@ internal static class App03WorkspaceEvidence
                 return Task.CompletedTask;
             }, verifyHandoff: handoff, verifyField: verifyField, startBeforeField: startBeforeField,
                 settlement: enableSettlement, finance: enableFinance, catalogWitness: enableCatalogWitness,
-                resumeWitness: resumeCheckpoint.Length == 0 ? null : resumeWitness, resumeCheckpoint: resumeCheckpoint);
+                resumeWitness: resumeCheckpoint.Length == 0 ? null : resumeWitness, resumeCheckpoint: resumeCheckpoint,
+                upgradeWitness: enableUpgradeWitness);
             if (await Task.WhenAny(ready.Task, host).WaitAsync(ct) == host) await host;
             return await ready.Task.WaitAsync(ct);
         }
