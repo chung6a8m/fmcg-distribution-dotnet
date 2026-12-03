@@ -10,8 +10,9 @@ using Microsoft.Extensions.FileProviders;
 // Test executable ONLY. The production/DEV API Program does not reference
 // this assembly or map these three verifier routes. No launcher, seed,
 // migration, reset, arbitrary URL/connection string or production identity.
-bool b01d = args.Length == 3 && args[2] == "b01d";
-bool browser = b01d && Environment.GetEnvironmentVariable("B01D_VERIFIER_BROWSER") == "1";
+bool b01e = args.Length == 3 && args[2] == "b01e";
+bool b01d = b01e || (args.Length == 3 && args[2] == "b01d");
+bool browser = b01d && !b01e && Environment.GetEnvironmentVariable("B01D_VERIFIER_BROWSER") == "1";
 if (!OperatingSystem.IsWindows() || (args.Length != 2 && !b01d) ||
     !Guid.TryParseExact(args[0], "N", out Guid run) || run.ToString("N") != args[0] ||
     !int.TryParse(args[1], out int port) || port is < 1024 or > 65535 ||
@@ -128,17 +129,23 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/health/live", () => b01d
     ? Results.Ok(new { status = "live", scope = "APP-00A", businessWrites = false,
-        workspaceProfile = App03A1Profile.SuccessorName, verifierScope = "B01D_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId })
+        workspaceProfile = App03A1Profile.SuccessorName, verifierScope = b01e ? "B01E_TEST_PROCESS_ONLY" : "B01D_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId })
     : Results.Ok(new { scope = "B01B_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId }));
 if (b01d)
 {
     App02d2Routes.Map(app);
     App02c1Routes.Map(app, visits: true);
-    if (browser) App03WorkspaceRoutes.Map(app, clock, field: true, settlement: true, finance: true);
+    if (browser || b01e) App03WorkspaceRoutes.Map(app, clock, field: true, settlement: true, finance: true);
+}
+if (b01e)
+{
+    App05CloseReadiness.Map(app);
+    app.Services.GetRequiredService<App02d4Runtime>().Map(app);
 }
 // Reuse the exact existing D1 grant/load lookup, C3 readiness, legacy
-// commands and D3 route mappings. D2 is mapped only for explicit B01D;
-// no real finance provider or non-loopback listener is mapped.
+// commands and D3 route mappings. D2 is mapped only for explicit B01D/B01E;
+// B01E also admits the existing synthetic D4 loopback stub and APP-05.
+// No real finance provider or non-loopback listener is mapped.
 App02d1GrantRoutes.Map(app, credit: false);
 App02d1LoadRoutes.Map(app);
 App02c3Routes.Map(app);
