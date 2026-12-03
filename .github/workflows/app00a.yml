@@ -813,6 +813,8 @@ jobs:
         run: python -B tools/verify_b01d_sql.py --mode core --source "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Fail closed on B01E.1 signed daily close raw evidence
         run: python -B tools/verify_b01e1_sql.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
+      - name: Fail closed on B01E.2 fully mixed and next-day successor raw evidence
+        run: python -B tools/verify_b01e2_sql.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Verify MTP test evidence exists
         shell: pwsh
         run: |

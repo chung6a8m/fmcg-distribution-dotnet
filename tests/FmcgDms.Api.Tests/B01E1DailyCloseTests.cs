@@ -21,7 +21,16 @@ public sealed partial class B01BCommandJourneyTests
     [InlineData("tenant-b", false)]
     [InlineData("tenant-a", true)]
     [InlineData("tenant-b", true)]
-    public async Task B01E1_signed_daily_settlement_close(string tenant, bool mixed)
+    public Task B01E1_signed_daily_settlement_close(string tenant, bool mixed)
+        => RunB01EDailyClose(tenant, mixed, fullyMixed: false);
+
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public Task B01E2_fully_mixed_vehicle_next_day_successor(string tenant)
+        => RunB01EDailyClose(tenant, mixed: true, fullyMixed: true);
+
+    private async Task RunB01EDailyClose(string tenant, bool mixed, bool fullyMixed)
     {
         const string opsActor = "b01e1-ops";
         const string assigneeActor = "b01e1-assignee";
@@ -37,6 +46,9 @@ public sealed partial class B01BCommandJourneyTests
         string peerCs = tenant == "tenant-a" ? scratch.TenantBConnectionString : scratch.TenantAConnectionString;
         var observations = new List<object>();
         var raw = new Dictionary<string, JsonElement>();
+        var journey = new Dictionary<string, JsonElement>();
+        Guid aOrder = Guid.Empty, aConfirm = Guid.Empty, aRight = Guid.Empty, aManifest = Guid.Empty;
+        Guid nextTrip = Guid.Empty, nextVehicle = Guid.Empty;
         bool completed = false;
         string? peerBefore = null, peerAfter = null;
         Guid sku = Guid.Empty, warehouse = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty, right = Guid.Empty;
@@ -77,13 +89,22 @@ public sealed partial class B01BCommandJourneyTests
             await using var db = new SqlConnection(cs);
             await db.OpenAsync(ct);
             (trip, vehicle) = await PrepareTrip(db, tenant, "B01E1-T", new DateTime(2026, 11, 23));
+            if (fullyMixed)
+            {
+                (nextTrip, nextVehicle) = await PrepareTrip(db, tenant, "B01E2-T2", new DateTime(2026, 11, 24));
+                // Explicit synthetic open accounting period, not a posted transaction.
+                await db.ExecuteAsync(new CommandDefinition("""
+                    IF NOT EXISTS(SELECT 1 FROM dbo.F06Period WHERE TenantId=@Tenant AND MonthStart='20261101')
+                        INSERT dbo.F06Period(TenantId,MonthStart,State) VALUES(@Tenant,'20261101','OPEN');
+                    """, new { Tenant = tenant }, cancellationToken: ct));
+            }
 
             sku = Applied(await c1.CreateSku(sales, new(Guid.NewGuid(), "B01E1-SKU", "B01E1 lot SKU", "EA"), ct));
             warehouse = Applied(await c1.SaveWarehouse(wh, new(Guid.NewGuid(), null, null, "B01E1-MAIN"), ct));
             string version = (await c1.Warehouses(wh, ct)).Single(w => w.Id == warehouse).Version;
             Guid ready = Applied(await c1.PrepareReceipt(wh, new(Guid.NewGuid(), warehouse, version, sku, "EA", "1", true), ct));
             var earlyReceipt = await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01E1-EARLY", null, true,
-                [new(sku, "4", "EARLY", "2026-11-24", "12000")]), ct);
+                [new(sku, "4", "EARLY", fullyMixed ? "2026-11-28" : "2026-11-24", "12000")]), ct);
             Assert.Equal("APPLIED", earlyReceipt.Code);
             Assert.NotNull(earlyReceipt.Id);
             var lateReceipt = await c1.PostReceipt(wh, new(Guid.NewGuid(), warehouse, "B01E1-LATE", null, true,
@@ -110,7 +131,17 @@ public sealed partial class B01BCommandJourneyTests
                 aLine = await db.QuerySingleAsync<Guid>(new CommandDefinition(
                     "SELECT Id FROM dbo.AOrderLine WHERE TenantId=@Tenant AND AOrderId=@Order",
                     new { Tenant = tenant, Order = order }, cancellationToken: ct));
-                Applied(await commands.ReserveC2(wh, new C2ReserveInput(Guid.NewGuid(), order, aLine, warehouse, 3, confirm), ct));
+                Guid reserveSource = Applied(await commands.ReserveC2(wh, new C2ReserveInput(Guid.NewGuid(), order, aLine, warehouse, 3, confirm), ct));
+                if (fullyMixed)
+                {
+                    aOrder = order;
+                    aConfirm = confirm;
+                    aRight = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                        SELECT r.Id FROM dbo.StockRight r JOIN dbo.BusinessSourceLine l
+                            ON l.TenantId=r.TenantId AND l.Id=r.BusinessSourceLineId
+                        WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='A';
+                        """, new { Tenant = tenant, Source = reserveSource }, cancellationToken: ct));
+                }
             }
             Guid quotaSource = Applied(await commands.GrantB01BQuota(wh, NewQuota(trip, warehouse, sku, 5), ct));
             right = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
@@ -118,12 +149,13 @@ public sealed partial class B01BCommandJourneyTests
                     ON l.TenantId=r.TenantId AND l.Id=r.BusinessSourceLineId
                 WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='B';
                 """, new { Tenant = tenant, Source = quotaSource }, cancellationToken: ct));
-            Assert.Equal("APPLIED", (await commands.OpenB01BVehicle(wh,
-                new(Guid.NewGuid(), trip, right, true), ct)).Status);
-            Applied(await commands.LoadB01B(wh, new C3LoadInput(Guid.NewGuid(), trip, [new(right, 5, 4)]), ct));
-            manifest = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
-                SELECT Id FROM dbo.TripManifestLine WHERE TenantId=@Tenant AND StockRightId=@Right;
-                """, new { Tenant = tenant, Right = right }, cancellationToken: ct));
+            if (!fullyMixed)
+            {
+                Assert.Equal("APPLIED", (await commands.OpenB01BVehicle(wh,
+                    new(Guid.NewGuid(), trip, right, true), ct)).Status);
+                Applied(await commands.LoadB01B(wh, new C3LoadInput(Guid.NewGuid(), trip, [new(right, 5, 4)]), ct));
+                manifest = await ManifestFor(right);
+            }
 
             // Existing guarded D2 address binding and trusted cash-witness
             // fixture boundary. The selection is a real C1 command; no sale
@@ -176,6 +208,13 @@ public sealed partial class B01BCommandJourneyTests
                 """, new { Tenant = tenant, Trip = trip, Ops = opsActor, Assignee = assigneeActor,
                     Owner = ownerActor, Accountant = accountant, Reconciler = reconciler }, cancellationToken: ct));
 
+            if (fullyMixed)
+                await db.ExecuteAsync(new CommandDefinition("""
+                    INSERT dbo.App05TripOperator(TenantId,TripId,ActorId,IsActive)
+                    VALUES(@Tenant,@Trip,@Ops,1),(@Tenant,@Trip,@Assignee,1);
+                    INSERT d4app.TripProfile(TripId) VALUES(@Trip);
+                    """, new { Tenant = tenant, Trip = nextTrip, Ops = opsActor, Assignee = assigneeActor }, cancellationToken: ct));
+
             peerBefore = await B01E1PeerDigest(peerCs);
             string key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             await using var host = await StartB01BProcess(scratch, key, ct, b01d: true, b01e: true);
@@ -191,6 +230,31 @@ public sealed partial class B01BCommandJourneyTests
             const string d3 = "/api/synthetic/app02d3";
             const string d4 = "/api/synthetic/app02d4/accounting";
             const string saleUrl = "/api/synthetic/app02d2/b01d/sales";
+            if (fullyMixed)
+            {
+                var opened = await Command(kho, "/api/synthetic/app02c3/open-a-vehicle",
+                    new C3OpenAVehicleInput(Guid.NewGuid(), trip, aRight, true), "day1-open-a");
+                Assert.Equal("APPLIED", opened.Status);
+                Assert.Equal("A_VEHICLE_OPENED", opened.OutcomeCode);
+                Applied(await Command(kho, "/api/synthetic/app02c3/load",
+                    new C3LoadInput(Guid.NewGuid(), trip, [new(aRight, 3, 3)]), "day1-load-a"));
+                aManifest = await ManifestFor(aRight);
+                Applied(await Command(kho, "/__b01b-verifier/load",
+                    new C3LoadInput(Guid.NewGuid(), trip, [new(right, 5, 4)]), "day1-load-b"));
+                manifest = await ManifestFor(right);
+                await Stock("day1-loaded", vehicle, 3, 36000, 7, 84000, 1);
+                journey["origin-loads"] = await Rows("""
+                    SELECT m.Id,m.TripId,m.StockRightId,m.RightKind,m.VehicleLocationId,m.LoadBusinessSourceId,
+                        l.LotId,k.Code,l.Quantity
+                    FROM dbo.TripManifestLine m JOIN dbo.F03LotLoad l ON l.TenantId=m.TenantId AND l.ManifestLineId=m.Id
+                    JOIN dbo.F03Lot k ON k.TenantId=l.TenantId AND k.Id=l.LotId
+                    WHERE m.TenantId=@Tenant AND m.TripId=@Trip AND m.SkuId=@Sku
+                    """, new { Tenant = tenant, Trip = trip, Sku = sku });
+                journey["origin-opening"] = await Rows("""
+                    SELECT SnapshotCode,BaseQuantity,CostAmount,StockLocationId,SkuId FROM dbo.PhysicalStockOpening
+                    WHERE TenantId=@Tenant AND StockLocationId=@Vehicle AND SkuId=@Sku
+                    """, new { Tenant = tenant, Vehicle = vehicle, Sku = sku });
+            }
             await Get(ops, tripUrl, "before-sale");
             using (var denied = await other.GetAsync(tripUrl, ct))
                 Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
@@ -204,6 +268,7 @@ public sealed partial class B01BCommandJourneyTests
             delivery = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
                 SELECT Id FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND BusinessSourceId=@Source;
                 """, new { Tenant = tenant, Source = source }, cancellationToken: ct));
+            if (fullyMixed) await Stock("day1-b-sold", vehicle, 3, 36000, 5, 60000, 1);
             var replay = await Command(field, saleUrl, sale, "sale-replay");
             Assert.True(replay.Replayed);
             Assert.Equal(source, replay.SourceId);
@@ -373,9 +438,241 @@ public sealed partial class B01BCommandJourneyTests
             foreach (string name in new[] { "Quantity", "Gross", "Ar", "Cost" })
                 Assert.Equal(finance.GetProperty("Expected" + name).GetDecimal(), finance.GetProperty("Actual" + name).GetDecimal());
 
+            if (fullyMixed)
+            {
+                await Stock("day1-closed", vehicle, 8, 96000, 0, 0, 3);
+                journey["origin-a-return"] = await Rows("""
+                    SELECT d.TripUnloadId,d.TripManifestLineId,d.StockRightId,d.BaseQuantity,d.CostAmount,u.LotId,u.Quantity,l.Code
+                    FROM dbo.D3TripUnloadLine d JOIN dbo.App03LotUnload u
+                        ON u.TenantId=d.TenantId AND u.ManifestLineId=d.TripManifestLineId
+                    JOIN dbo.F03Lot l ON l.TenantId=u.TenantId AND l.Id=u.LotId
+                    WHERE d.TenantId=@Tenant AND d.TripManifestLineId=@Manifest
+                    """, new { Tenant = tenant, Manifest = aManifest });
+                journey["confirmed-before"] = await Rows("""
+                    SELECT * FROM dbo.AConfirmedLineSnapshot WHERE TenantId=@Tenant AND AOrderLineId=@Line
+                    """, new { Tenant = tenant, Line = aLine });
+                journey["closure-before"] = raw["closure"];
+                var dbBefore = await RecoveryDbIdentity(cs);
+                var peerIdentity = await RecoveryDbIdentity(peerCs);
+                string beforeRestart = await B01E1PeerDigest(cs);
+                int firstPid = host.Pid;
+                await host.DisposeAsync();
+                Assert.True(host.SnapshotState().Exited);
+                await File.WriteAllTextAsync(clock, from.AddDays(1).UtcDateTime.ToString("O"), ct);
+                await using var nextHost = await StartB01BProcess(scratch, key, ct, b01d: true, b01e: true);
+                Assert.NotEqual(firstPid, nextHost.Pid);
+                Assert.Equal(dbBefore, await RecoveryDbIdentity(cs));
+                Assert.Equal(peerIdentity, await RecoveryDbIdentity(peerCs));
+                string afterRestart = await B01E1PeerDigest(cs);
+                Assert.Equal(beforeRestart, afterRestart);
+                observations.Add(new { stage = "day2-restart", result = new { firstPid, nextPid = nextHost.Pid,
+                    firstExited = true, dbIdentityStable = true, peerIdentityStable = true, beforeRestart, afterRestart,
+                    businessDate = "2026-11-24" } });
+                using var nextOps = RecoveryClient(nextHost.BaseAddress, tenant, opsActor, "tenant_ops", key);
+                using var nextKho = RecoveryClient(nextHost.BaseAddress, tenant, WarehouseActor, "warehouse", key);
+                using var nextField = RecoveryClient(nextHost.BaseAddress, tenant, SalesActor, "sales", key);
+                using var nextPeer = RecoveryClient(nextHost.BaseAddress, peer, opsActor, "tenant_ops", key);
+                using var nextAccounting = RecoveryClient(nextHost.BaseAddress, tenant, accountant, "accountant", key);
+                using var nextReconciliation = RecoveryClient(nextHost.BaseAddress, tenant, reconciler, "reconciler", key);
+
+                string bLookup = "/api/synthetic/app02d2/sales/" + sale.ProducerId + "/" + sale.CommandId + "?tripId=" + trip;
+                var historical = await Get(nextField, bLookup, "day2-historical-b-lookup");
+                Assert.Equal(source, historical.GetProperty("sourceId").GetGuid());
+                Assert.Equal("APPLIED", historical.GetProperty("status").GetString());
+                string unchanged = await B01E1PeerDigest(cs);
+                await Denied(nextField, saleUrl, sale with { BaseQuantity = 1 }, HttpStatusCode.Conflict, "day2-b-conflict");
+                Assert.Equal(unchanged, await B01E1PeerDigest(cs));
+
+                string successorRoute = tripUrl + "/a-remainders/" + aLine;
+                await Denied(nextPeer, successorRoute + "/successors", null, HttpStatusCode.Forbidden, "day2-peer-successors");
+                var state = await Get(nextOps, successorRoute + "/successors", "day2-successors");
+                Assert.Equal(aConfirm, state.GetProperty("confirmSourceId").GetGuid());
+                Assert.Equal(3m, ReadNumber(state.GetProperty("remaining")));
+                Assert.Contains(state.GetProperty("trips").EnumerateArray(), x => x.GetProperty("tripId").GetGuid() == nextTrip);
+                Guid follow = state.GetProperty("followUpId").GetGuid();
+                var bind = new App05CloseReadiness.SuccessorInput(Guid.NewGuid(), nextTrip, aConfirm, 3, null, null,
+                    follow, state.GetProperty("revision").GetString());
+                var bound = await Post(nextOps, successorRoute + "/assign-successor", bind, "day2-bind");
+                Assert.Equal("APPLIED", bound.GetProperty("outcome").GetString());
+                Guid binding = bound.GetProperty("bindingId").GetGuid();
+                var boundReplay = await Post(nextOps, successorRoute + "/assign-successor", bind, "day2-bind-replay");
+                Assert.True(JsonElement.DeepEquals(bound, boundReplay));
+                state = await Get(nextOps, successorRoute + "/successors", "day2-bound-state");
+                var transfer = new App05CloseReadiness.SuccessorInput(Guid.NewGuid(), nextTrip, aConfirm, 3, binding, aRight,
+                    follow, state.GetProperty("revision").GetString());
+                var transferred = await Post(nextOps, successorRoute + "/transfer-held", transfer, "day2-transfer");
+                Assert.Equal("APPLIED", transferred.GetProperty("outcome").GetString());
+                Guid nextRight = transferred.GetProperty("successorRightId").GetGuid();
+                var transferReplay = await Post(nextOps, successorRoute + "/transfer-held", transfer, "day2-transfer-replay");
+                Assert.True(JsonElement.DeepEquals(transferred, transferReplay));
+                string transferDigest = await B01E1PeerDigest(cs);
+                await Denied(nextOps, successorRoute + "/transfer-held", transfer with { Quantity = 2 },
+                    HttpStatusCode.Conflict, "day2-transfer-conflict");
+                Assert.Equal(transferDigest, await B01E1PeerDigest(cs));
+                journey["transfer-pending"] = await Rows("""
+                    SELECT h.*,l.LotId,l.NeverLoaded AS LotNeverLoaded,l.Returned AS LotReturned,k.Code
+                    FROM dbo.App05AHeldTransfer h JOIN dbo.App05AHeldTransferLot l
+                        ON l.TenantId=h.TenantId AND l.SuccessorRightId=h.SuccessorRightId
+                    JOIN dbo.F03Lot k ON k.TenantId=l.TenantId AND k.Id=l.LotId
+                    WHERE h.TenantId=@Tenant AND h.SuccessorRightId=@Right
+                    """, new { Tenant = tenant, Right = nextRight });
+                journey["pending-execution"] = await Rows("""
+                    SELECT RightId FROM dbo.App05AHeldExecution WHERE TenantId=@Tenant AND RightId=@Right
+                    """, new { Tenant = tenant, Right = nextRight });
+                Assert.Empty(journey["pending-execution"].EnumerateArray());
+
+                var nextOpen = await Command(nextKho, "/api/synthetic/app02c3/open-a-vehicle",
+                    new C3OpenAVehicleInput(Guid.NewGuid(), nextTrip, nextRight, true), "day2-open-a");
+                Assert.Equal("APPLIED", nextOpen.Status);
+                var nextLoad = new C3LoadInput(Guid.NewGuid(), nextTrip, [new(nextRight, 3, 3)]);
+                Guid loadSource = Applied(await Command(nextKho, "/api/synthetic/app02c3/load", nextLoad, "day2-load-a"));
+                Guid nextManifest = await ManifestFor(nextRight);
+                var loadReplay = await Command(nextKho, "/api/synthetic/app02c3/load", nextLoad, "day2-load-replay");
+                Assert.True(loadReplay.Replayed);
+                Assert.Equal(loadSource, loadReplay.SourceId);
+                await Stock("day2-loaded", nextVehicle, 5, 60000, 3, 36000, 0);
+                string c4 = "/api/synthetic/app02c4";
+                var lines = await Get(nextField, c4 + "/trips/" + nextTrip + "/lines", "day2-delivery-lines");
+                var line = Assert.Single(lines.EnumerateArray(), x => x.GetProperty("id").GetGuid() == nextManifest);
+                Assert.Equal(aOrder, line.GetProperty("orderId").GetGuid());
+                Assert.Equal(3m, ReadNumber(line.GetProperty("available")));
+                var deliveryInput = new C4DeliveryInput(Guid.NewGuid(), nextTrip, nextManifest,
+                    line.GetProperty("shipToVersion").GetInt32(), 3);
+                Guid nextSource = Applied(await Command(nextField, c4 + "/deliver", deliveryInput, "day2-deliver-a"));
+                string deliveryLookup = c4 + "/trips/" + nextTrip + "/commands/" + deliveryInput.CommandId;
+                var stored = await Get(nextField, deliveryLookup, "day2-a-lookup");
+                Assert.Equal(nextSource, stored.GetProperty("sourceId").GetGuid());
+                var deliveredAgain = await Command(nextField, c4 + "/deliver", deliveryInput, "day2-a-replay");
+                Assert.True(deliveredAgain.Replayed);
+                Assert.Equal(nextSource, deliveredAgain.SourceId);
+                string posted = await B01E1PeerDigest(cs);
+                await Denied(nextField, c4 + "/deliver", deliveryInput with { Quantity = 2 }, HttpStatusCode.Conflict, "day2-a-conflict");
+                await Denied(nextField, c4 + "/trips/" + trip + "/commands/" + deliveryInput.CommandId,
+                    null, HttpStatusCode.NotFound, "day2-wrong-trip-lookup");
+                Assert.Equal(posted, await B01E1PeerDigest(cs));
+                Assert.Equal(1, await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.App02ActorRoleGrant SET IsActive=0 WHERE TenantId=@Tenant AND ActorId=@SalesActor
+                        AND RoleCode='sales' AND IsActive=1
+                    """, new { Tenant = tenant, SalesActor }, cancellationToken: ct)));
+                try
+                {
+                    await Denied(nextField, bLookup, null, HttpStatusCode.Forbidden, "day2-revoked-b-lookup");
+                    await Denied(nextField, saleUrl, sale, HttpStatusCode.Forbidden, "day2-revoked-b-replay");
+                    await Denied(nextField, deliveryLookup, null, HttpStatusCode.Forbidden, "day2-revoked-a-lookup");
+                    await Denied(nextField, c4 + "/deliver", deliveryInput, HttpStatusCode.Forbidden, "day2-revoked-a-replay");
+                }
+                finally
+                {
+                    Assert.Equal(1, await db.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App02ActorRoleGrant SET IsActive=1 WHERE TenantId=@Tenant AND ActorId=@SalesActor
+                            AND RoleCode='sales' AND IsActive=0
+                        """, new { Tenant = tenant, SalesActor }, cancellationToken: CancellationToken.None)));
+                }
+                Assert.Equal(posted, await B01E1PeerDigest(cs));
+                var restored = await Get(nextField, deliveryLookup, "day2-restored-lookup");
+                Assert.Equal(nextSource, restored.GetProperty("sourceId").GetGuid());
+                observations.Add(new { stage = "day2-denials-stable", result = new { before = posted, after = await B01E1PeerDigest(cs) } });
+
+                Guid nextDelivery = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                    SELECT Id FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND BusinessSourceId=@Source
+                    """, new { Tenant = tenant, Source = nextSource }, cancellationToken: ct));
+                await Stock("day2-delivered", nextVehicle, 5, 60000, 0, 0, 0);
+                var settledAgain = await Command(nextKho, d3 + "/unload", NewUnload(nextTrip), "day2-unload");
+                Applied(settledAgain);
+                await Post(nextAccounting, d4 + "/" + nextDelivery + "/receive",
+                    new { transportId = Guid.NewGuid().ToString("D") }, "day2-accounting-receive");
+                await Post(nextAccounting, d4 + "/" + nextDelivery + "/post",
+                    new { transportId = Guid.NewGuid().ToString("D") }, "day2-accounting-post");
+                var cutoff2 = from.AddDays(1).AddHours(1);
+                await File.WriteAllTextAsync(clock, cutoff2.UtcDateTime.ToString("O"), ct);
+                Guid nextReport = Guid.NewGuid();
+                var nextRecon = await Post(nextReconciliation, d4 + "/reconcile",
+                    new { from = from.AddDays(1).AddMinutes(-1), cutoff = cutoff2, asOf = cutoff2,
+                        unknownScope = false, requestId = nextReport }, "day2-reconcile");
+                Assert.Equal("RECONCILED_OK", nextRecon.GetProperty("report").GetProperty("status").GetString());
+                string nextUrl = "/api/synthetic/app05/trip-close/trips/" + nextTrip;
+                var nextReady = await Get(nextOps, nextUrl, "day2-ready");
+                Assert.True(nextReady.GetProperty("canClose").GetBoolean());
+                Assert.Equal("READY", nextReady.GetProperty("state").GetString());
+                var nextClose = await Post(nextOps, nextUrl + "/close",
+                    new { commandId = Guid.NewGuid(), expectedRevision = nextReady.GetProperty("revision").GetString() }, "day2-close");
+                Assert.Equal("CLOSED", nextClose.GetProperty("status").GetString());
+                var originLookup = await Get(nextOps, tripUrl + "/closure", "day2-origin-closure");
+                Assert.True(JsonElement.DeepEquals(closeReceipt, originLookup.GetProperty("closure")));
+                Assert.Equal(0, originLookup.GetProperty("currentOpenWorkCount").GetInt32());
+                var work = await Get(nextOps, "/api/synthetic/app05/trip-close/trips/work?status=COMPLETED", "day2-work");
+                var finished = Assert.Single(work.GetProperty("work").EnumerateArray(), x =>
+                    x.GetProperty("tripId").GetGuid() == trip && x.GetProperty("sourceId").GetGuid() == aLine);
+                Assert.Equal("COMPLETED", finished.GetProperty("status").GetString());
+                Assert.Contains(finished.GetProperty("completionSourceIds").EnumerateArray(), x => x.GetGuid() == nextSource);
+
+                var args = new { Tenant = tenant, Trip = trip, NextTrip = nextTrip, Vehicle = vehicle, NextVehicle = nextVehicle,
+                    Sku = sku, Warehouse = warehouse, ARight = aRight, BRight = right, NextRight = nextRight,
+                    Binding = binding, Line = aLine, Order = aOrder, NextManifest = nextManifest,
+                    NextDelivery = nextDelivery, NextReport = nextReport };
+                foreach (var (name, query) in new[]
+                {
+                    ("binding", "SELECT * FROM dbo.App05ASuccessor WHERE TenantId=@Tenant AND BindingId=@Binding"),
+                    ("execution", "SELECT * FROM dbo.App05AHeldExecution WHERE TenantId=@Tenant AND RightId=@NextRight"),
+                    ("rights", "SELECT Id,TripId,RightKind,GrantedBaseQuantity,ConsumedBaseQuantity,ReleasedBaseQuantity,Status FROM dbo.StockRight WHERE TenantId=@Tenant AND Id IN (@ARight,@BRight,@NextRight)"),
+                    ("successor-load", "SELECT m.Id,m.TripId,m.StockRightId,m.RightKind,m.LoadBusinessSourceId,l.LotId,k.Code,l.Quantity FROM dbo.TripManifestLine m JOIN dbo.F03LotLoad l ON l.TenantId=m.TenantId AND l.ManifestLineId=m.Id JOIN dbo.F03Lot k ON k.TenantId=l.TenantId AND k.Id=l.LotId WHERE m.TenantId=@Tenant AND m.Id=@NextManifest"),
+                    ("successor-issue", "SELECT i.DeliveryId,i.LotId,l.Code,i.Quantity FROM dbo.F03LotIssue i JOIN dbo.F03Lot l ON l.TenantId=i.TenantId AND l.Id=i.LotId WHERE i.TenantId=@Tenant AND i.DeliveryId=@NextDelivery"),
+                    ("successor-delivery", "SELECT * FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND Id=@NextDelivery"),
+                    ("successor-ar", "SELECT * FROM dbo.ReceivableOpenItem WHERE TenantId=@Tenant AND SaleDeliveryId=@NextDelivery"),
+                    ("successor-finance", "SELECT * FROM d4app.AccountingReportLine WHERE ReportId=@NextReport AND DeliveryId=@NextDelivery"),
+                    ("confirmed-after", "SELECT * FROM dbo.AConfirmedLineSnapshot WHERE TenantId=@Tenant AND AOrderLineId=@Line"),
+                    ("closure-after", "SELECT TenantId,TripId,ClosureId,ActorId,CommandId,ExpectedRevision,Status,OpenWorkCount,HandoffId,JSON_QUERY(Snapshot) AS Snapshot FROM dbo.App05TripClosure WHERE TenantId=@Tenant AND TripId=@Trip"),
+                    ("final-trips", "SELECT Id,Status,BusinessDate FROM dbo.Trip WHERE TenantId=@Tenant AND Id IN (@Trip,@NextTrip)"),
+                    ("final-deliveries", "SELECT Id,TripId,RightKind,BaseQuantity,PayableAmount,BusinessSourceId FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND SkuId=@Sku"),
+                    ("final-pool", "SELECT OnHandBaseQuantity,AllocatedBaseQuantity FROM dbo.StockPool WHERE TenantId=@Tenant AND StockLocationId=@Warehouse AND SkuId=@Sku")
+                })
+                    journey[name] = await Rows(query, args);
+                Assert.True(JsonElement.DeepEquals(journey["confirmed-before"], journey["confirmed-after"]));
+                Assert.True(JsonElement.DeepEquals(journey["closure-before"], journey["closure-after"]));
+                observations.Add(new { stage = "day2-identity", result = new { aOrder, aConfirm, aRight, aManifest, nextTrip,
+                    nextVehicle, binding, follow, nextRight, nextManifest, nextSource, nextDelivery, nextReport,
+                    deliveryCommandId = deliveryInput.CommandId, loadSource } });
+            }
             peerAfter = await B01E1PeerDigest(peerCs);
             Assert.Equal(peerBefore, peerAfter);
             completed = true;
+
+            Task<Guid> ManifestFor(Guid stockRight) => db.QuerySingleAsync<Guid>(new CommandDefinition(
+                "SELECT Id FROM dbo.TripManifestLine WHERE TenantId=@Tenant AND StockRightId=@Right",
+                new { Tenant = tenant, Right = stockRight }, cancellationToken: ct));
+
+            async Task<JsonElement> Rows(string sql, object parameters)
+                => ParseB01CEvidenceRows(await db.QuerySingleAsync<string>(new CommandDefinition(
+                    "SELECT ISNULL((" + sql + " FOR JSON PATH, INCLUDE_NULL_VALUES),N'[]')",
+                    parameters, cancellationToken: ct)));
+
+            async Task Stock(string stage, Guid location, decimal mainQ, decimal mainV, decimal vehicleQ, decimal vehicleV, decimal held)
+            {
+                var values = await Rows("""
+                    SELECT m.OnHandBaseQuantity AS MainQ,m.OnHandCostAmount AS MainV,
+                        v.OnHandBaseQuantity AS VehicleQ,v.OnHandCostAmount AS VehicleV,
+                        p.OnHandBaseQuantity AS PoolQ,p.AllocatedBaseQuantity AS Held
+                    FROM dbo.PhysicalStockBalance m JOIN dbo.StockPool p
+                        ON p.TenantId=m.TenantId AND p.StockLocationId=m.StockLocationId AND p.SkuId=m.SkuId
+                    JOIN dbo.PhysicalStockBalance v ON v.TenantId=m.TenantId AND v.SkuId=m.SkuId AND v.StockLocationId=@Vehicle
+                    WHERE m.TenantId=@Tenant AND m.StockLocationId=@Warehouse AND m.SkuId=@Sku
+                    """, new { Tenant = tenant, Warehouse = warehouse, Vehicle = location, Sku = sku });
+                journey[stage] = values;
+                var row = Assert.Single(values.EnumerateArray());
+                Assert.Equal(mainQ, row.GetProperty("MainQ").GetDecimal());
+                Assert.Equal(mainV, row.GetProperty("MainV").GetDecimal());
+                Assert.Equal(vehicleQ, row.GetProperty("VehicleQ").GetDecimal());
+                Assert.Equal(vehicleV, row.GetProperty("VehicleV").GetDecimal());
+                Assert.Equal(mainQ, row.GetProperty("PoolQ").GetDecimal());
+                Assert.Equal(held, row.GetProperty("Held").GetDecimal());
+            }
+
+            async Task Denied(HttpClient client, string url, object? input, HttpStatusCode expected, string stage)
+            {
+                using var response = input is null ? await client.GetAsync(url, ct) : await client.PostAsJsonAsync(url, input, ct);
+                observations.Add(new { stage, result = new { httpStatus = (int)response.StatusCode } });
+                Assert.Equal(expected, response.StatusCode);
+            }
 
             async Task<JsonElement> Get(HttpClient client, string url, string stage)
             {
@@ -398,14 +695,14 @@ public sealed partial class B01BCommandJourneyTests
         }
         finally
         {
-            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01e1-{tenant}-{(mixed ? "mixed-held" : "b-only")}",
-                new { schema = "DEV_B01E1_DAILY_CLOSE_SQL_V1", scope = "SIGNED_KESTREL_SQL_ISOLATED",
+            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, fullyMixed ? $"b01e2-{tenant}-fully-mixed" : $"b01e1-{tenant}-{(mixed ? "mixed-held" : "b-only")}",
+                new { schema = fullyMixed ? "DEV_B01E2_MIXED_NEXTDAY_SQL_V1" : "DEV_B01E1_DAILY_CLOSE_SQL_V1", scope = "SIGNED_KESTREL_SQL_ISOLATED",
                     tenant, mixed, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
                         Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
                         Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
                     workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
                     runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, delivery, reportId, aLine, peerBefore, peerAfter, observations, raw },
+                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, delivery, reportId, aLine, peerBefore, peerAfter, observations, raw, journey },
                 CancellationToken.None);
             File.Delete(clock);
             Directory.Delete(directory);
@@ -423,6 +720,13 @@ public sealed partial class B01BCommandJourneyTests
             ("dbo.App05TripCloseRejection", "TenantId,ActorId,CommandId"),
             ("dbo.App05FollowUp", "TenantId,TripId,SourceKind,SourceId"),
             ("dbo.App05FollowUpAssignment", "EventId"),
+            ("dbo.App05ASuccessor", "TenantId,BindingId"),
+            ("dbo.App05ASuccessorCommand", "TenantId,ActorId,CommandId"),
+            ("dbo.App05AHeldTransfer", "TenantId,SuccessorRightId"),
+            ("dbo.App05AHeldTransferLot", "TenantId,SuccessorRightId,LotId"),
+            ("dbo.App05AHeldExecution", "TenantId,RightId"),
+            ("dbo.App05ASuccessorReserve", "TenantId,RightId"),
+            ("dbo.C4DeliveryEvidence", "TenantId,Id"),
             ("d4app.AccountingReport", "Id"),
             ("d4app.AccountingReportLine", "ReportId,SourceLineId"),
             ("d4app.AccountingCase", "Id"),
