@@ -12,11 +12,27 @@ const {stage,path,input}=step
 const record={schema:'B01E3_BROWSER_STEP_V1',nonce:step.nonce,tenant:step.tenant,stage,path,origin:step.origin,
   sourceHeadSha:step.sourceHeadSha,workflowSha:step.workflowSha,runId:step.runId,attempt:step.attempt,
   actor:claims.actor_id,roles:claims.synthetic_role,completed:false,disposition:'NOT_EXECUTED'}
-let browser
+let browser, page
+// .NET DateTimeOffset JSON represents UTC as +00:00. The product
+// commercial form intentionally accepts only canonical UTC ending in Z.
+// Preserve all fractional digits and reject non-UTC rather than rounding.
+function formUtc(value){
+  assert.equal(typeof value,'string')
+  const canonical=value.replace(/\+00:00$/,'Z')
+  assert.match(canonical,/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$/)
+  assert.ok(Number.isFinite(Date.parse(canonical)))
+  return canonical
+}
 try{
   browser=await chromium.launch({headless:true})
   const context=await browser.newContext({baseURL:step.origin,serviceWorkers:'block'})
-  const page=await context.newPage()
+  page=await context.newPage()
+  // Fixed endpoint/method inventory only; never retain headers or tokens.
+  record.transport={requests:0,responses:[],failedRequests:0}
+  const matches=request=>new URL(request.url()).pathname===path
+  page.on('request',request=>{if(matches(request)) record.transport.requests++})
+  page.on('response',response=>{if(matches(response.request()))record.transport.responses.push(response.status())})
+  page.on('requestfailed',request=>{if(matches(request))record.transport.failedRequests++})
   page.setDefaultTimeout(12000)
   const health=await context.request.get('/health/live')
   const host=await health.json()
@@ -37,10 +53,11 @@ try{
     await page.getByText(step.tenant+' · '+claims.actor_id,{exact:true}).waitFor()
   }
   const observed=async(action,method='POST')=>{
-    const responsePromise=page.waitForResponse(response=>new URL(response.url()).pathname===path &&
-      response.request().method()===method,{timeout:15000})
-    await action()
-    const response=await responsePromise
+    const [response]=await Promise.all([
+      page.waitForResponse(response=>new URL(response.url()).pathname===path &&
+        response.request().method()===method,{timeout:15000}),
+      action()
+    ])
     record.httpStatus=response.status()
     record.request=method==='POST'?response.request().postDataJSON():null
     record.response=await response.json()
@@ -64,8 +81,8 @@ try{
   if(stage==='browser-price-propose'){
     await goto('/work/commercial-b')
     await select('Khách hàng',input.customerId)
-    await fill('Hiệu lực từ (UTC)',input.effectiveFromUtc)
-    await fill('Hiệu lực đến (UTC, không bao gồm)',input.effectiveUntilUtc)
+    await fill('Hiệu lực từ (UTC)',formUtc(input.effectiveFromUtc))
+    await fill('Hiệu lực đến (UTC, không bao gồm)',formUtc(input.effectiveUntilUtc))
     await select('Chế độ thuế',input.taxMode)
     await fill('Chiết khấu cố định toàn đơn (VND)',input.orderDiscount)
     await fill('Số ngày thanh toán B (phải 0)',input.termsDays)
@@ -75,6 +92,11 @@ try{
     await fill('Thuế suất 1',input.quotes[0].taxRate)
     await check('Tôi xác nhận nội dung đề xuất.')
     await observed(()=>click('Lưu đề xuất'))
+    assert.equal(record.request.effectiveFromUtc,formUtc(input.effectiveFromUtc))
+    assert.equal(record.request.effectiveUntilUtc,formUtc(input.effectiveUntilUtc))
+    for(const key of ['expectedVersion','taxMode','orderDiscount','creditCap','confirmed'])
+      assert.equal(record.request[key],input[key],key)
+    assert.deepEqual(record.request.quotes,input.quotes)
   }else if(stage==='browser-price-approve'){
     await goto('/work/commercial-b')
     await select('Chọn đề xuất để xem chi tiết',input.proposalId)
@@ -194,8 +216,18 @@ try{
 }catch(error){
   // Only redacted diagnostic text; never emit the token or request headers.
   record.disposition=String(error?.message??error).split(token).join('[redacted]').slice(0,900)
+  // Capture only validity flags and known product validation notices; no DOM
+  // dump, credentials, customer form values, headers or arbitrary error bodies.
+  if(page && !page.isClosed()){
+    try{
+      record.formInvalidCount=await page.locator('form :invalid').count()
+      record.commercialUtcRejected=await page.getByText('Nhập thời điểm UTC hợp lệ theo YYYY-MM-DDTHH:mm:ssZ (tối đa 7 chữ số phần giây).',{exact:true}).count()>0
+      record.commercialFieldsRejected=await page.getByText('B chỉ nhận giá VND nguyên dương, EXCLUSIVE, thuế, chiết khấu, ngày thanh toán và tín dụng bằng 0.',{exact:true}).count()>0
+    }catch{record.formDiagnosticUnavailable=true}
+  }
   process.exitCode=1
 }finally{
-  if(browser) await browser.close()
-  await writeFile(receipt,JSON.stringify(record,null,2),{flag:'wx'})
+  try{if(browser) await browser.close()}
+  catch{record.completed=false;record.disposition='Chromium cleanup failed';process.exitCode=1}
+  finally{await writeFile(receipt,JSON.stringify(record,null,2),{flag:'wx'})}
 }
