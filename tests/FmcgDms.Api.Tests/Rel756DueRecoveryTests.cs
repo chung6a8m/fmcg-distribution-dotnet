@@ -62,13 +62,14 @@ public sealed partial class App01e2CrossCommandRaceTests
 
     // The locking control is explicitly opt-in on disposable hosted runners.
     // All normal regression observations use one committed database snapshot.
+    private bool rel756UseSnapshot;
     private bool rel756LockingObserver;
 
     private Rel756RetryState Rel756Read(Rel756Scene scene)
     {
         using var db = Open(scene.Tenant);
         db.Open();
-        using var tx = rel756LockingObserver ? null : db.BeginTransaction(IsolationLevel.Snapshot);
+        using var tx = rel756UseSnapshot ? db.BeginTransaction(IsolationLevel.Snapshot) : null;
         var row = db.QuerySingle<Rel756RetryState>("""
             SELECT p.Status,p.ReasonCode,p.TechnicalRetryCount,
                 p.LastAttemptAtUtc,p.NextAttemptAtUtc,p.StateChangedAtUtc,
@@ -169,6 +170,7 @@ public sealed partial class App01e2CrossCommandRaceTests
         {
             await test.Rel756EnableSnapshot(isolated, "tenant-a");
             await test.Rel756EnableSnapshot(isolated, "tenant-b");
+            test.rel756UseSnapshot = true;
         }
         using var setup = isolated.CreateFactory();
         Rel756Scene a = await test.Rel756SeedAsync("tenant-a", setup);
@@ -192,6 +194,11 @@ public sealed partial class App01e2CrossCommandRaceTests
         bool snapshotProof = false;
         try
         {
+            if (test.rel756UseSnapshot)
+            {
+                // B's actual receipt is still committed and unprocessed here.
+                test.Rel756AssertCommittedWhileWriterActive(b, test.Rel756Read(b));
+            }
             Rel756InstallFault(dbA, a.CReceipt);
             Rel756InstallFault(dbB, b.CReceipt);
             // A: actual rollback and schedule committed while no hosted worker

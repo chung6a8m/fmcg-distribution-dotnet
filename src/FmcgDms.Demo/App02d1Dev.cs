@@ -274,12 +274,20 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
         if(payload is not null) request.Content=JsonContent.Create(payload);
         var diagnostic = D2PeerDiagnostic;
         var ticket = diagnostic?.Begin(s.Tenant, request, client.Timeout);
-        var setupLoad = diagnostic?.IsSetup == true && ticket?.Route == "D1_LOAD"
-            && payload is C3LoadInput load ? load : null;
-        if (setupLoad is not null)
-            await RecordD2SetupLoadStart(s, role, setupLoad, ticket!);
+        bool traceSetupLoad = diagnostic?.IsSetup == true && method == HttpMethod.Post && path == D1 + "/load";
+        C3LoadInput? setupLoad = null;
+        if (traceSetupLoad)
+        {
+            if (ticket?.Route != "D1_LOAD" || role != "warehouse" || credential is not null || forged
+                || payload is not C3LoadInput load)
+                throw new InvalidOperationException("D2 setup Load correlation is missing or out of scope.");
+            setupLoad = load;
+            request.Headers.Add("X-Fmcg-D2-Setup-Load", "1");
+            await RecordD2SetupLoadStart(s, role, setupLoad, ticket);
+        }
         int? diagnosticStatus = null;
         Exception? diagnosticFailure = null;
+        bool ended = false;
         try
         {
             using var response=await client.SendAsync(request,ct);
@@ -296,10 +304,15 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
         {
             diagnosticFailure = ex;
             if (setupLoad is not null)
+            {
+                // Record transport terminal time before independent SQL diagnostics.
+                diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct);
+                ended = true;
                 await CaptureD2SetupLoadFailure(s, role, setupLoad, ticket!, diagnosticStatus, ex);
+            }
             throw;
         }
-        finally { diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct); }
+        finally { if (!ended) diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct); }
     }
 
     private static void Expect<T>(T actual,T expected,string label)
