@@ -110,6 +110,12 @@ internal sealed class App03DevSession
             await App05UpgradeEvidence.Run(root, source);
             return;
         }
+        if (operation == "VerifyB01E3Admission")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 requires Windows LocalDB.");
+            await B01E3AdmissionEvidence.Run(root, source);
+            return;
+        }
         if (operation == "VerifyDailyClose")
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("APP-05.7 requires Windows LocalDB.");

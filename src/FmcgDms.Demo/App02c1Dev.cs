@@ -221,6 +221,7 @@ internal static class App02c1Dev
             // Only the child API receives the signing key and SQL credentials.
             foreach (string name in apiStart.Environment.Keys.Where(n =>
                 n.StartsWith("App03__", StringComparison.OrdinalIgnoreCase)
+                || n.StartsWith("App03:", StringComparison.OrdinalIgnoreCase)
                 || n.StartsWith("App02C6__", StringComparison.OrdinalIgnoreCase)
                 || n.StartsWith("App02D1__", StringComparison.OrdinalIgnoreCase)
                 || n.StartsWith("App02D2__", StringComparison.OrdinalIgnoreCase)

@@ -1139,6 +1139,14 @@ jobs:
       - name: APP-05.7 two-day integrated close through Chromium and LocalDB
         shell: pwsh
         run: ./scripts/Run-App03Dev.ps1 -Action VerifyDailyClose
+      - name: B01E.3 ordinary launcher admission containment and persistent browser/SQL checkpoints
+        shell: pwsh
+        env:
+          App03__B01BVerifier: 'true'
+          App03__B01DVerifier: 'true'
+          'App03:B01BVerifier': 'true'
+          'App03:B01DVerifier': 'true'
+        run: ./scripts/Run-App03Dev.ps1 -Action VerifyB01E3Admission
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -1158,6 +1166,7 @@ jobs:
             TestResults/app05-1-upgrade/
             TestResults/app05-3/
             TestResults/app05-7/
+            TestResults/b01e3/
           if-no-files-found: warn
       - name: Upload test evidence
         if: always()

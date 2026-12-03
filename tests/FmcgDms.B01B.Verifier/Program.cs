@@ -133,7 +133,7 @@ app.MapGet("/health/live", () => b01d
     : Results.Ok(new { scope = "B01B_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId }));
 if (b01d)
 {
-    App02d2Routes.Map(app);
+    App02d2Routes.Map(app, isolatedVerifier: true);
     App02c1Routes.Map(app, visits: true);
     if (browser || b01e) App03WorkspaceRoutes.Map(app, clock, field: true, settlement: true, finance: true);
 }

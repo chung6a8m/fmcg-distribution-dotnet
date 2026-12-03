@@ -8,6 +8,11 @@ using FmcgDms.Api.Persistence;
 using FmcgDms.Api.Tenancy;
 
 var builder = WebApplication.CreateBuilder(args);
+// The isolated verifier has a separate executable and fixed nonce-owned configuration.
+// Owner/ordinary API configuration cannot opt into that verifier's write authority.
+if (builder.Configuration.GetValue<bool>("App03:B01BVerifier")
+    || builder.Configuration.GetValue<bool>("App03:B01DVerifier"))
+    throw new InvalidOperationException("B01 verifier flags are prohibited in the ordinary API host.");
 SyntheticAuth.Configure(builder);
 builder.Services.AddSingleton<TenantConnections>();
 builder.Services.AddSingleton<App02d4Runtime>();
