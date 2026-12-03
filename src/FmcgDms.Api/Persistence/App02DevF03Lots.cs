@@ -113,7 +113,7 @@ public sealed partial class App01a2CommandService
             ORDER BY l.ExpiresOn,l.Code COLLATE Latin1_General_100_BIN2,l.Id
             """, new { Tenant = tenant, Location = location, Sku = sku }, tx, ct))).ToArray();
         if (!bRelease) return raw;
-        // Only committed full no-sale B releases may undo immutable holds.
+        // Only the proven unused part of a committed B release may undo holds.
         // An invalid release or a returned lot outside the receipt basis blocks
         // allocation/readiness rather than silently becoming free inventory.
         var releasedB = await B01BLotExit.ReadCommittedReleaseLots(db, tx, tenant, location, sku, successor, ct);

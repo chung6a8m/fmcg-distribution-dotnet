@@ -144,7 +144,30 @@ internal static class B01BLotExit
                                 AND cash.ReceivedAmount=d.PayableAmount AND cash.AppliedAmount=d.PayableAmount
                                 AND ar.OriginalAmount=d.PayableAmount AND ar.AppliedAmount=d.PayableAmount
                                 AND ar.OutstandingAmount=0 AND a.AppliedAmount=d.PayableAmount
-                                AND cash.BusinessSourceLineId=sl.Id AND ar.BusinessSourceLineId=sl.Id)
+                                AND cash.BusinessSourceLineId=sl.Id AND ar.BusinessSourceLineId=sl.Id
+                                AND cash.CustomerId=d.CustomerId AND cash.TripId=d.TripId
+                                AND ar.CustomerId=d.CustomerId AND ar.RightKind='B' AND a.CustomerId=d.CustomerId
+                                AND c.ActorId=s.ActorId
+                                AND (SELECT COUNT(*) FROM dbo.ReceiptAllocation x WHERE x.TenantId=cash.TenantId
+                                    AND x.CashReceiptId=cash.Id)=1
+                                AND (SELECT COUNT(*) FROM dbo.LedgerEffect e WHERE e.TenantId=sl.TenantId
+                                    AND e.BusinessSourceLineId=sl.Id)=6
+                                AND (SELECT COUNT(*) FROM dbo.LedgerEffect e WHERE e.TenantId=sl.TenantId
+                                    AND e.BusinessSourceLineId=sl.Id AND (
+                                        (e.EffectKey='PHYSICAL-OUT' AND e.LedgerKind='PHYSICAL_STOCK'
+                                            AND e.SkuId=d.SkuId AND e.StockLocationId=m.VehicleLocationId
+                                            AND e.QuantityDelta=-d.BaseQuantity AND e.AmountDelta=-d.CostAmount)
+                                        OR (e.EffectKey='COGS' AND e.LedgerKind='COGS'
+                                            AND e.SkuId=d.SkuId AND e.QuantityDelta=0 AND e.AmountDelta=d.CostAmount)
+                                        OR (e.EffectKey='AR-GROSS' AND e.LedgerKind='AR'
+                                            AND e.CustomerId=d.CustomerId AND e.QuantityDelta=0 AND e.AmountDelta=d.PayableAmount)
+                                        OR (e.EffectKey='AR-CASH-ALLOC' AND e.LedgerKind='AR'
+                                            AND e.CustomerId=d.CustomerId AND e.QuantityDelta=0 AND e.AmountDelta=-d.PayableAmount)
+                                        OR (e.EffectKey='CASH-CUSTODY' AND e.LedgerKind='CUSTODY'
+                                            AND e.CustomerId=d.CustomerId AND e.QuantityDelta=0 AND e.AmountDelta=d.PayableAmount)
+                                        OR (e.EffectKey='RIGHT-B-USED' AND e.LedgerKind='RIGHT_B_CONSUMED'
+                                            AND e.SkuId=d.SkuId AND e.QuantityDelta=-d.BaseQuantity AND e.AmountDelta=0)
+                                    ))=6)
                     ))
                 AND NOT EXISTS(
                     SELECT 1 FROM dbo.F03LotLoad l

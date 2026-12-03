@@ -152,7 +152,7 @@ public sealed partial class B01BCommandJourneyTests
                     """, new { Tenant = id, DayVersion = App03A1Profile.DayBootstrapVersion,
                         CloseVersion = App03A1Profile.CloseReadinessBootstrapVersion }, cancellationToken: ct));
             }
-            peerBefore = await Digest(peerCs);
+            peerBefore = await B01DSaleDigest(peerCs);
             using var baseFactory = scratch.CreateFactory();
             using var factory = baseFactory.WithWebHostBuilder(builder =>
                 builder.ConfigureAppConfiguration((_, config) => config.AddConfiguration(cfg)));
@@ -178,13 +178,22 @@ public sealed partial class B01BCommandJourneyTests
             Rejected(await Send(http, route, NewSale()), "APP03_B_PRICE_PLAN_REQUIRED");
 
             var bInput = aInput with { CommandId = Guid.NewGuid(), ExpectedVersion = 1, TermsDays = 0,
-                CreditCap = "0", Quotes = [new(sku, "20000", "0")] };
+                EffectiveUntilUtc = from.AddHours(2), CreditCap = "0", Quotes = [new(sku, "20000", "0")] };
             Guid bProposal = Applied(await c1.ProposeCommercial(sales, bInput, ct, b: true));
             string bHash = (await c1.CommercialCatalog(checker, ct, b: true)).Proposals.Single(x => x.Id == bProposal).Hash;
             plan = Applied(await c1.ApproveCommercial(checker,
                 new(Guid.NewGuid(), bProposal, bHash, true), ct, b: true));
+            // Expiry at the exact half-open boundary, within the same
+            // business day: this must be a price rejection, not trip-day denial.
+            await File.WriteAllTextAsync(clock, from.AddHours(2).UtcDateTime.ToString("O"), ct);
+            Rejected(await Send(http, route, NewSale()), "APP03_B_PRICE_PLAN_REQUIRED");
+            await File.WriteAllTextAsync(clock, ClockStart, ct);
             Rejected(await Send(http, legacy, NewSale()), "APP03_B_SKU_UNSUPPORTED");
             Rejected(await Send(http, route, NewSale(amount: 39999)), "APP03_B_EXACT_CASH_REQUIRED");
+            Rejected(await Send(http, route, NewSale(amount: 40001)), "APP03_B_EXACT_CASH_REQUIRED");
+            Rejected(await Send(http, route, NewSale() with { CustomerCreditReservationId = Guid.NewGuid() }), "APP03_B_UNSUPPORTED_INPUT");
+            Rejected(await Send(http, route, NewSale() with { PendingBankEvidenceRef = "B01D-BANK",
+                ReceivedCashAmount = 0, VerificationEvidenceRef = "" }), "APP03_B_UNSUPPORTED_INPUT");
             Rejected(await Send(http, route, NewSale("MISSING")), "CASH_EVIDENCE_NOT_VERIFIED");
             Rejected(await Send(http, route, NewSale(qty: 0.5m, amount: 10000)), "APP03_B_UNSUPPORTED_INPUT");
             Rejected(await Send(http, route, NewSale() with { TripManifestLineId = Guid.NewGuid() }), "B_LOADED_RIGHT_NOT_FOUND");
@@ -213,7 +222,7 @@ public sealed partial class B01BCommandJourneyTests
             }
             await Check("no-posting-before-sale", loaded);
 
-            string beforeRollback = await Digest(cs);
+            string beforeRollback = await B01DSaleDigest(cs);
             await db.ExecuteAsync(new CommandDefinition("""
                 CREATE TRIGGER dbo.TR_B01D_Rollback ON dbo.F03LotIssue AFTER INSERT AS
                 BEGIN
@@ -226,7 +235,7 @@ public sealed partial class B01BCommandJourneyTests
                 var fault = await Assert.ThrowsAsync<SqlException>(() =>
                     new App01c2BPostingService(connections).PostB01DSale(sales, sale, ct));
                 Assert.Equal(51995, fault.Number);
-                Assert.Equal(beforeRollback, await Digest(cs));
+                Assert.Equal(beforeRollback, await B01DSaleDigest(cs));
                 using var absent = await http.GetAsync(OutcomeUrl(sale), ct);
                 Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
                 observations.Add(new { stage = "rollback", fault = fault.Number, digest = beforeRollback });
@@ -289,7 +298,8 @@ public sealed partial class B01BCommandJourneyTests
                 ("allocations", "SELECT a.* FROM dbo.ReceiptAllocation a JOIN dbo.CashReceipt c ON c.TenantId=a.TenantId AND c.Id=a.CashReceiptId JOIN dbo.SaleDelivery d ON d.TenantId=c.TenantId AND d.Id=c.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY a.Id"),
                 ("receivables", "SELECT a.* FROM dbo.ReceivableOpenItem a JOIN dbo.SaleDelivery d ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY a.Id"),
                 ("ledger", "SELECT e.* FROM dbo.LedgerEffect e JOIN dbo.SaleDelivery d ON d.TenantId=e.TenantId AND d.BusinessSourceLineId=e.BusinessSourceLineId WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY e.Id"),
-                ("commands", "SELECT c.*,s.TripId FROM dbo.BusinessCommand c JOIN dbo.D2SaleCommandScope s ON s.TenantId=c.TenantId AND s.CommandRowId=c.Id WHERE c.TenantId=@Tenant AND s.TripId=@Trip ORDER BY c.Id")
+                ("commands", "SELECT c.*,s.TripId FROM dbo.BusinessCommand c JOIN dbo.D2SaleCommandScope s ON s.TenantId=c.TenantId AND s.CommandRowId=c.Id WHERE c.TenantId=@Tenant AND s.TripId=@Trip ORDER BY c.Id"),
+                ("saleSources", "SELECT s.* FROM dbo.BusinessSource s JOIN dbo.SaleDelivery d ON d.TenantId=s.TenantId AND d.BusinessSourceId=s.Id WHERE d.TenantId=@Tenant AND d.StockRightId=@Right ORDER BY s.Id")
             })
             {
                 string json = await db.QuerySingleAsync<string>(new CommandDefinition(
@@ -324,7 +334,7 @@ public sealed partial class B01BCommandJourneyTests
                 new App03CashCount(CashierActor, Guid.NewGuid().ToString("N"),
                     "B01D-A-" + Guid.NewGuid().ToString("N"), trip, offer, cashTotal), ct));
             var unload = NewUnload(trip);
-            string beforeExit = await Digest(cs);
+            string beforeExit = await B01DSaleDigest(cs);
             await db.ExecuteAsync(new CommandDefinition("""
                 CREATE TRIGGER dbo.TR_B01D_ExitRollback ON dbo.D3BQuotaRelease AFTER INSERT AS
                 BEGIN
@@ -336,7 +346,7 @@ public sealed partial class B01BCommandJourneyTests
             {
                 var fault = await Assert.ThrowsAsync<SqlException>(() => settlement.UnloadD3Async(wh, unload, ct));
                 Assert.Equal(51994, fault.Number);
-                Assert.Equal(beforeExit, await Digest(cs));
+                Assert.Equal(beforeExit, await B01DSaleDigest(cs));
                 Assert.Null(await settlement.D3Outcome(wh, trip, unload.ProducerId, unload.CommandId, ct));
             }
             finally { await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_B01D_ExitRollback;", cancellationToken: ct)); }
@@ -373,10 +383,26 @@ public sealed partial class B01BCommandJourneyTests
             if (partialReturn) Assert.Equal(("LATE",2m), Assert.Single(returnedLots));
             else Assert.Empty(returnedLots);
             var readiness = (await commands.BReadinessC3(wh, warehouse, null, ct))!;
-            Assert.Equal(partialReturn ? 5m : 3m, Assert.Single(readiness.Pairs).PoolFree);
+            var pair = Assert.Single(readiness.Pairs);
+            Assert.Equal(partialReturn ? 5m : 3m, pair.PoolFree);
+            Assert.Equal(0m, pair.Lots.Single(x => x.Code == "EARLY").FreeQuantity);
+            Assert.Equal(partialReturn ? 5m : 3m, pair.Lots.Single(x => x.Code == "LATE").FreeQuantity);
+            Assert.Equal(pair.PoolFree, pair.EligibleFree);
+            foreach (var (name, query) in new[] {
+                ("rightAfter", "SELECT * FROM dbo.StockRight WHERE TenantId=@Tenant AND Id=@Right"),
+                ("quotaRelease", "SELECT * FROM dbo.D3BQuotaRelease WHERE TenantId=@Tenant AND StockRightId=@Right"),
+                ("unloadLines", "SELECT * FROM dbo.D3TripUnloadLine WHERE TenantId=@Tenant AND StockRightId=@Right ORDER BY TripManifestLineId"),
+                ("lotUnload", "SELECT u.*,l.Code FROM dbo.App03LotUnload u JOIN dbo.F03Lot l ON l.TenantId=u.TenantId AND l.Id=u.LotId WHERE u.TenantId=@Tenant AND u.ManifestLineId=@Manifest ORDER BY u.LotId")
+            })
+            {
+                string json = await db.QuerySingleAsync<string>(new CommandDefinition(
+                    "SELECT ISNULL((" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES),N'[]')",
+                    new { Tenant = tenant, Right = right, Manifest = manifest }, cancellationToken: ct));
+                raw[name] = ParseB01CEvidenceRows(json);
+            }
             observations.Add(new { stage = "return", returned, released = release.Released,
                 neverLoaded = release.NeverLoaded, returnedLots = returnedLots.Select(x => new { x.Code,x.Quantity }), report });
-            peerAfter = await Digest(peerCs);
+            peerAfter = await B01DSaleDigest(peerCs);
             Assert.Equal(peerBefore, peerAfter);
             completed = true;
 
