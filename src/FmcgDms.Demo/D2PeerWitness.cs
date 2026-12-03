@@ -14,6 +14,8 @@ internal sealed class D2PeerWitness : IAsyncDisposable
     private string phase = "initial";
     private readonly AsyncLocal<string?> parentId = new();
 
+    internal bool IsSetup => direction == "setup";
+
     internal static bool Enabled => DevSqlObserver.Hosted &&
         Environment.GetEnvironmentVariable("FMCG_D2_PEER_WITNESS") == "1";
 

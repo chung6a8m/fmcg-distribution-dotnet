@@ -274,6 +274,10 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
         if(payload is not null) request.Content=JsonContent.Create(payload);
         var diagnostic = D2PeerDiagnostic;
         var ticket = diagnostic?.Begin(s.Tenant, request, client.Timeout);
+        var setupLoad = diagnostic?.IsSetup == true && ticket?.Route == "D1_LOAD"
+            && payload is C3LoadInput load ? load : null;
+        if (setupLoad is not null)
+            await RecordD2SetupLoadStart(s, role, setupLoad, ticket!);
         int? diagnosticStatus = null;
         Exception? diagnosticFailure = null;
         try
@@ -288,7 +292,13 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
             lock(http) http.Add(new(s.Tenant,role,method.Method,path,(int)response.StatusCode,result.Reason,sourceId));
             return result;
         }
-        catch (Exception ex) { diagnosticFailure = ex; throw; }
+        catch (Exception ex)
+        {
+            diagnosticFailure = ex;
+            if (setupLoad is not null)
+                await CaptureD2SetupLoadFailure(s, role, setupLoad, ticket!, diagnosticStatus, ex);
+            throw;
+        }
         finally { diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct); }
     }
 

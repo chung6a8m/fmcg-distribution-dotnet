@@ -1242,6 +1242,7 @@ jobs:
         shell: pwsh
         env:
           FMCG_D2_PEER_WITNESS: '1'
+          FMCG_D2_LOAD_SETUP_WITNESS: '1'
         run: ./scripts/Run-App02D2.ps1
       - name: APP-02D.3 Mixed custody and all-manifest return synthetic matrix
         shell: pwsh

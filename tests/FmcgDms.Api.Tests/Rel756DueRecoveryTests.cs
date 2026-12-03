@@ -1,3 +1,4 @@
+using System.Data;
 using System.Diagnostics;
 using System.Text.Json;
 using Dapper;
@@ -59,10 +60,16 @@ public sealed partial class App01e2CrossCommandRaceTests
             """);
     }
 
+    // The locking control is explicitly opt-in on disposable hosted runners.
+    // All normal regression observations use one committed database snapshot.
+    private bool rel756LockingObserver;
+
     private Rel756RetryState Rel756Read(Rel756Scene scene)
     {
         using var db = Open(scene.Tenant);
-        return db.QuerySingle<Rel756RetryState>("""
+        db.Open();
+        using var tx = rel756LockingObserver ? null : db.BeginTransaction(IsolationLevel.Snapshot);
+        var row = db.QuerySingle<Rel756RetryState>("""
             SELECT p.Status,p.ReasonCode,p.TechnicalRetryCount,
                 p.LastAttemptAtUtc,p.NextAttemptAtUtc,p.StateChangedAtUtc,
                 SYSUTCDATETIME() ObservedUtc,
@@ -82,7 +89,9 @@ public sealed partial class App01e2CrossCommandRaceTests
                         AND d.Status=N'ACKED') AckAtUtc
             FROM dbo.App02EventProgress p
             WHERE p.TenantId=@Tenant AND p.ReceiptId=@CReceipt
-            """, new { scene.Tenant, scene.CReceipt });
+            """, new { scene.Tenant, scene.CReceipt }, tx);
+        tx?.Commit();
+        return row;
     }
 
     private static DateTime Rel756AssertScheduled(Rel756RetryState row)
@@ -150,7 +159,17 @@ public sealed partial class App01e2CrossCommandRaceTests
         // in-memory hints accidentally satisfying the event-free assertion.
         await using var isolated = new SqlScratchFixture();
         await isolated.InitializeAsync();
-        var test = new App01e2CrossCommandRaceTests(isolated);
+        var test = new App01e2CrossCommandRaceTests(isolated)
+        {
+            rel756LockingObserver = Environment.GetEnvironmentVariable("REL756_LOCKING_OBSERVER") == "1"
+                && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
+                && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted"
+        };
+        if (!test.rel756LockingObserver)
+        {
+            await test.Rel756EnableSnapshot(isolated, "tenant-a");
+            await test.Rel756EnableSnapshot(isolated, "tenant-b");
+        }
         using var setup = isolated.CreateFactory();
         Rel756Scene a = await test.Rel756SeedAsync("tenant-a", setup);
         Rel756Scene b = await test.Rel756SeedAsync("tenant-b", setup);
@@ -161,6 +180,16 @@ public sealed partial class App01e2CrossCommandRaceTests
         Rel756RetryState finalA;
         Rel756RetryState finalB;
         int workerPid;
+        await using var captureA = new Rel75DeadlockCapture(new SqlConnection(
+            new SqlConnectionStringBuilder(isolated.TenantAConnectionString) { Pooling = false, ConnectTimeout = 2 }.ConnectionString),
+            isolated.Nonce, "due_a");
+        await using var captureB = new Rel75DeadlockCapture(new SqlConnection(
+            new SqlConnectionStringBuilder(isolated.TenantBConnectionString) { Pooling = false, ConnectTimeout = 2 }.ConnectionString),
+            isolated.Nonce, "due_b");
+        await captureA.StartAsync(isolated.Nonce, a.Tenant);
+        await captureB.StartAsync(isolated.Nonce, b.Tenant);
+        DateTimeOffset xeStarted = DateTimeOffset.UtcNow;
+        bool snapshotProof = false;
         try
         {
             Rel756InstallFault(dbA, a.CReceipt);
@@ -176,6 +205,11 @@ public sealed partial class App01e2CrossCommandRaceTests
             scheduledA = test.Rel756Read(a);
             DateTime dueA = Rel756AssertScheduled(scheduledA);
             dbA.Execute("DROP TRIGGER dbo.REL756_DueFault");
+            if (!test.rel756LockingObserver)
+            {
+                test.Rel756AssertCommittedWhileWriterActive(a, scheduledA);
+                snapshotProof = true;
+            }
 
             // B: let the real worker's startup sweep encounter a SQL rollback
             // and create its own durable timer hint. No HTTP requests after
@@ -184,6 +218,9 @@ public sealed partial class App01e2CrossCommandRaceTests
                 isolated, ct, app02WorkerEnabled: true))
             {
                 workerPid = worker.Pid;
+                Exception? observationFailure = null;
+                try
+                {
                 Rel756RetryState beforeDue = test.Rel756Read(a);
                 Assert.True(beforeDue.ObservedUtc < dueA,
                     "REL756 startup must occur before A's due time to exercise timer rediscovery.");
@@ -202,6 +239,46 @@ public sealed partial class App01e2CrossCommandRaceTests
                 await Task.WhenAll(waitA, waitB);
                 finalA = await waitA;
                 finalB = await waitB;
+                }
+                catch (Exception ex)
+                {
+                    observationFailure = ex;
+                    throw;
+                }
+                finally
+                {
+                    // Freeze original outcome first; XE dispatch is outside the scheduler deadline.
+                    DateTimeOffset outcomeUtc = DateTimeOffset.UtcNow;
+                    var receipts = await Task.WhenAll(
+                        Rel756CaptureObserver(captureA, a.Tenant, workerPid),
+                        Rel756CaptureObserver(captureB, b.Tenant, workerPid));
+                    try
+                    {
+                        string dir = Path.Combine(AppContext.BaseDirectory, "TestResults", "REL75-6A");
+                        Directory.CreateDirectory(dir);
+                        File.WriteAllText(Path.Combine(dir, "observer-xe.json"), JsonSerializer.Serialize(new
+                        {
+                            Schema = "REL756_OBSERVER_XE_V1",
+                            SourceHeadSha = Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ?? "LOCAL",
+                            WorkflowSha = Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL",
+                            RunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID") ?? "LOCAL",
+                            RunAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT") ?? "LOCAL",
+                            FixtureNonce = isolated.Nonce, WorkerPid = workerPid, ObserverPid = Environment.ProcessId,
+                            Isolation = test.rel756LockingObserver ? "READ_COMMITTED_CONTROL" : "SNAPSHOT",
+                            SnapshotProof = snapshotProof, XeStartedUtc = xeStarted, OutcomeUtc = outcomeUtc,
+                            Failure = observationFailure?.GetType().Name,
+                            SqlErrorNumber = (observationFailure as SqlException)?.Number,
+                            Receipts = receipts
+                        }, new JsonSerializerOptions { WriteIndented = true }));
+                    }
+                    catch when (observationFailure is not null) { /* Preserve original exception. */ }
+                    if (observationFailure is null)
+                    {
+                        Assert.All(receipts, receipt => Assert.True(receipt.Observation?.Complete == true,
+                            "REL756 observer XE evidence incomplete."));
+                        Assert.All(receipts, receipt => Assert.Empty(receipt.Observation!.Graphs));
+                    }
+                }
             }
         }
         finally

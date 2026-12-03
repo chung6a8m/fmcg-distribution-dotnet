@@ -10,6 +10,8 @@ internal sealed record Rel75Resource(string Kind, string Table, long? HobtId, Re
 internal sealed record Rel75Graph(int HostPid, int DatabaseId, int[] Spids, int[] VictimSpids, Rel75Resource[] Resources, bool Cycle)
 {
     public long? EventUtcMs { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int[]? ObserverSpids { get; init; }
 }
 internal sealed record Rel75XeObservation(int DatabaseId, long TotalEventsProcessed, long EventCount,
     long TargetDroppedCount, int SessionDroppedEvents, int SessionDroppedBuffers,
@@ -48,7 +50,7 @@ internal static class Rel75DeadlockWitness
     // Read the complete bounded buffer once for all observed child PIDs.
     // No unprojectable/evicted/dropped report is silently converted into zero events.
     internal static Rel75XeObservation ProjectBuffer(string xml, int dbId, int[] hostPids,
-        int droppedEvents, int droppedBuffers, int largestDroppedEventSize)
+        int droppedEvents, int droppedBuffers, int largestDroppedEventSize, int? observerPid = null)
     {
         if (xml.Length > 4_000_000) throw new InvalidOperationException("REL75_XE_LIMIT");
         XElement root = XDocument.Parse(xml).Root
@@ -72,7 +74,7 @@ internal static class Rel75DeadlockWitness
                 || !DateTimeOffset.TryParse((string?)e.Attribute("timestamp"), CultureInfo.InvariantCulture,
                     DateTimeStyles.AssumeUniversal, out var timestamp))
             { unprojected++; continue; }
-            var candidates = hostPids.Distinct().Select(pid => ProjectOne(deadlocks[0], dbId, pid))
+            var candidates = hostPids.Distinct().Select(pid => ProjectOne(deadlocks[0], dbId, pid, observerPid))
                 .OfType<Rel75Graph>().ToArray();
             if (candidates.Length != 1 || !candidates[0].Cycle)
             { unprojected++; continue; }
@@ -88,16 +90,20 @@ internal static class Rel75DeadlockWitness
     private static string Mode(XElement node) =>
         Modes.FirstOrDefault(m => m == (string?)node.Attribute("mode")) ?? "OTHER";
 
-    private static Rel75Graph? ProjectOne(XElement graph, int dbId, int hostPid)
+    private static Rel75Graph? ProjectOne(XElement graph, int dbId, int hostPid, int? observerPid = null)
     {
         var processes = graph.Element("process-list")?.Elements("process").ToArray() ?? [];
-        // Strict scope: every participant must be in the exact new OS process
-        // and its target database. A graph from the peer or another app is not evidence.
+        // Existing A11 witnesses remain single-PID. Only the due-recovery observer
+        // witness explicitly admits the test PID and requires both PIDs in the same owned DB.
         if (processes.Length is < 2 or > 32
             || processes.Any(p => Number(p, "currentdb") != dbId
-                || Number(p, "hostpid") != hostPid || Number(p, "spid") <= 0
+                || (Number(p, "hostpid") != hostPid && Number(p, "hostpid") != observerPid)
+                || Number(p, "spid") <= 0
                 || string.IsNullOrEmpty((string?)p.Attribute("id"))))
             return null;
+        if (observerPid.HasValue && (observerPid == hostPid
+            || !processes.Any(p => Number(p, "hostpid") == observerPid)
+            || !processes.Any(p => Number(p, "hostpid") == hostPid))) return null;
         var ids = processes.Select(p => p.Attribute("id")!.Value).ToArray();
         if (ids.Distinct(StringComparer.Ordinal).Count() != ids.Length) return null;
         var spids = processes.ToDictionary(p => p.Attribute("id")!.Value, p => Number(p, "spid"));
@@ -130,7 +136,13 @@ internal static class Rel75DeadlockWitness
                 .Any(x => Reaches(x.OwnerSpid, goal, seen)));
         bool cycle = edgesAll.Any(e => Reaches(e.OwnerSpid, e.WaiterSpid, []));
         return new(hostPid, dbId, spids.Values.Distinct().Order().ToArray(), victims.Distinct().Order().ToArray(),
-            resources.ToArray(), cycle);
+            resources.ToArray(), cycle)
+        {
+            ObserverSpids = observerPid.HasValue
+                ? processes.Where(p => Number(p, "hostpid") == observerPid)
+                    .Select(p => Number(p, "spid")).Distinct().Order().ToArray()
+                : null
+        };
     }
 }
 
@@ -141,12 +153,14 @@ internal sealed class Rel75DeadlockCapture : IAsyncDisposable
     private bool created;
     internal int DatabaseId { get; private set; }
 
-    internal Rel75DeadlockCapture(SqlConnection db, string nonce)
+    internal Rel75DeadlockCapture(SqlConnection db, string nonce, string? scope = null)
     {
         this.db = db;
         if (nonce.Length != 32 || nonce.Any(c => !(c is >= 'a' and <= 'f' or >= '0' and <= '9')))
             throw new InvalidOperationException("REL75_INVALID_XE_NONCE");
-        name = "FmcgRel75_" + nonce;
+        if (scope is not (null or "due_a" or "due_b"))
+            throw new InvalidOperationException("REL75_INVALID_XE_SCOPE");
+        name = "FmcgRel75_" + nonce + (scope is null ? "" : "_" + scope);
     }
 
     private static CommandDefinition Cmd(string sql, object? args = null) =>
@@ -180,7 +194,7 @@ internal sealed class Rel75DeadlockCapture : IAsyncDisposable
         public int LargestDroppedEventSize { get; set; }
     }
 
-    internal async Task<Rel75XeObservation> CaptureAsync(int[] hostPids)
+    internal async Task<Rel75XeObservation> CaptureAsync(int[] hostPids, int? observerPid = null)
     {
         // Give asynchronous XE dispatch its own bounded observation window;
         // this is AFTER the original outcome/deadline, never an extension of it.
@@ -196,7 +210,7 @@ internal sealed class Rel75DeadlockCapture : IAsyncDisposable
             """, new { Name = name }));
         if (row?.Xml is not { } raw) throw new InvalidOperationException("REL75_XE_TARGET_UNAVAILABLE");
         return Rel75DeadlockWitness.ProjectBuffer(raw, DatabaseId, hostPids,
-            row.DroppedEvents, row.DroppedBuffers, row.LargestDroppedEventSize);
+            row.DroppedEvents, row.DroppedBuffers, row.LargestDroppedEventSize, observerPid);
     }
 
     public async ValueTask DisposeAsync()
