@@ -146,6 +146,9 @@ internal static class B01E3AdmissionEvidence
                 request.Content = JsonContent.Create(new { });
                 using var response = await host.Client.SendAsync(request, ct);
                 denials.Add(new(tenant, route, (int)response.StatusCode));
+                // Retain the observed status before asserting, including a surprising failure.
+                await File.WriteAllTextAsync(Path.Combine(folder, phase + "-http-denials.json"),
+                    JsonSerializer.Serialize(denials, Json), ct);
                 Require(response.StatusCode == HttpStatusCode.NotFound, $"Verifier route exposed: {tenant} {route}.");
             }
             await Browser(host, phase, date);
@@ -216,7 +219,7 @@ internal static class B01E3AdmissionEvidence
             var row = await db.QuerySingleAsync<WarehouseCommand>(new CommandDefinition("""
                 SELECT l.TenantId AS Tenant,l.Id,l.Code,l.Kind AS LocationKind,l.IsActive,
                        CONVERT(varchar(16),CONVERT(binary(8),l.RowVersion),2) AS Version,
-                       c.CommandId,c.ActorId,c.Kind AS CommandKind,c.HttpStatus,c.Code AS OutcomeCode,c.ResultId,
+                       c.CommandId,c.ActorId,c.Kind AS CommandKind,CAST(c.HttpStatus AS int) AS HttpStatus,c.Code AS OutcomeCode,c.ResultId,
                        CONVERT(varchar(64),c.RequestHash,2) AS RequestHash,
                        (SELECT COUNT(*) FROM dbo.StockLocation WHERE Code=@Code) AS Warehouses,
                        (SELECT COUNT(*) FROM dbo.C1Command WHERE CommandId=@CommandId) AS Commands,
