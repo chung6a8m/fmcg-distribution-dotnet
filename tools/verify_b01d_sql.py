@@ -26,8 +26,21 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def normalize_guids(value):
+    # SQL FOR JSON and .NET/Chromium may emit different GUID letter casing.
+    # Preserve every other value (including nonces, hashes, and business codes).
+    if isinstance(value, str) and re.fullmatch(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", value):
+        return value.lower()
+    if isinstance(value, dict):
+        return {key: normalize_guids(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [normalize_guids(item) for item in value]
+    return value
+
+
 def load(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"), parse_float=Decimal)
+    return normalize_guids(json.loads(path.read_text(encoding="utf-8-sig"), parse_float=Decimal))
 
 
 def singleton(rows, label):
