@@ -5,7 +5,7 @@ namespace FmcgDms.Demo;
 
 // Diagnostic only; owned LocalDB scratch, read-only DMV observations, no business retry.
 // Temporal SQL brackets do NOT establish a unique HTTP-to-SPID mapping.
-internal sealed class D2PeerWitness : IAsyncDisposable
+internal sealed partial class D2PeerWitness : IAsyncDisposable
 {
     private readonly string output, source, runId, direction;
     private readonly Func<(int ApiPid, int VitePid)> pids;
@@ -58,12 +58,14 @@ internal sealed class D2PeerWitness : IAsyncDisposable
         if (!DevSqlObserverProtocol.IsD2Phase(value)) return;
         phase = value;
         Interlocked.Exchange(ref ordinal, 0);
+        F232Stage(value);
     }
 
     internal sealed record Ticket(string Id, string Tenant, string Route, string CasePhase, int Ordinal, int ApiPid, int VitePid, string? ParentId,
         DateTimeOffset StartedUtc, long Stamp, double TimeoutMs);
 
-    internal Ticket? Begin(string tenant, HttpRequestMessage request, TimeSpan timeout)
+    internal Ticket? Begin(string tenant, HttpRequestMessage request, TimeSpan timeout,
+        object? command = null, string? role = null, string? casePhase = null, string? label = null)
     {
         try
         {
@@ -92,11 +94,14 @@ internal sealed class D2PeerWitness : IAsyncDisposable
             string id = Guid.NewGuid().ToString("N");
             if (!request.Headers.TryAddWithoutValidation("X-Fmcg-D2-Peer-Witness", id)) return null;
             int index = Interlocked.Increment(ref ordinal);
-            var ticket = new Ticket(id, tenant, route, phase, index, pid.ApiPid, pid.VitePid, parentId.Value,
+            string selectedPhase = F232Target && casePhase is not null && DevSqlObserverProtocol.IsD2Phase(casePhase)
+                ? casePhase : phase;
+            var ticket = new Ticket(id, tenant, route, selectedPhase, index, pid.ApiPid, pid.VitePid, parentId.Value,
                 DateTimeOffset.UtcNow, Stopwatch.GetTimestamp(), timeout.TotalMilliseconds);
             Write($"d2-peer-{direction}-{id}-start.json", new { schema = "D2_PEER_CLIENT_V1", phase = "start",
-                source, runId, direction, id, tenant, route, casePhase = phase, ordinal = index, apiPid = pid.ApiPid,
+                source, runId, direction, id, tenant, route, casePhase = selectedPhase, ordinal = index, apiPid = pid.ApiPid,
                 vitePid = pid.VitePid, parentId = ticket.ParentId, startedUtc = ticket.StartedUtc, timeoutMs = ticket.TimeoutMs });
+            F232Start(ticket, command, role, label);
             return ticket;
         }
         catch { SafeNotice(); return null; }
