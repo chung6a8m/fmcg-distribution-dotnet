@@ -123,6 +123,12 @@ internal sealed class App03DevSession
             await B01E3OwnerWarehouseEvidence.Run(root, source);
             return;
         }
+        if (operation == "VerifyB01E3W1Address")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W1 requires Windows LocalDB.");
+            await B01E3W1AddressEvidence.Run(root, source);
+            return;
+        }
         if (operation == "VerifyB01E3Admission")
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 requires Windows LocalDB.");

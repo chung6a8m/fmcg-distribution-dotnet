@@ -190,12 +190,12 @@ internal static class B01E3W1AddressEvidence
         }
         async Task Stop(App03DevHost h)
         {
+            using var api = Process.GetProcessById(h.ApiPid);
+            using var vite = Process.GetProcessById(h.VitePid);
             using var deadlineStop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             await App03DevSessionEvidence.RunScript(script, run.Id, deadlineStop.Token, "Stop");
             if (hostTask is not null) await hostTask.WaitAsync(deadlineStop.Token);
             hostTask = null;
-            using var api = Process.GetProcessById(h.ApiPid);
-            using var vite = Process.GetProcessById(h.VitePid);
             Require(api.HasExited && vite.HasExited, "W1 Stop left child processes.");
         }
         async Task<Reply> Send(App03DevHost h, string token, string path, object? input = null)
@@ -326,8 +326,8 @@ internal static class B01E3W1AddressEvidence
     }
     private static string Sales(App03DevHost h, string tenant) =>
         tenant == "tenant-a" ? h.SourceToken : h.PeerToken;
-    private static string Warehouse(App03DevHost h, string tenant) =>
-        tenant == "tenant-a" ? h.ReceiverToken : h.PeerToken;
+    // Peer token may also be Sales+Warehouse; use warehouse-only receiver for denial.
+    private static string Warehouse(App03DevHost h, string tenant) => h.ReceiverToken;
     private static void Require(bool passed, string reason)
     {
         if (!passed) throw new InvalidOperationException(reason);
