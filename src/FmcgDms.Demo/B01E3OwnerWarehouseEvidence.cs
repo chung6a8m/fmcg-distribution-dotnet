@@ -29,7 +29,8 @@ internal static class B01E3OwnerWarehouseEvidence
     private sealed record DatabaseIdentity(string Name, int DatabaseId, DateTime CreatedAt, string Owner, string Nonce, string BoundTenant);
     private sealed record Command(string Kind, Guid CommandId, Guid? SourceId, string RequestJson);
     private sealed record BrowserReceipt(string RunId, string Phase, string Tenant, Guid Trip, Guid Warehouse, Guid Sku,
-        Guid RightId, Command[] Commands, int Posts, int[] Lookups);
+        Guid RightId, Command[] Commands, int Posts, int[] Lookups, string Status,
+        int OriginalPosts, int ReplayPosts, JsonElement[] RequestRecords, JsonElement[] UiRecovery);
     private sealed record Reply(int Status, JsonElement Body);
     private sealed record Snapshot(decimal MainQ, decimal MainV, decimal? VehicleQ, decimal? VehicleV,
         decimal PoolQ, decimal Allocated, decimal Granted, decimal HeldEarly, decimal HeldLate,
@@ -97,7 +98,7 @@ internal static class B01E3OwnerWarehouseEvidence
                 var sale = await Send(host, SalesToken(host, pair.Tenant), "/api/synthetic/app02d2/trips/" + pair.Trip);
                 Require(sale.Status == 200 && !sale.Body.GetProperty("lines").EnumerateArray()
                     .Any(l => l.TryGetProperty("lotTracked", out var flag) && flag.GetBoolean()), "Lot sale leaked into ordinary field catalog.");
-                observations.Add(new { pair.Tenant, stage = "sale-containment", lotLines = sale.Body.GetProperty("lines").EnumerateArray()
+                observations.Add(new { pair.Tenant, stage = "sale-containment", tripId = pair.Trip, httpStatus = sale.Status, lotLines = sale.Body.GetProperty("lines").EnumerateArray()
                     .Count(l => l.TryGetProperty("lotTracked", out var flag) && flag.GetBoolean()) });
                 await Deny(host, pair.Tenant, SalesToken(host, pair.Tenant), "/api/synthetic/app02d2/b01d/sales", 404, "sale-verifier", new { });
                 foreach (string route in new[] { "/__b01e3-witness/address", "/__b01e3-witness/cash", "/__b01e3-witness/verify" })
@@ -130,11 +131,13 @@ internal static class B01E3OwnerWarehouseEvidence
                 var unloaded = await Send(host, token, D3 + "/unload", input);
                 Require(unloaded.Status == 200 && unloaded.Body.GetProperty("status").GetString() == "APPLIED",
                     "No-sale D3 unload did not apply.");
-                var unloadReplay = await Send(host, token, D3 + "/unload", input);
+                var replayInput = input;
+                var unloadReplay = await Send(host, token, D3 + "/unload", replayInput);
                 Require(unloadReplay.Status == 200 && unloadReplay.Body.GetProperty("replayed").GetBoolean()
                     && unloadReplay.Body.GetProperty("sourceId").GetGuid() == unloaded.Body.GetProperty("sourceId").GetGuid(),
                     "D3 exit replay changed source.");
-                observations.Add(new { pair.Tenant, stage = "unload", input, outcome = unloaded.Body, replay = unloadReplay.Body });
+                observations.Add(new { pair.Tenant, stage = "unload", input, replayInput, httpStatus = unloaded.Status, replayHttpStatus = unloadReplay.Status,
+                    outcome = unloaded.Body, replay = unloadReplay.Body });
                 await Check("returned", pair, Returned);
                 var peerAfter = (await DevF01Evidence.Capture(run, ProtectedTables)).Where(x => x.Tenant == peer.Tenant).ToArray();
                 observations.Add(new { pair.Tenant, stage = "return-peer", before = peerBefore, after = peerAfter });
@@ -335,7 +338,10 @@ internal static class B01E3OwnerWarehouseEvidence
                 && r.Warehouse == pair.Warehouse && r.Sku == pair.Sku && r.RightId != Guid.Empty
                 && r.Commands.Select(c => c.Kind).SequenceEqual(Kinds) && r.Commands.Select(c => c.CommandId).Distinct().Count() == 3
                 && r.Commands.All(c => c.CommandId != Guid.Empty) && r.Commands[0].SourceId.HasValue && r.Commands[1].SourceId is null
-                && r.Commands[2].SourceId.HasValue && r.Posts == (phase == "load" ? 3 : 0)
+                && r.Commands[2].SourceId.HasValue && r.Status == "PASS"
+                && r.OriginalPosts == (phase == "load" ? 3 : 0) && r.ReplayPosts == (phase == "load" ? 1 : 0)
+                && r.Posts == (phase == "load" ? 4 : 0) && r.RequestRecords.Length == r.Posts
+                && r.UiRecovery.Length == (phase == "load" ? 2 : 0)
                 && r.Lookups.SequenceEqual(phase == "resume" ? new[] { 200, 200, 200 } : Array.Empty<int>()), "Invalid browser evidence.");
             return r;
         }

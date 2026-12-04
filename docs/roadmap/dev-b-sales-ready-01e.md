@@ -125,3 +125,5 @@ F232-08 (P1): use a separate, explicitly scoped B01E.3 qualification writer with
 ### Independent ordinary warehouse candidate — 2026-12-04
 
 See [warehouse qualification and witness authority contract](b01e3-owner-warehouse-qualification.md). Separate source increment on merged #232 main, not dependent on #233. Ordinary API/product workspace warehouse quota/open/load in explicit nonce-owned qualification only; real public HTTP preparation, browser, Stop/Resume, original recovery and existing no-sale D3 exit are required. Default Owner lot writes remain disabled. Address/payment contract documents the required explicit checker authority/assignment decision; no ordinary witness or sale route is admitted. No business/schema/production claim. Hosted CI and exact-head raw verification pending.
+
+F234-04 source candidate: see [warehouse qualification evidence gate and predecessor disposition](b01e3-owner-warehouse-qualification.md#f234-04--independent-evidence-gate-and-predecessor-disposition-2026-12-04). Exact 4/4 Chromium and 10/10 SQL snapshots plus Full CI and independent raw review remain mandatory. Draft / NO_MERGE; no ordinary payment or sale admission.
