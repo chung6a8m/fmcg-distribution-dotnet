@@ -1,6 +1,7 @@
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, type Page, type Response } from '@playwright/test'
+import { installD2ConnectWitness } from './connect-witness'
 
 type Slot = 'A' | 'B'
 type Case = 'D2-02' | 'D2-03' | 'D2-04' | 'D2-05' | 'D2-06' | 'D2-17'
@@ -24,13 +25,24 @@ async function getScene(slot: Slot, caseId: Case): Promise<Scene> {
   return scene
 }
 
-async function connect(page: Page, slot: Slot) {
+async function connect(page: Page, slot: Slot, arm?: 'primary' | 'secondary') {
   const token = process.env['APP02D2_SALES_TOKEN_' + slot]
   if (!token) throw new Error('Missing signed DEV sales credential')
-  await page.goto('/sales/b-sale')
-  await page.getByLabel('Mã truy cập DEV').fill(token)
-  await page.getByRole('button', { name: 'Kết nối' }).click()
-  await expect(page.getByLabel('Chuyến', { exact: true })).toBeVisible()
+  const mark = arm ? await installD2ConnectWitness(page, slot, arm) : () => {}
+  try {
+    mark('navigation-start')
+    await page.goto('/sales/b-sale')
+    await page.getByLabel('Mã truy cập DEV').fill(token)
+    mark('connect-start')
+    await page.getByRole('button', { name: 'Kết nối' }).click()
+    mark('click-returned')
+    mark('assertion-start')
+    await expect(page.getByLabel('Chuyến', { exact: true })).toBeVisible()
+    mark('connect-pass')
+  } catch (error) {
+    mark('connect-fail')
+    throw error
+  }
 }
 
 async function fillSale(page: Page, request: SaleInput) {
@@ -149,7 +161,7 @@ for (const slot of ['A', 'B'] as const) {
 
   test(`tenant ${slot} D2-17 offline and revoked Sales writer`, async ({ page, context }, info) => {
     const { request } = await getScene(slot, 'D2-17')
-    await connect(page, slot)
+    await connect(page, slot, 'primary')
     await fillSale(page, request)
     const expectedAr = Math.max(0, 100 - Number(request.receivedCashAmount))
     await showPreview(page, expectedAr)
@@ -170,7 +182,7 @@ for (const slot of ['A', 'B'] as const) {
     expect(queuedAfterOffline).toBe(false)
 
     const other = await context.newPage()
-    await connect(other, slot)
+    await connect(other, slot, 'secondary')
     await fillSale(other, request)
     await showPreview(other, expectedAr)
 
