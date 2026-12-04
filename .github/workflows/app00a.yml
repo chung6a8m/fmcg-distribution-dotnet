@@ -1161,6 +1161,11 @@ jobs:
         run: ./scripts/Run-App03Dev.ps1 -Action VerifyB01E3Admission
       - name: Verify B01E.3 raw admission containment inventory
         run: python -B tools/verify_b01e3_admission.py
+      - name: B01E.3 positive Owner self-created preparation and persistent checker continuation
+        shell: pwsh
+        run: ./scripts/Run-App03Dev.ps1 -Action VerifyB01E3OwnerPreparation
+      - name: Verify B01E.3 raw Owner preparation inventory
+        run: python -B tools/verify_b01e3_owner_preparation.py
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -1182,6 +1187,7 @@ jobs:
             TestResults/app05-3/
             TestResults/app05-7/
             TestResults/b01e3/
+            TestResults/b01e3-owner-preparation/
           if-no-files-found: warn
       - name: Upload test evidence
         if: always()
