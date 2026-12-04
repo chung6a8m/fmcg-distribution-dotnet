@@ -199,12 +199,19 @@ internal static partial class FailureDiagnostics
         };
     }
 
-    public static async Task<string> WriteAsync(string baseDirectory, string failureId, object artifact,
+    public static Task<string> WriteAsync(string baseDirectory, string failureId, object artifact,
         CancellationToken ct)
+        => WriteBoundedAsync(baseDirectory, failureId, artifact, ArtifactByteLimit,
+            "Failure diagnostic byte limit exceeded.", ct);
+
+    // Shared atomic file publication; qualification evidence has its own explicit,
+    // scoped writer and byte budget. Ordinary failure diagnostics keep their cap.
+    internal static async Task<string> WriteBoundedAsync(string baseDirectory, string failureId, object artifact,
+        int byteLimit, string overflowMessage, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(artifact, JsonOptions);
-        if (bytes.Length > ArtifactByteLimit) throw new IOException("Failure diagnostic byte limit exceeded.");
+        if (bytes.Length > byteLimit) throw new IOException(overflowMessage);
         string folder = Path.Combine(baseDirectory, "TestResults", "LAB-E02");
         // The base is the test binary directory (or a test-owned temporary folder).
         // Reject existing junctions/symlinks before creating artifact directories.

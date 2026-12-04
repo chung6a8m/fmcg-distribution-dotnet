@@ -61,6 +61,7 @@ public sealed partial class B01BCommandJourneyTests
         Guid aOrder = Guid.Empty, aConfirm = Guid.Empty, aRight = Guid.Empty, aManifest = Guid.Empty;
         Guid nextTrip = Guid.Empty, nextVehicle = Guid.Empty;
         bool completed = false;
+        Exception? journeyFailure = null;
         string? peerBefore = null, peerAfter = null;
         Guid sku = Guid.Empty, warehouse = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty, right = Guid.Empty;
         Guid manifest = Guid.Empty, plan = Guid.Empty, source = Guid.Empty, delivery = Guid.Empty;
@@ -1116,12 +1117,22 @@ public sealed partial class B01BCommandJourneyTests
                 HttpStatusCode expected = HttpStatusCode.OK)
                 => (await Post(client, url, input, stage, expected)).Deserialize<BusinessCommandOutcome>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         }
+        catch (Exception error)
+        {
+            journeyFailure = error;
+            throw;
+        }
         finally
         {
-            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, operationalWitnesses
-                    ? $"b01e3-{(browserVerify ? "browser" : "witness")}-{tenant}-{(mixed ? "mixed" : "b-only")}"
-                    : fullyMixed ? $"b01e2-{tenant}-fully-mixed" : $"b01e1-{tenant}-{(mixed ? "mixed-held" : "b-only")}",
-                new { schema = operationalWitnesses ? "DEV_B01E3_WITNESS_JOURNEY_SQL_V1"
+            await JourneyEvidenceFinalizer.FinishAsync(journeyFailure, WriteReceipt, () =>
+            {
+                File.Delete(clock);
+                Directory.Delete(directory);
+            });
+
+            Task WriteReceipt()
+            {
+                var artifact = new { schema = operationalWitnesses ? "DEV_B01E3_WITNESS_JOURNEY_SQL_V1"
                     : fullyMixed ? "DEV_B01E2_MIXED_NEXTDAY_SQL_V1" : "DEV_B01E1_DAILY_CLOSE_SQL_V1",
                     scope = "SIGNED_KESTREL_SQL_ISOLATED", operationalWitnesses, browserVerify,
                     tenant, mixed, fixtureNonce = scratch.Nonce, sourceHeadSha = FailureDiagnostics.Sha(
@@ -1129,10 +1140,14 @@ public sealed partial class B01BCommandJourneyTests
                         Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
                     workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
                     runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, delivery, reportId, aLine, peerBefore, peerAfter, observations, raw, journey, witness },
-                CancellationToken.None);
-            File.Delete(clock);
-            Directory.Delete(directory);
+                    completed, sku, warehouse, trip, vehicle, right, manifest, plan, source, delivery, reportId, aLine, peerBefore, peerAfter, observations, raw, journey, witness };
+                if (operationalWitnesses)
+                    return B01E3QualificationEvidence.WriteAsync(AppContext.BaseDirectory, tenant, mixed,
+                        browserVerify, artifact, CancellationToken.None);
+                return FailureDiagnostics.WriteAsync(AppContext.BaseDirectory,
+                    fullyMixed ? $"b01e2-{tenant}-fully-mixed" : $"b01e1-{tenant}-{(mixed ? "mixed-held" : "b-only")}",
+                    artifact, CancellationToken.None);
+            }
         }
     }
 
