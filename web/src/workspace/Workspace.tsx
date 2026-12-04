@@ -15,6 +15,7 @@ const Load = lazy(() => import('../sales/LoadWorkspace').then(m => ({ default: m
 const Delivery = lazy(() => import('../sales/DeliveryWorkspace').then(m => ({ default: m.DeliveryWorkspace })))
 const Visit = lazy(() => import('../sales/VisitWorkspace').then(m => ({ default: m.VisitWorkspace })))
 const BStock = lazy(() => import('../sales/BStockWorkspace').then(m => ({ default: m.BStockWorkspace })))
+const OwnerBLotWarehouse = lazy(() => import('./OwnerBLotWarehouse').then(m => ({ default: m.OwnerBLotWarehouse })))
 const BSale = lazy(() => import('../sales/BSaleWorkspace').then(m => ({ default: m.BSaleWorkspace })))
 const Ar = lazy(() => import('../sales/ArReport').then(m => ({ default: m.ScopedArReport })))
 const Returns = lazy(() => import('../sales/ReturnWorkspace').then(m => ({ default: m.ReturnWorkspace })))
@@ -40,6 +41,7 @@ const lastIdentityKey = 'app03.workspace.identity.v1'
 const guid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 type Access = Identity & {
   goodsReceipt?: boolean
+  ownerBLotWarehouse?: boolean
   commercialMaker?: boolean; commercialChecker?: boolean; commercialB?: boolean
   handoffRoles?: HandoffRole[]; advanceRole?: AdvanceRole | null; giftRole?: GiftRole | null
   adjustmentRole?: 'finance' | 'case_checker' | null
@@ -66,6 +68,7 @@ const routes = [
   { id: 'goods-receipts', label: 'Nhập hàng', group: 'Kho', show: (a: Access) => a.goodsReceipt === true },
   { id: 'load', label: 'Nạp hàng lên xe', group: 'Kho', show: (a: Access) => a.warehouse },
   { id: 'b-stock', label: 'Quota và nạp hàng B', group: 'Kho', show: (a: Access) => !!a.fieldB && a.warehouse },
+  { id: 'b-lot-warehouse', label: 'Kho B theo lô — kiểm chứng DEV', group: 'Kho', show: (a: Access) => a.ownerBLotWarehouse === true && a.warehouse },
   { id: 'field', label: 'Chuyến và công việc', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
   { id: 'delivery', label: 'Giao hàng A', group: 'Hiện trường', show: (a: Access) => a.sales },
   { id: 'b-sale', label: 'Bán và giao hàng B', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
@@ -456,6 +459,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
         {current?.id === 'delivery' && <Delivery workspaceToken={token} startTrip={trip} startSource={linkedId} onTripChange={saveTrip} />}
         {current?.id === 'field' && <FieldTrips token={token} settlement={!!access.handoffRoles?.length} />}
         {current?.id === 'b-stock' && <BStock workspaceToken={token} startTrip={trip} onTripChange={saveTrip} />}
+        {current?.id === 'b-lot-warehouse' && access.ownerBLotWarehouse === true && <OwnerBLotWarehouse key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'b-sale' && <BSale workspaceToken={token} startTrip={trip} requestedTrip={query.get('trip')}
           onTripChange={saveTrip} />}
         {current?.id === 'visits' && <Visit token={token} identity={access} startCustomer={customer} onCustomerChange={saveCustomer} />}

@@ -270,6 +270,8 @@ internal static class App02c1Dev
             {
                 apiStart.Environment["App02C6__ClockFile"] = persistent.ClockPath;
                 apiStart.Environment["App03__Workspace"] = "true";
+                if (persistent.OwnerB01WarehouseQualification)
+                    apiStart.Environment["App03__OwnerWarehouseQualificationNonce"] = run.Id;
                 if (traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled))
                     apiStart.Environment["App03__CatalogWitness"] = "true";
                 if (persistent.UsesBusinessDay)

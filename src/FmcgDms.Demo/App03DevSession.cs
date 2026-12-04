@@ -32,6 +32,7 @@ internal sealed class App03DevSession
     internal bool VerifyHandoff { get; private init; }
     internal bool VerifyField { get; private init; }
     internal bool SplitSuccessorLots { get; private init; }
+    internal bool OwnerB01WarehouseQualification { get; private init; }
     internal bool UsesBusinessDay { get; private set; } = true;
     internal bool UsesField { get; private set; }
     internal bool UsesSettlement { get; private set; }
@@ -88,7 +89,7 @@ internal sealed class App03DevSession
         bool verifyField = false, bool startBeforeField = false, bool settlement = false, bool finance = false,
         bool closeReadiness = false, bool tripClosure = false, bool successor = false, bool splitSuccessorLots = false,
         bool catalogWitness = false, App03SettlementHttpWitness.Context? resumeWitness = null,
-        string resumeCheckpoint = "")
+        string resumeCheckpoint = "", bool ownerB01WarehouseQualification = false)
     {
         if (operation == "Verify") { await App03DevSessionEvidence.Run(root, source); return; }
         if (operation == "VerifyWorkspace") { await App03WorkspaceEvidence.Run(root, source); return; }
@@ -108,6 +109,12 @@ internal sealed class App03DevSession
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("APP-05.1 requires Windows LocalDB.");
             await App05UpgradeEvidence.Run(root, source);
+            return;
+        }
+        if (operation == "VerifyB01E3OwnerWarehouse")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 warehouse requires Windows LocalDB.");
+            await B01E3OwnerWarehouseEvidence.Run(root, source);
             return;
         }
         if (operation == "VerifyB01E3Admission")
@@ -135,12 +142,15 @@ internal sealed class App03DevSession
         if (operation is not ("Start" or "Resume" or "Remove" or "NextDay") || (id is null && operation != "Start")
             || (operation == "NextDay") != businessDate.HasValue)
             throw new ArgumentException("Expected Start, Resume, Remove or NextDay. NextDay requires the target business date.");
+        if (ownerB01WarehouseQualification && (observe is null || id is null || !successor || operation is not ("Start" or "Resume")))
+            throw new InvalidOperationException("Owner warehouse qualification is restricted to the dedicated evidence runner.");
         var session = new App03DevSession(id ?? Guid.NewGuid().ToString("N"), source, operation == "Resume",
             startBeforeField, settlement, finance, closeReadiness, tripClosure, successor)
         {
             VerifyHandoff = verifyHandoff,
             VerifyField = verifyField,
-            SplitSuccessorLots = splitSuccessorLots
+            SplitSuccessorLots = splitSuccessorLots,
+            OwnerB01WarehouseQualification = ownerB01WarehouseQualification
         };
 
         using var sessionLock = session.Acquire();

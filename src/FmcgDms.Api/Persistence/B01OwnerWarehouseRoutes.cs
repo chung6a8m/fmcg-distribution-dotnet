@@ -10,7 +10,8 @@ internal sealed record B01OwnerQuotaInput(Guid CommandId, Guid TripId, Guid Ware
 internal sealed record B01OwnerPair(Guid WarehouseId, string WarehouseCode, Guid SkuId, string SkuCode);
 internal sealed record B01OwnerCatalog(string TenantId, string ActorId, string SessionId,
     IReadOnlyList<C3TripView> Trips, IReadOnlyList<B01OwnerPair> Pairs);
-internal sealed record B01OwnerRight(C3RightView Right, string Opening, decimal EligibleHeld);
+internal sealed record B01OwnerRight(C3RightView Right, string Opening,
+    [property: JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)] decimal EligibleHeld);
 
 internal static class B01OwnerWarehouseRoutes
 {

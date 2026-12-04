@@ -120,6 +120,8 @@ public sealed partial class App01a2CommandService
                     await B01BLotExit.ReadPlan(db, tx, tenant, right.WarehouseId, right.SkuId,
                         right.Id, right.Granted, right.Loaded, true, token) is null)
                     return BusinessCommandOutcome.Rejected("D1_QUOTA_NOT_ELIGIBLE");
+                if (owner && !await B01BWarehouseCompatible(db, tx, tenant, input.TripId, right.WarehouseId, token, requireD3: true))
+                    return BusinessCommandOutcome.Rejected("B01B_TRIP_WAREHOUSE_OR_EXIT_SCOPE_INVALID");
                 Guid vehicle = trip!.VehicleLocationId!.Value;
                 if (await B01BVehicleOpening.State(db, tx, tenant, vehicle, right.SkuId, token) != "MISSING")
                     return BusinessCommandOutcome.Rejected("B01B_VEHICLE_OPENING_NOT_ELIGIBLE");
