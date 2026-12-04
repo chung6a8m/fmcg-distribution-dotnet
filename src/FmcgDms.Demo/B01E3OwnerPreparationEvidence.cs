@@ -51,38 +51,31 @@ internal static class B01E3OwnerPreparationEvidence
         }
         finally
         {
-            try
-            {
-                if (hostTask is { IsCompleted: false }) await Stop();
-                if (App03DevSession.HasManifest(run.Id))
-                    await App03DevSession.Run("Remove", root, source, run.Id);
-                removed = !App03DevSession.HasManifest(run.Id)
-                    && !await run.Exists("tenant-a") && !await run.Exists("tenant-b");
-            }
-            catch (Exception cleanup) when (originalFailure is not null)
-            {
-                Console.Error.WriteLine("Owner preparation secondary cleanup: " + cleanup.GetType().Name);
-            }
-            finally
-            {
-                try
+            await OwnerPreparationFinalization.Run(
+                originalFailure,
+                async () =>
                 {
-                    await Publish("preparation-review.json", new
-                    {
-                        schema = "B01E3_OWNER_PREPARATION_V1", source,
-                        sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
-                        workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
-                        workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                        runId = run.Id, status = completed && removed ? "CAPTURE_COMPLETE" : "INCOMPLETE_OR_FAILED",
-                        ownerLotWriteAdmission = "DISABLED", integratedLotJourney = "NOT_VERIFIED",
-                        stages, removed
-                    });
-                }
-                catch (Exception export) when (originalFailure is not null)
+                    if (hostTask is { IsCompleted: false }) await Stop();
+                },
+                async () =>
                 {
-                    Console.Error.WriteLine("Owner preparation secondary export: " + export.GetType().Name);
-                }
-            }
+                    if (App03DevSession.HasManifest(run.Id))
+                        await App03DevSession.Run("Remove", root, source, run.Id);
+                    removed = !App03DevSession.HasManifest(run.Id)
+                        && !await run.Exists("tenant-a") && !await run.Exists("tenant-b");
+                    Require(removed, "Owned preparation cleanup incomplete.");
+                },
+                clean => Publish("preparation-review.json", new
+                {
+                    schema = "B01E3_OWNER_PREPARATION_V1", source,
+                    sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
+                    workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+                    workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                    runId = run.Id, status = completed && removed && clean ? "CAPTURE_COMPLETE" : "INCOMPLETE_OR_FAILED",
+                    ownerLotWriteAdmission = "DISABLED", integratedLotJourney = "NOT_VERIFIED",
+                    stages, removed
+                }),
+                (phase, type) => Console.Error.WriteLine("Owner preparation secondary " + phase + ": " + type));
         }
         Require(completed && removed, "Positive preparation or owned cleanup incomplete.");
 
@@ -307,17 +300,18 @@ internal static class B01E3OwnerPreparationEvidence
                   JSON_QUERY((SELECT Id AS id,CustomerId AS customerId,Maker AS maker,CommandId AS commandId,
                     ExpectedVersion AS expectedVersion,Payload AS payload FROM dbo.App03CommercialProposal
                     WHERE TenantId=@Tenant AND CustomerId=@Customer ORDER BY Id FOR JSON PATH)) AS proposals,
-                  JSON_QUERY((SELECT a.ProposalId AS proposalId,a.PlanId AS planId,a.Maker AS maker,a.Checker AS checker,
+                  -- Empty FOR JSON result sets must be represented as explicit arrays.
+                  JSON_QUERY(COALESCE(NULLIF((SELECT a.ProposalId AS proposalId,a.PlanId AS planId,a.Maker AS maker,a.Checker AS checker,
                     a.CommandId AS commandId,p.CustomerId AS customerId,p.Version AS version,p.TaxMode AS taxMode,
                     p.OrderDiscount AS discount,p.EvidenceRef AS evidenceRef
                     FROM dbo.App03CommercialApproval a JOIN dbo.F04PricePlan p ON p.TenantId=a.TenantId AND p.Id=a.PlanId
-                    WHERE a.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY a.ProposalId FOR JSON PATH)) AS approvals,
-                  JSON_QUERY((SELECT p.Id AS planId,q.Id AS quoteId,q.SkuId AS skuId,q.UnitPrice AS unitPrice,
+                    WHERE a.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY a.ProposalId FOR JSON PATH), N''), N'[]')) AS approvals,
+                  JSON_QUERY(COALESCE(NULLIF((SELECT p.Id AS planId,q.Id AS quoteId,q.SkuId AS skuId,q.UnitPrice AS unitPrice,
                     q.TaxRate AS taxRate,q.DiscountPerUnit AS discount,q.TermsDays AS termsDays,q.CreditCap AS creditCap,
                     q.Decision AS decision,q.EvidenceRef AS evidenceRef
                     FROM dbo.F04PricePlan p JOIN dbo.F04PlanQuote pq ON pq.TenantId=p.TenantId AND pq.PlanId=p.Id
                     JOIN dbo.C2CommercialPolicy q ON q.TenantId=pq.TenantId AND q.Id=pq.PolicyId
-                    WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY q.Id FOR JSON PATH)) AS quotes,
+                    WHERE p.TenantId=@Tenant AND p.CustomerId=@Customer ORDER BY q.Id FOR JSON PATH), N''), N'[]')) AS quotes,
                   (SELECT COUNT(*) FROM dbo.StockRight WHERE SkuId=@Sku) AS stockRights,
                   (SELECT COUNT(*) FROM dbo.TripManifestLine WHERE SkuId=@Sku) AS manifestLines,
                   (SELECT COUNT(*) FROM dbo.SaleDelivery WHERE SkuId=@Sku OR CustomerId=@Customer) AS sales,

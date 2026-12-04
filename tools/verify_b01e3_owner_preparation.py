@@ -104,6 +104,14 @@ def check_writes(browser, phase, tenant, nonce):
     return {w["name"]: w for w in browser["writes"]}
 
 
+def check_pending_commercial_sets(sql):
+    # A pending proposal has two explicitly present, empty SQL arrays.
+    # Null, missing fields, malformed values and any early rows fail closed.
+    for key in ("approvals", "quotes"):
+        need(key in sql and isinstance(sql[key], list), f"{key} inventory is not an array")
+        need(not sql[key], "proposal approved before restart: " + key)
+
+
 def check_sql(sql, w, tenant, phase):
     suffix = tenant[-1].upper()
     ids = {k: v["id"] for k, v in w.items()}
@@ -173,7 +181,7 @@ def check_sql(sql, w, tenant, phase):
     need(float(one(payload["quotes"])["unitPrice"]) == 20000 and float(one(payload["quotes"])["taxRate"]) == 0,
          "unexpected proposed price or tax")
     if phase == "start":
-        need(sql["approvals"] == [] and sql["quotes"] == [], "proposal approved before restart")
+        check_pending_commercial_sets(sql)
     else:
         evidence = "DEV-B-SALES-READY-01C:" + uuid.UUID(ids["proposal"]).hex
         equal(one(sql["approvals"]), {"proposalId": ids["proposal"], "planId": ids["approval"], "maker": ACTOR,

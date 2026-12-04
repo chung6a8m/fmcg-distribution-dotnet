@@ -37,6 +37,28 @@ class OwnerPreparationGateTests(unittest.TestCase):
         self.assertNotEqual(h, gate.receipt_hash("tenant-a", dict(payload, confirmed=False)))
         self.assertEqual(len(h), 64)
 
+    def test_start_accepts_explicit_empty_approval_and_quote_arrays(self):
+        gate.check_pending_commercial_sets({"approvals": [], "quotes": []})
+
+    def test_start_rejects_early_approval_or_quote(self):
+        for key in ("approvals", "quotes"):
+            row = {"approvals": [], "quotes": []}
+            row[key] = [{"id": "unexpected"}]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "approved before restart"):
+                gate.check_pending_commercial_sets(row)
+
+    def test_start_rejects_missing_null_or_malformed_sets(self):
+        for key in ("approvals", "quotes"):
+            for malformed in (None, {}, "", "[]", False, 0):
+                row = {"approvals": [], "quotes": []}
+                row[key] = malformed
+                with self.subTest(key=key, malformed=malformed), self.assertRaisesRegex(ValueError, "not an array"):
+                    gate.check_pending_commercial_sets(row)
+            row = {"approvals": [], "quotes": []}
+            del row[key]
+            with self.subTest(key=key, missing=True), self.assertRaisesRegex(ValueError, "not an array"):
+                gate.check_pending_commercial_sets(row)
+
     def test_next_day_rejects_post_and_write(self):
         row = {"runId": "abc", "phase": "next-day", "tenant": "tenant-a",
                "businessDate": "2026-11-24", "completed": True, "writes": [], "posts": []}
