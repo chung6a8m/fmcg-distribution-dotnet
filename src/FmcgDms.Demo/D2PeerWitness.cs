@@ -93,6 +93,8 @@ internal sealed partial class D2PeerWitness : IAsyncDisposable
             var pid = pids();
             string id = Guid.NewGuid().ToString("N");
             if (!request.Headers.TryAddWithoutValidation("X-Fmcg-D2-Peer-Witness", id)) return null;
+            if (F232OldBalances && route == "D2_POST")
+                request.Headers.TryAddWithoutValidation("X-Fmcg-D2-Sale-Stage", "1");
             int index = Interlocked.Increment(ref ordinal);
             string selectedPhase = F232Target && casePhase is not null && DevSqlObserverProtocol.IsD2Phase(casePhase)
                 ? casePhase : phase;
