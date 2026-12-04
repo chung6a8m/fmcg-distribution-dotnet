@@ -1,4 +1,4 @@
-name: F232-09 D2 command witness (diagnostic only)
+name: F232-09B D2 transaction and connect witness (diagnostic only)
 on:
   push:
     branches: [diag/f232-09-d2-command-witness]
@@ -72,9 +72,15 @@ jobs:
       - name: Install Playwright Chromium
         working-directory: web
         run: npx playwright install chromium
-      - name: Verify diagnostic verifier regression
-        run: python -B -m unittest discover -s tests/ci -p test_f23209_d2_witness.py -v
-      - name: Original APP-02D.2 matrix with F232-09 scoped witness
+      - name: Verify diagnostic verifier regressions
+        run: python -B -m unittest discover -s tests/ci -p 'test_f23209*.py' -v
+      - name: Verify scoped API sale trace and exception preservation
+        shell: pwsh
+        run: dotnet test --project tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 4 -- --filter-method 'FmcgDms.Api.Tests.D2PeerHttpTraceTests.Sale_stage_witness_requires_opt_in_and_exact_header' --report-trx
+      - name: Verify fixed proxy route allowlist
+        working-directory: web
+        run: node --test tests/dev-http-proxy.test.mjs
+      - name: Original APP-02D.2 matrix with F232-09B scoped witness
         id: original
         shell: pwsh
         env:
@@ -86,6 +92,10 @@ jobs:
         if: always()
         shell: pwsh
         run: python -B tools/verify_f23209_d2_witness.py --source "$env:GITHUB_SHA" --run "$env:GITHUB_RUN_ID" --attempt "$env:GITHUB_RUN_ATTEMPT"
+      - name: Review extended D2-18 transaction and D2-17 browser evidence independently
+        if: always()
+        shell: pwsh
+        run: python -B tools/verify_f23209b_extended.py --source "$env:GITHUB_SHA" --run "$env:GITHUB_RUN_ID" --attempt "$env:GITHUB_RUN_ATTEMPT"
       - name: Upload D2 raw browser evidence
         if: always()
         uses: actions/upload-artifact@v7
