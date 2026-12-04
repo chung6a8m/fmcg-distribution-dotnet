@@ -44,5 +44,37 @@ class F23209EvidenceTests(unittest.TestCase):
                 {"status": "APPLIED", "sources": []}, {"status": "REJECTED", "sources": []}]})
 
 
+    def test_sql_null_commands_with_zero_count(self):
+        self.assertEqual(V.durable({"commandCount": 0, "commands": None}),
+                         "NO_COMMAND_OBSERVED")
+
+    def test_sql_null_commands_with_nonzero_count_rejected(self):
+        with self.assertRaises(ValueError):
+            V.durable({"commandCount": 1, "commands": None})
+
+    def test_sql_null_sources_for_rejected(self):
+        self.assertEqual(V.durable({"commandCount": 1, "commands": [
+            {"status": "REJECTED", "sources": None}]}), "DURABLE_REJECTED")
+
+    def test_malformed_array_values_rejected(self):
+        for invalid in ("", {}, 0, False):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                V.durable({"commandCount": 0, "commands": invalid})
+            with self.subTest(sources=invalid), self.assertRaises(ValueError):
+                V.durable({"commandCount": 1, "commands": [
+                    {"status": "REJECTED", "sources": invalid}]})
+
+    def test_missing_field_not_treated_as_empty(self):
+        with self.assertRaises(KeyError):
+            V.durable({"commandCount": 0})
+        with self.assertRaises(KeyError):
+            V.durable({"commandCount": 1, "commands": [{"status": "REJECTED"}]})
+
+    def test_boolean_count_not_treated_as_integer(self):
+        with self.assertRaises(ValueError):
+            V.durable({"commandCount": True, "commands": [
+                {"status": "REJECTED", "sources": None}]})
+
+
 if __name__ == "__main__":
     unittest.main()
