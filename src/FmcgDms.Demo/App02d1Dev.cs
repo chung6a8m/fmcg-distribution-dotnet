@@ -283,7 +283,7 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
             setupLoad = load;
             before = await ReadD2SetupLoad(s, role, load);
         }
-        var ticket = diagnostic?.Begin(s.Tenant, request, client.Timeout);
+        var ticket = diagnostic?.Begin(s.Tenant, request, client.Timeout, payload, role);
         if (setupLoad is not null)
         {
             if (ticket?.Route != "D1_LOAD")
