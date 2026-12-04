@@ -83,6 +83,8 @@ def main():
                 reads = b["readDependencies"]
                 require({x["route"] for x in reads} == expected and all(x["status"] == 200 for x in reads),
                         "actual workspace dependency reads: " + name)
+                require(b["workspaceTripSelection"] == {"matchingControls": 1, "selectedTripId": ids["nextTrip"]},
+                        "actual selected successor trip: " + name)
                 admission = b["workspaceAdmission"]
                 require(admission["tenantId"] == r["tenant"] and admission["actorId"] == b["actor"] == actor and
                         admission["sessionId"] == r["fixtureNonce"] and admission["role"] == role and

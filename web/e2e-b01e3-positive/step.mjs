@@ -81,7 +81,6 @@ try{
     assert.equal(identity.sessionId,step.nonce)
     assert.equal(identity[aDelivery?'sales':'warehouse'],true)
     assert.ok(trips.some(trip=>trip.id===input.tripId),'requested trip is assigned')
-    assert.equal(await label(aDelivery?'Chuyến giao':'Chuyến').inputValue(),input.tripId)
     const rowId=aDelivery?input.manifestLineId:(input.rightId??input.lines[0].rightId)
     assert.equal(rows.length,1,'single source-bound successor row')
     assert.equal(rows[0].id,rowId)
@@ -96,6 +95,20 @@ try{
       tripId:input.tripId,rowId,role:aDelivery?'sales':'warehouse',
       ...(aDelivery?{available:Number(rows[0].available),shipToVersion:rows[0].shipToVersion}:
         {warehouseHeld:Number(rows[0].warehouseHeld),vehicleOpeningRequired:rows[0].vehicleOpeningRequired===true})}
+    // The native trip selects are wrapped by labels with option text.
+    // Their exact accessible names are not necessarily the visible prefix.
+    // Use the assigned trip identity to find the unique actual control;
+    // only READ its value, never select an option to hide a wrong deep link.
+    assert.match(input.tripId,/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i)
+    const tripControl=page.getByRole('combobox').filter({
+      has:page.locator('option[value="'+input.tripId+'"]')
+    })
+    await tripControl.waitFor({state:'visible'})
+    const matchingControls=await tripControl.count()
+    assert.equal(matchingControls,1,'one trip selector with assigned trip')
+    const selectedTripId=await tripControl.inputValue()
+    record.workspaceTripSelection={matchingControls,selectedTripId}
+    assert.equal(selectedTripId,input.tripId,'UI selected the exact assigned successor')
   }
   const observed=async(action,method='POST')=>{
     const [response]=await Promise.all([
@@ -252,7 +265,10 @@ try{
     }else{
       await fill('Số lượng nạp dòng 1',input.lines[0].quantity)
       await observed(()=>click('Nạp hàng'))
+      assert.equal(record.request.lines.length,1,'one original successor load row')
       assert.equal(record.request.lines[0].rightId,input.lines[0].rightId)
+      assert.equal(Number(record.request.lines[0].quantity),Number(input.lines[0].quantity))
+      assert.equal(Number(record.request.lines[0].expectedWarehouseHeld),record.workspaceAdmission.warehouseHeld)
     }
   }else if(stage==='day2-deliver-a'){
     await connectA()
