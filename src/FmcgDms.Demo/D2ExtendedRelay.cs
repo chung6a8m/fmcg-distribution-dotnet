@@ -19,13 +19,13 @@ internal sealed class D2ExtendedRelay(string root, string source, DemoRun run)
         {
             bool isApi = line.StartsWith(api, StringComparison.Ordinal);
             if (!isApi && !line.StartsWith(proxy, StringComparison.Ordinal)) return;
-            if (line.Length > 8192) { Interlocked.Increment(ref dropped); return; }
+            if (line.Length > 32768) { Interlocked.Increment(ref dropped); return; }
             using var doc = JsonDocument.Parse(line[(isApi ? api.Length : proxy.Length)..]);
             var row = doc.RootElement;
             if (row.GetProperty("schema").GetString() != (isApi ? "D2_PEER_API_V1" : "DEV_HTTP_PROXY_V1"))
                 throw new InvalidDataException();
             string? route = row.GetProperty("route").GetString();
-            if (route is not ("D2_POST" or "D2_TRIPS" or "C1_SESSION")) return;
+            if (route is not ("D2_POST" or "D2_TRIPS" or "C1_SESSION" or "C2_CONFIRM")) return;
             string? id = row.GetProperty("id").GetString();
             if (!Guid.TryParseExact(id, "N", out var parsed) || id != parsed.ToString("N"))
                 throw new InvalidDataException();

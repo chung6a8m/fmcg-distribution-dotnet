@@ -284,6 +284,9 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
             before = await ReadD2SetupLoad(s, role, load);
         }
         var ticket = diagnostic?.Begin(s.Tenant, request, client.Timeout, payload, role);
+        if (method == HttpMethod.Post && path == C2 + "/confirm" && payload is C2ConfirmInput confirm
+            && role == "sales" && credential is null && !forged)
+            diagnostic?.F232ConfirmStart(ticket, request, confirm, Actor(s.Tenant, role), s.Trip);
         if (setupLoad is not null)
         {
             if (ticket?.Route != "D1_LOAD")
@@ -323,6 +326,7 @@ internal sealed partial class App02d1Dev(string root, DemoRun run, string source
             // Freeze the original client terminal outcome before the SQL oracle.
             DateTimeOffset terminalUtc = DateTimeOffset.UtcNow;
             diagnostic?.End(ticket, diagnosticStatus, diagnosticFailure, ct);
+            diagnostic?.F232ConfirmResponse(ticket, diagnosticStatus, sourceId, diagnosticFailure);
             if (setupLoad is not null)
             {
                 bool exact = await CaptureD2SetupLoadOutcome(s, role, setupLoad, ticket!, before!,

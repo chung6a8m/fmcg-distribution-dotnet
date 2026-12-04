@@ -12,6 +12,7 @@ internal sealed partial class App02d1Dev
     internal async Task<D2Scene> SeedD2(string tenant, string code, bool withOutlet = false, decimal grantCap = 100,
         bool bindD2 = true, D3StockFixture? stock = null, DateTimeOffset? fixtureTime = null)
     {
+        D2PeerDiagnostic?.F232ConfirmScene(tenant, code);
         stock ??= new();
         var scene = await Seed(tenant, code, grantCap, openingQuantity: stock.OpeningQuantity, openingValue: stock.OpeningValue, fixtureTime: fixtureTime);
         await using (var owner = await Write(tenant))

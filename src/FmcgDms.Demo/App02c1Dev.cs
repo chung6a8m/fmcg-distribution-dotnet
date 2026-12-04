@@ -65,6 +65,10 @@ internal static class App02c1Dev
         bool d2 = increment == "App02D2";
         bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C3" or "App02C4") && D2PeerWitness.Enabled;
         bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
+        bool confirmSetupOnly = Environment.GetEnvironmentVariable("FMCG_F23209C_SETUP_ONLY") == "1";
+        if (confirmSetupOnly && (!d2 || !sharedHttpWitness || !D2PeerWitness.F232ConfirmEnabled
+            || Environment.GetEnvironmentVariable("FMCG_D2_LOAD_SETUP_WITNESS") != "1"))
+            throw new InvalidOperationException("F232-09C requires the dedicated hosted D2 setup diagnostic branch.");
         var extendedD2 = d2 && sharedHttpWitness && D2PeerWitness.F232Enabled
             ? new D2ExtendedRelay(root, sourceHead, run) : null;
         Action<string>? traceRelay = extendedD2 is null ? null : extendedD2.Capture;
@@ -293,6 +297,8 @@ internal static class App02c1Dev
             }
             if (d3) apiStart.Environment["App02D2__Enabled"] = "true";
             apiStart.Environment.Remove("App02D2__PeerWitness");
+            apiStart.Environment.Remove("App02D2__ConfirmWitness");
+            if (confirmSetupOnly) apiStart.Environment["App02D2__ConfirmWitness"] = "true";
             if (sharedHttpWitness)
                 apiStart.Environment["App02D2__PeerWitness"] = "true";
             if (field)
@@ -683,17 +689,29 @@ internal static class App02c1Dev
                     if (setupDiagnostics && (setupWitness is null || !setupWitness.HasBothObservers))
                         throw new InvalidOperationException("D2 setup witness unavailable.");
                     d1Run!.D2PeerDiagnostic = setupWitness;
+                    Exception? initializeFailure = null;
                     try
                     {
                         await d2Run.Initialize(client, webUrl, lifetime.Token, Restart,
                             sharedHttpWitness ? () => (api!.Id, viteProcess!.Id) : null);
                     }
-                    finally { d1Run.D2PeerDiagnostic = null; }
+                    catch (Exception ex) { initializeFailure = ex; throw; }
+                    finally
+                    {
+                        d1Run.D2PeerDiagnostic = null;
+                        if (confirmSetupOnly && setupWitness is not null)
+                            await setupWitness.F232ConfirmFinish(run, initializeFailure);
+                    }
                     if (setupWitness is not null)
                     {
                         await setupWitness.DisposeAsync();
                         setupWitness.RequireSetupInventory();
                     }
+                }
+                if (confirmSetupOnly)
+                {
+                    Console.WriteLine("F232-09C setup returned; original D2 browser and 36-case matrix deliberately NOT_EXECUTED.");
+                    return;
                 }
                 d2Run.ConfigureBrowser(browserStart);
                 browser = Start(browserStart);
