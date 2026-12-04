@@ -162,26 +162,33 @@ public sealed partial class App01a2CommandService
         string tenant, string actor, Guid command, Guid orderId, string sourceNumber, bool lots, bool pricing,
         CancellationToken ct)
     {
+        D2PeerHttpTrace.MarkConfirmTransaction("draft_read_enter");
         var draft = await db.QuerySingleOrDefaultAsync<C2Draft>(Sql("""
             SELECT d.CustomerId,d.TripId,d.SelectionId FROM dbo.C2OrderDraft d WITH (UPDLOCK,HOLDLOCK)
             JOIN dbo.Customer c ON c.TenantId=d.TenantId AND c.Id=d.CustomerId AND c.IsActive=1
             WHERE d.TenantId=@Tenant AND d.Id=@OrderId
             """, new { Tenant = tenant, OrderId = orderId }, tx, ct));
+        D2PeerHttpTrace.MarkConfirmTransaction("draft_read_returned");
         if (draft is null) return BusinessCommandOutcome.Rejected("C2_DRAFT_UNAVAILABLE");
+        D2PeerHttpTrace.MarkConfirmTransaction("trip_read_enter");
         var trip = await FindTrip(db, tx, tenant, draft.TripId, ct);
+        D2PeerHttpTrace.MarkConfirmTransaction("trip_read_returned");
         if (!IsPreparedTrip(trip))
             return BusinessCommandOutcome.Rejected("TRIP_NOT_PREPARED");
         if (!await IsCurrentC2Trip(db, tx, trip!, ct))
             return BusinessCommandOutcome.Rejected("TRIP_BUSINESS_DATE_MISMATCH");
         var scope = new { Tenant = tenant, OrderId = orderId, draft.CustomerId, draft.SelectionId, draft.TripId };
+        D2PeerHttpTrace.MarkConfirmTransaction("selection_read_enter");
         var selected = await db.QuerySingleOrDefaultAsync<C2AddressSource>(Sql("""
             SELECT Payload,PayloadHash,ValidatorVersion,RegisteredId,RegisteredRevision
             FROM dbo.C1ShipToSelection WITH (UPDLOCK,HOLDLOCK)
             WHERE TenantId=@Tenant AND Id=@SelectionId AND CustomerId=@CustomerId
             """, scope, tx, ct));
+        D2PeerHttpTrace.MarkConfirmTransaction("selection_read_returned");
         if (selected is null || selected.ValidatorVersion != 1 ||
             !CryptographicOperations.FixedTimeEquals(selected.PayloadHash, SHA256.HashData(Encoding.UTF8.GetBytes(selected.Payload))))
             return BusinessCommandOutcome.Rejected("C2_SHIP_TO_INVALID");
+        D2PeerHttpTrace.MarkConfirmTransaction("selection_binding_enter");
         if (await db.ExecuteScalarAsync<int>(Sql("""
             SELECT (SELECT COUNT(*) FROM dbo.C2Confirmation WHERE TenantId=@Tenant AND SelectionId=@SelectionId)
                 + (SELECT COUNT(*) FROM dbo.C4ShipToAmendment WHERE TenantId=@Tenant AND SelectionId=@SelectionId)
@@ -193,16 +200,19 @@ public sealed partial class App01a2CommandService
                 WHERE TenantId=@Tenant AND CustomerId=@CustomerId AND RegisteredId=@RegisteredId
                 """, new { Tenant = tenant, draft.CustomerId, RegisteredId = registeredId }, tx, ct)))
             return BusinessCommandOutcome.Rejected("C2_SHIP_TO_STALE");
+        D2PeerHttpTrace.MarkConfirmTransaction("selection_binding_returned");
         var address = JsonSerializer.Deserialize<C1Address>(selected.Payload, C1Validation.Json);
         if (address is null || C1Validation.AddressPayload(address) != selected.Payload)
             return BusinessCommandOutcome.Rejected("C2_SHIP_TO_INVALID");
 
+        D2PeerHttpTrace.MarkConfirmTransaction("lines_read_enter");
         var lines = (await db.QueryAsync<C2PreparedLine>(Sql($"""
             SELECT l.LineNumber,l.SkuId,l.BaseQuantity,l.BaseUom,k.BaseUom AS CurrentBaseUom,
                 CONVERT(bit, CASE WHEN k.IsActive=1 {C2SaleSkuFilter} THEN 1 ELSE 0 END) AS IsSaleSku,k.Code AS SkuCode
             FROM dbo.C2OrderDraftLine l JOIN dbo.Sku k ON k.TenantId=l.TenantId AND k.Id=l.SkuId
             WHERE l.TenantId=@Tenant AND l.DraftId=@OrderId ORDER BY l.LineNumber
             """, scope, tx, ct))).AsList();
+        D2PeerHttpTrace.MarkConfirmTransaction("lines_read_returned");
         if (lines.Count == 0 || lines.Any(l => !l.IsSaleSku))
             return BusinessCommandOutcome.Rejected("C2_SKU_INVALID");
         if (lines.Any(l => !string.Equals(l.BaseUom, l.CurrentBaseUom, StringComparison.Ordinal)))
@@ -216,14 +226,17 @@ public sealed partial class App01a2CommandService
             !quantities.TryGetValue(line.LineNumber, out var quantity) || quantity.BaseQuantity != line.BaseQuantity))
             return BusinessCommandOutcome.Rejected("F03_DRAFT_QUANTITY_INVALID");
 
+        D2PeerHttpTrace.MarkConfirmTransaction("clock_enter");
         var now = DateTime.SpecifyKind(await db.ExecuteScalarAsync<DateTime>(Sql(
             $"SELECT {App02c6Clock.SqlUtcNow}", null, tx, ct)), DateTimeKind.Utc);
+        D2PeerHttpTrace.MarkConfirmTransaction("clock_returned");
         var pricePlan = pricing ? await ApprovedPricePlan(db, tx, tenant, actor, draft.CustomerId, now, ct) : null;
         if (pricing && pricePlan is null) return BusinessCommandOutcome.Rejected("F04_PRICE_PLAN_REQUIRED");
         var allowedQuotes = pricePlan is null ? null : await ApprovedPlanQuotes(db, tx, tenant, pricePlan.Id, ct);
         var frozen = new List<C2FrozenLine>();
         foreach (var line in lines)
         {
+            D2PeerHttpTrace.MarkConfirmTransaction("policy_read_enter");
             var policy = await db.QuerySingleOrDefaultAsync<C2CommercialPolicy>(Sql("""
                 SELECT TOP(1) Id,Version,Decision,EffectiveFromUtc,EffectiveUntilUtc,Maker,Checker,
                     ApprovedAtUtc,EvidenceRef,UnitPrice,DiscountPerUnit,TaxRate,TermsDays,CreditCap,SellerTimeZone
@@ -232,6 +245,7 @@ public sealed partial class App01a2CommandService
                     AND EffectiveFromUtc<=@Now AND EvidenceRef NOT LIKE 'DEV-B-SALES-READY-01C:%'
                 ORDER BY Version DESC
                 """, C2ClockParameters(new { Tenant = tenant, draft.CustomerId, line.SkuId }, now), tx, ct));
+            D2PeerHttpTrace.MarkConfirmTransaction("policy_read_returned");
             if (!ValidC2Policy(policy, actor, now))
                 return BusinessCommandOutcome.Rejected("C2_POLICY_REQUIRED");
             var approved = policy! with
@@ -279,6 +293,7 @@ public sealed partial class App01a2CommandService
 
         Guid shipTo = Guid.NewGuid();
         string street = string.Join(", ", address.Line, address.Locality, address.Region, address.Country);
+        D2PeerHttpTrace.MarkConfirmTransaction("order_batch_enter");
         await db.ExecuteAsync(Sql("""
             INSERT dbo.ShipToSnapshot(Id,TenantId,CustomerId,DisplayName,Address,CapturedAtUtc)
             VALUES(@ShipTo,@Tenant,@CustomerId,@DisplayName,@Address,@Now);
@@ -290,11 +305,16 @@ public sealed partial class App01a2CommandService
             ShipTo = shipTo, Tenant = tenant, draft.CustomerId, DisplayName = address.Recipient, Address = street,
             OrderId = orderId, OrderNumber = $"A-{orderId:N}", draft.TripId
         }, now), tx, ct));
+        D2PeerHttpTrace.MarkConfirmTransaction("order_batch_returned");
+        D2PeerHttpTrace.MarkConfirmTransaction("source_enter");
         Guid confirm = await AddSource(db, tx, tenant, command, "A_CONFIRM", sourceNumber, actor, draft.CustomerId, draft.TripId, ct);
+        D2PeerHttpTrace.MarkConfirmTransaction("source_returned");
+        D2PeerHttpTrace.MarkConfirmTransaction("confirmation_insert_enter");
         await db.ExecuteAsync(Sql("""
             INSERT dbo.C2Confirmation(TenantId,OrderId,CustomerId,SelectionId,ShipToSnapshotId,ConfirmSourceId)
             VALUES(@Tenant,@OrderId,@CustomerId,@SelectionId,@ShipTo,@Confirm)
             """, new { Tenant = tenant, OrderId = orderId, draft.CustomerId, draft.SelectionId, ShipTo = shipTo, Confirm = confirm }, tx, ct));
+        D2PeerHttpTrace.MarkConfirmTransaction("confirmation_insert_returned");
         foreach (var entry in frozen)
         {
             var line = entry.Line;
@@ -302,7 +322,10 @@ public sealed partial class App01a2CommandService
             var quantity = quantities?.GetValueOrDefault(line.LineNumber);
             var price = prices?.GetValueOrDefault(line.SkuCode);
             Guid lineId = Guid.NewGuid();
+            D2PeerHttpTrace.MarkConfirmTransaction("source_line_enter");
             Guid sourceLine = await AddLine(db, tx, tenant, confirm, line.LineNumber, line.SkuId, line.BaseQuantity, null, ct);
+            D2PeerHttpTrace.MarkConfirmTransaction("source_line_returned");
+            D2PeerHttpTrace.MarkConfirmTransaction("line_batch_enter");
             await db.ExecuteAsync(Sql("""
                 INSERT dbo.AOrderLine(Id,TenantId,AOrderId,LineNumber,SkuId,BaseQuantity,UomCode,UomToBaseFactor,UnitPrice)
                 VALUES(@LineId,@Tenant,@OrderId,@LineNumber,@SkuId,@BaseQuantity,@OrderUom,@OrderFactor,@UnitPrice);
@@ -319,6 +342,7 @@ public sealed partial class App01a2CommandService
                 approved.TermsDays, PolicyId = approved.Id, approved.Version,
                 Hash = SHA256.HashData(Encoding.UTF8.GetBytes(entry.Payload)), entry.Payload, Gross = price?.Gross ?? entry.Gross
             }, now), tx, ct));
+            D2PeerHttpTrace.MarkConfirmTransaction("line_batch_returned");
             if (pricePlan is not null && price is not null)
                 await RecordPriceLine(db, tx, tenant, lineId, pricePlan, price, approved, ct);
         }

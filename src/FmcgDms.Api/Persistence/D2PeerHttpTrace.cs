@@ -36,7 +36,7 @@ internal static class D2PeerHttpTrace
     internal const string SaleStageHeader = "X-Fmcg-D2-Sale-Stage";
     private sealed record SaleStage(string phase, double elapsedMs, DateTimeOffset utc,
         int? sqlNumber, int? sqlState, int? sqlSeverity);
-    private sealed class SaleObservation(long start)
+    private sealed class SaleObservation(long start, int capacity = 24)
     {
         internal readonly List<SaleStage> Stages = [];
         internal int? Spid;
@@ -49,7 +49,7 @@ internal static class D2PeerHttpTrace
                 Spid = db.ServerProcessId;
                 ClientConnectionId = db.ClientConnectionId;
             }
-            if (Stages.Count >= 24) { Truncated = true; return; }
+            if (Stages.Count >= capacity) { Truncated = true; return; }
             var sql = fault as SqlException;
             Stages.Add(new(phase, Stopwatch.GetElapsedTime(start).TotalMilliseconds,
                 DateTimeOffset.UtcNow, sql?.Number, sql?.State, sql?.Class));
@@ -66,6 +66,60 @@ internal static class D2PeerHttpTrace
             or "commit_enter" or "commit_returned" or "rollback_enter" or "rollback_returned"
             or "rollback_not_confirmed" or "fault" or "request_fault")) return;
         try { Sale.Value?.Mark(phase, db, fault); } catch { }
+    }
+
+    internal const string ConfirmStageHeader = "X-Fmcg-C2-Confirm-Stage";
+    private static readonly AsyncLocal<SaleObservation?> Confirm = new();
+
+    // Fixed labels and in-memory timestamps only. No query or sink I/O here.
+    internal static void MarkConfirmTransaction(string phase, SqlConnection? db = null, Exception? fault = null)
+    {
+        if (phase is not ("connection_open"
+            or "transaction_started"
+            or "rollback_not_confirmed"
+            or "fault"
+            or "request_fault"
+            or "draft_read_enter"
+            or "draft_read_returned"
+            or "trip_read_enter"
+            or "trip_read_returned"
+            or "selection_read_enter"
+            or "selection_read_returned"
+            or "selection_binding_enter"
+            or "selection_binding_returned"
+            or "lines_read_enter"
+            or "lines_read_returned"
+            or "clock_enter"
+            or "clock_returned"
+            or "policy_read_enter"
+            or "policy_read_returned"
+            or "order_batch_enter"
+            or "order_batch_returned"
+            or "source_enter"
+            or "source_returned"
+            or "confirmation_insert_enter"
+            or "confirmation_insert_returned"
+            or "source_line_enter"
+            or "source_line_returned"
+            or "line_batch_enter"
+            or "line_batch_returned"
+            or "role_enter"
+            or "role_returned"
+            or "command_lock_enter"
+            or "command_lock_returned"
+            or "command_lookup_enter"
+            or "command_lookup_returned"
+            or "command_insert_enter"
+            or "command_insert_returned"
+            or "apply_enter"
+            or "apply_returned"
+            or "complete_enter"
+            or "complete_returned"
+            or "commit_enter"
+            or "commit_returned"
+            or "rollback_enter"
+            or "rollback_returned")) return;
+        try { Confirm.Value?.Mark(phase, db, fault); } catch { }
     }
 
     private const string Sales = "/api/synthetic/app02d2/sales";
@@ -102,7 +156,7 @@ internal static class D2PeerHttpTrace
         return parts.Length == 2 && parts.All(p => p.Length != 0) ? "D2_LOOKUP" : null;
     }
 
-    internal static async Task Observe(HttpContext context, Func<Task> next, Action<string> write, bool saleWitness = false)
+    internal static async Task Observe(HttpContext context, Func<Task> next, Action<string> write, bool saleWitness = false, bool confirmWitness = false)
     {
         string? route = Route(context.Request.Method, context.Request.Path.Value);
         if (route is null || !context.Request.Headers.TryGetValue(Header, out var values) ||
@@ -123,16 +177,28 @@ internal static class D2PeerHttpTrace
         var sale = saleWitness && route == "D2_POST" && context.Request.Headers[SaleStageHeader].Count == 1
             && context.Request.Headers[SaleStageHeader].ToString() == "1" ? new SaleObservation(start) : null;
         Sale.Value = sale;
+        var priorConfirm = Confirm.Value;
+        var confirm = confirmWitness && route == "C2_CONFIRM" && context.Request.Headers[ConfirmStageHeader].Count == 1
+            && context.Request.Headers[ConfirmStageHeader].ToString() == "1" ? new SaleObservation(start, 96) : null;
+        Confirm.Value = confirm;
         Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "start",
             apiPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow });
         bool faulted = true;
         try { await next(); faulted = false; }
-        catch (Exception ex) { MarkSaleTransaction("request_fault", fault: ex); throw; }
+        catch (Exception ex) { MarkSaleTransaction("request_fault", fault: ex); MarkConfirmTransaction("request_fault", fault: ex); throw; }
         finally
         {
             Load.Value = prior;
             Sale.Value = priorSale;
-            if (sale is not null)
+            Confirm.Value = priorConfirm;
+            if (confirm is not null)
+                Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,
+                    utc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds,
+                    status = context.Response.StatusCode, responseStarted = context.Response.HasStarted,
+                    requestAborted = context.RequestAborted.IsCancellationRequested, faulted,
+                    confirmTransaction = new { spid = confirm.Spid, clientConnectionId = confirm.ClientConnectionId,
+                        truncated = confirm.Truncated, stages = confirm.Stages.ToArray() } });
+            else if (sale is not null)
                 Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,
                     utc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds,
                     status = context.Response.StatusCode, responseStarted = context.Response.HasStarted,
