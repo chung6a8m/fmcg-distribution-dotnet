@@ -31,16 +31,25 @@ def same_inventory(expected, actual, label):
     require(set(expected) == set(actual), f"{label}: incomplete/mismatched inventory")
 
 
+def sql_json_array(row, name):
+    # SQL Server nested JSON_QUERY(FOR JSON PATH) emits null for no rows.
+    # Require the field to exist and reject malformed non-array values.
+    value = row[name]
+    require(value is None or isinstance(value, list), f"{name}: expected SQL JSON array or null")
+    return [] if value is None else value
+
+
 def durable(row):
-    commands = row["commands"]
-    require(row["commandCount"] == len(commands) <= 1, "ambiguous command rows")
+    commands = sql_json_array(row, "commands")
+    count = row["commandCount"]
+    require(type(count) is int and count == len(commands) <= 1, "ambiguous command rows")
     if not commands:
         return "NO_COMMAND_OBSERVED"
     command = commands[0]
     if command["status"] == "APPLIED":
         return "DURABLE_APPLIED"
     if command["status"] == "REJECTED":
-        require(not command["sources"], "rejected command has sources")
+        require(not sql_json_array(command, "sources"), "rejected command has sources")
         return "DURABLE_REJECTED"
     return "NONTERMINAL_OBSERVED"
 
@@ -156,7 +165,7 @@ def inspect_scope(directory, scope, original, source, github_run, attempt):
                     ["DURABLE_APPLIED", "NO_COMMAND_OBSERVED"]),
                 f"{scope}: invalid race outcomes")
         winner = next(row for row in rows if durable(row) == "DURABLE_APPLIED")
-        effects = winner["commands"][0]["sources"]
+        effects = sql_json_array(winner["commands"][0], "sources")
         require(len(effects) == 1 and effects[0]["sales"] == 1
                 and effects[0]["outstandingAr"] == 80 and effects[0]["grantUses"] == 1
                 and effects[0]["grantConsumed"] == 80, f"{scope}: winner source mismatch")
