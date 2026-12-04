@@ -10,6 +10,8 @@ IDENTITY_STAGES = ["f232-identity-seed", "f232-identity-foreign-seed",
                    "f232-identity-cash", "f232-identity-negative"]
 RACE_STAGES = ["f232-race-seed", "f232-race-bank-inputs", "f232-race-opening",
                "f232-race-post", "f232-race-reconcile"]
+OLD_STAGES = ["f232-old-seed", "f232-old-ar", "f232-old-custody",
+              "f232-old-balances", "f232-new-sale", "f232-old-reconcile"]
 
 
 def require(condition, message):
@@ -84,7 +86,8 @@ def inspect_scope(directory, scope, original, source, github_run, attempt):
         provenance(stage, "F23209_STAGE_V1", True)
         require(stage["index"] == index, f"{scope}: missing phase marker")
         stages.append(stage["stage"])
-    required_stages = IDENTITY_STAGES if "D2-08" in scope else RACE_STAGES
+    required_stages = (IDENTITY_STAGES if "D2-08" in scope else
+                       OLD_STAGES if "D2-18" in scope else RACE_STAGES)
     require(len(stages) == case["stageCount"] and stages and stages[-1] == case["stage"],
             f"{scope}: invalid last stage")
     require(stages == required_stages[:len(stages)], f"{scope}: invalid phase order")
@@ -143,7 +146,8 @@ def inspect_scope(directory, scope, original, source, github_run, attempt):
     same_inventory(list(keyed), list(sql), f"{scope}: SQL commands")
     targets = {k: v for k, v in identities.items() if v["route"] == "D2_POST"
                and (v["casePhase"] == "f232-identity-negative"
-                    or v["casePhase"] in ("f232-race-arm-1", "f232-race-arm-2"))}
+                    or v["casePhase"] in ("f232-race-arm-1", "f232-race-arm-2",
+                                          "f232-old-ar", "f232-old-custody", "f232-new-sale"))}
     require(all(k in sql for k in targets), f"{scope}: D2 target identity absent")
     if "D2-08" in scope:
         require(all(v["label"] for v in targets.values()), f"{scope}: negative command label missing")
@@ -153,7 +157,7 @@ def inspect_scope(directory, scope, original, source, github_run, attempt):
             require(all(ends[k]["outcome"] == "RESPONSE_PARSED"
                         and durable(sql[k]) in ("DURABLE_REJECTED", "NO_COMMAND_OBSERVED")
                         for k in targets), f"{scope}: negative command outcome mismatch")
-    elif case["caseOutcome"] == "PASS":
+    elif "D2-12" in scope and case["caseOutcome"] == "PASS":
         require({v["casePhase"] for v in targets.values()} == {"f232-race-arm-1", "f232-race-arm-2"}
                 and len(targets) == 2, f"{scope}: missing distinct race arms")
         require(len({v["pendingBankRef"] for v in targets.values()}) == 2
@@ -172,6 +176,41 @@ def inspect_scope(directory, scope, original, source, github_run, attempt):
         require(all(row["tripCreditRemaining"] == 20 and row["pendingWitnessCount"] == 1 for row in rows)
                 and sorted(row["pendingWitnessUses"] for row in rows) == [0, 1],
                 f"{scope}: credit/witness reconciliation mismatch")
+
+    if "D2-18" in scope:
+        target_phases = ("f232-old-ar", "f232-old-custody", "f232-new-sale")
+        phase_inventory = [v["casePhase"] for v in targets.values()]
+        require(len(phase_inventory) == len(set(phase_inventory)) and
+                set(phase_inventory) <= set(target_phases), f"{scope}: invalid D2-18 commands")
+        if case["caseOutcome"] == "PASS":
+            require(set(phase_inventory) == set(target_phases), f"{scope}: incomplete D2-18 commands")
+            expected = {"f232-old-ar": (70, 0, 1, 70),
+                        "f232-old-custody": (0, 15, 0, 0),
+                        "f232-new-sale": (40, 60, 1, 40)}
+            sources, trips, keys = set(), set(), set()
+            for key, identity in targets.items():
+                row = sql[key]
+                require(ends[key]["outcome"] == "RESPONSE_PARSED" and ends[key]["status"] == 200
+                        and durable(row) == "DURABLE_APPLIED", f"{scope}: sale outcome mismatch")
+                effects = sql_json_array(row["commands"][0], "sources")
+                require(len(effects) == 1, f"{scope}: sale source cardinality")
+                effect = effects[0]
+                require(effect["sales"] == effect["stockIssues"] == 1
+                        and (effect["outstandingAr"], effect["cashReceived"],
+                             effect["grantUses"], effect["grantConsumed"]) == expected[identity["casePhase"]],
+                        f"{scope}: source effects mismatch")
+                require(row["tripCreditRemaining"] == 60 and
+                        effect["sourceTripId"].lower() == row["tripId"].lower(),
+                        f"{scope}: source trip or credit mismatch")
+                if identity["casePhase"] == "f232-old-ar":
+                    require(row["pendingBankRef"] and row["pendingWitnessCount"] == row["pendingWitnessUses"] == 1,
+                            f"{scope}: old AR witness mismatch")
+                else:
+                    require(row["pendingBankRef"] is None, f"{scope}: unexpected bank witness")
+                sources.add(effect["sourceId"])
+                trips.add(row["tripId"].lower())
+                keys.add((identity["producer"], identity["commandId"]))
+            require(len(sources) == len(keys) == 3 and len(trips) == 1, f"{scope}: source/command identity")
 
     startup = load(directory / f"d2-peer-{scope}-startup.json")
     provenance(startup, "D2_PEER_STARTUP_V1")
