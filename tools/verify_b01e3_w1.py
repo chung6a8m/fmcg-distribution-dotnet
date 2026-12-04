@@ -63,7 +63,9 @@ def validate(report, source, workflow_sha, run_id, attempt):
     uid(report["runId"])
     subjects = report["subjects"]
     assert len(subjects) == 2 and {x["tenant"] for x in subjects} == TENANTS
-    assert len({x["actor"] for x in subjects}) == 2
+    # Same actor name across two physically isolated tenants is allowed.
+    # The namespace is (TenantId, ActorId), never ActorId alone.
+    assert all(isinstance(x["actor"], str) and x["actor"].strip() for x in subjects)
     browsers = report["browsers"]
     assert len(browsers) == 4
     assert Counter((b["tenant"], b["phase"]) for b in browsers) == Counter(
