@@ -65,6 +65,9 @@ internal static class App02c1Dev
         bool d2 = increment == "App02D2";
         bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C3" or "App02C4") && D2PeerWitness.Enabled;
         bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
+        var extendedD2 = d2 && sharedHttpWitness && D2PeerWitness.F232Enabled
+            ? new D2ExtendedRelay(root, sourceHead, run) : null;
+        Action<string>? traceRelay = extendedD2 is null ? null : extendedD2.Capture;
         bool d1 = d3 || d2 || increment == "App02D1";
         if (d1 && mode != "Verify") throw new ArgumentException("D.1 requires Verify mode.");
         bool c5 = returnLane || pricing || fefo || d1 || c6 || increment == "App02C5";
@@ -316,7 +319,7 @@ internal static class App02c1Dev
                 apiStart.Environment["App02D4__Nonce"] = run.Id;
                 apiStart.Environment["App02D4__PartnerKey"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             }
-            api = Start(apiStart, childJob);
+            api = Start(apiStart, childJob, traceRelay);
 
             using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) };
             await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
@@ -336,7 +339,7 @@ internal static class App02c1Dev
             if (traceProxy) viteStart.Environment["FMCG_APP03_RESUME_PROXY"] = "1";
             viteStart.Environment.Remove("FMCG_DEV_HTTP_PROXY");
             if (sharedHttpWitness) viteStart.Environment["FMCG_DEV_HTTP_PROXY"] = "1";
-            viteProcess = Start(viteStart, childJob);
+            viteProcess = Start(viteStart, childJob, traceRelay);
             await WaitFor(viteProcess, client, webUrl + "/sales/customers", lifetime.Token);
 
             // Preserve the merged APP-03 resume/catalog path and its original session assertions.
@@ -666,7 +669,7 @@ internal static class App02c1Dev
                     apiStart.Environment["App02C3__Enabled"] = profile == "legacy" ? "false" : "true";
                     if (profile == "legacy") apiStart.Environment.Remove("App02C6__ClockFile");
                     else apiStart.Environment["App02C6__ClockFile"] = d1Run!.ClockPath;
-                    api = Start(apiStart);
+                    api = Start(apiStart, null, traceRelay);
                     await WaitFor(api, client, apiUrl + "/health/live", lifetime.Token);
                 }
                 // Initialization sends real B Load commands before browser cases.
@@ -817,6 +820,7 @@ internal static class App02c1Dev
             await Cleanup(() => Stop(browser));
             await Cleanup(() => Stop(viteProcess));
             await Cleanup(() => Stop(api));
+            if (extendedD2 is not null) await Cleanup(extendedD2.Export);
             if (clipboardCredential is not null) await Cleanup(() => CopyCredential(clipboardCredential, clear: true));
             if (persistent is null)
                 foreach (string tenant in DemoRun.Tenants)
@@ -969,7 +973,7 @@ internal static class App02c1Dev
 
     private static Process Start(ProcessStartInfo start) => Start(start, null);
 
-    private static Process Start(ProcessStartInfo start, App03ChildJob? job)
+    private static Process Start(ProcessStartInfo start, App03ChildJob? job, Action<string>? traceRelay = null)
     {
         var process = Process.Start(start) ?? throw new InvalidOperationException("C.1 DEV process did not start.");
         try { job?.Attach(process); }
@@ -979,7 +983,12 @@ internal static class App02c1Dev
                 if (!process.HasExited) process.Kill(entireProcessTree: true);
             throw;
         }
-        process.OutputDataReceived += (_, line) => { if (line.Data is not null) Console.WriteLine(line.Data); };
+        process.OutputDataReceived += (_, line) =>
+        {
+            if (line.Data is null) return;
+            traceRelay?.Invoke(line.Data);
+            Console.WriteLine(line.Data);
+        };
         process.ErrorDataReceived += (_, line) => { if (line.Data is not null) Console.Error.WriteLine(line.Data); };
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
