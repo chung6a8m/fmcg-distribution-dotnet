@@ -20,6 +20,7 @@
     <Compile Include="../../src/FmcgDms.Demo/DevSqlObserverProtocol.cs" Link="DevSqlObserverProtocol.cs" />
     <Compile Include="../../src/FmcgDms.Demo/DevSqlObserverEnvironment.cs" Link="DevSqlObserverEnvironment.cs" />
     <Compile Include="../../src/FmcgDms.Demo/D2SetupLoadReconciliation.cs" Link="D2SetupLoadReconciliation.cs" />
+    <Compile Include="../../src/FmcgDms.Demo/OwnerPreparationFinalization.cs" Link="OwnerPreparationFinalization.cs" />
     <None Include="../../business/reference-data/expected-results/golden-oracles.json" Link="golden-oracles.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../business/reference-data/expected-results/additional-oracles.json" Link="additional-oracles.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures/app02a4-expected.json" Link="app02a4-expected.json" CopyToOutputDirectory="PreserveNewest" />
