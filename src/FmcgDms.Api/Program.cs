@@ -109,7 +109,11 @@ if (app03Workspace)
         throw new InvalidOperationException("APP-03 workspace requires the supported DEV profile and its run clock.");
     App03WorkspaceRoutes.Map(app, workspaceClock, app03Field, app03Settlement, tenantCatalog.UsesApp03Finance);
     if (tenantCatalog.UsesApp05CloseReadiness) App05CloseReadiness.Map(app);
-    if (tenantCatalog.UsesOwnerB01Warehouse) B01OwnerWarehouseRoutes.Map(app);
+    if (tenantCatalog.UsesOwnerB01Warehouse)
+    {
+        B01OwnerWarehouseRoutes.Map(app);
+        B01OrdinaryAddressRoutes.Map(app);
+    }
 }
 
 if ((app.Environment.IsDevelopment() || app.Environment.IsEnvironment("IntegrationTest"))

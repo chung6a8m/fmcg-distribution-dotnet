@@ -75,6 +75,7 @@ internal static class App03WorkspaceRoutes
                 CommercialB = connections.UsesB01CCommercial,
                 FieldB = field,
                 OwnerBLotWarehouse = connections.UsesOwnerB01Warehouse && orders?.Warehouse == true,
+                OwnerBAddressBinding = connections.UsesOwnerB01Warehouse && orders?.Sales == true,
                 HandoffRoles = handoff?.Roles ?? [],
                 AdvanceRole = advance?.Role,
                 GiftRole = gifts?.Role,
