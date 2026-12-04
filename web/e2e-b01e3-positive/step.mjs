@@ -33,6 +33,19 @@ try{
   page.on('request',request=>{if(matches(request)) record.transport.requests++})
   page.on('response',response=>{if(matches(response.request()))record.transport.responses.push(response.status())})
   page.on('requestfailed',request=>{if(matches(request))record.transport.failedRequests++})
+  // Only fixed read-dependency names/statuses; no headers or response bodies.
+  const aStages=['day2-open-a','day2-load-a','day2-deliver-a']
+  const aDelivery=stage==='day2-deliver-a'
+  const aBase='/api/synthetic/app02c'+(aDelivery?'4':'3')
+  const aTrip=aBase+'/trips/'+input.tripId
+  const readPaths=aStages.includes(stage)?['/api/synthetic/app02c2/session',aBase+'/trips',
+    ...(aDelivery?[aTrip+'/lines',aTrip+'/ar',aTrip+'/cases']:[aTrip+'/rights'])]:[]
+  record.readDependencies=[]
+  page.on('response',response=>{
+    const route=new URL(response.url()).pathname
+    if(response.request().method()==='GET' && readPaths.includes(route))
+      record.readDependencies.push({route,status:response.status()})
+  })
   page.setDefaultTimeout(12000)
   const health=await context.request.get('/health/live')
   const host=await health.json()
@@ -51,6 +64,38 @@ try{
     await click('Kết nối')
     await page.getByRole('navigation',{name:'Công việc DEV'}).waitFor()
     await page.getByText(step.tenant+' · '+claims.actor_id,{exact:true}).waitFor()
+  }
+  const connectA=async()=>{
+    // Observe the actual product workspace reads, not a request-context
+    // probe or a simulated identity. Start watching before navigation.
+    const replies=await Promise.all([
+      ...readPaths.map(route=>page.waitForResponse(response=>new URL(response.url()).pathname===route &&
+        response.request().method()==='GET',{timeout:12000})),
+      goto('/work/'+(aDelivery?'delivery':'load')+'?trip='+input.tripId)
+    ])
+    const responses=replies.slice(0,readPaths.length)
+    for(let i=0;i<responses.length;i++) assert.equal(responses[i].status(),200,readPaths[i])
+    const [identity,trips,rows]=await Promise.all(responses.slice(0,3).map(response=>response.json()))
+    assert.equal(identity.tenantId,step.tenant)
+    assert.equal(identity.actorId,claims.actor_id)
+    assert.equal(identity.sessionId,step.nonce)
+    assert.equal(identity[aDelivery?'sales':'warehouse'],true)
+    assert.ok(trips.some(trip=>trip.id===input.tripId),'requested trip is assigned')
+    assert.equal(await label(aDelivery?'Chuyến giao':'Chuyến').inputValue(),input.tripId)
+    const rowId=aDelivery?input.manifestLineId:(input.rightId??input.lines[0].rightId)
+    assert.equal(rows.length,1,'single source-bound successor row')
+    assert.equal(rows[0].id,rowId)
+    if(aDelivery){
+      assert.equal(Number(rows[0].available),3)
+      assert.equal(rows[0].shipToVersion,input.shipToVersion)
+    }else{
+      assert.equal(Number(rows[0].warehouseHeld),3)
+      assert.equal(rows[0].vehicleOpeningRequired===true,stage==='day2-open-a')
+    }
+    record.workspaceAdmission={tenantId:identity.tenantId,actorId:identity.actorId,sessionId:identity.sessionId,
+      tripId:input.tripId,rowId,role:aDelivery?'sales':'warehouse',
+      ...(aDelivery?{available:Number(rows[0].available),shipToVersion:rows[0].shipToVersion}:
+        {warehouseHeld:Number(rows[0].warehouseHeld),vehicleOpeningRequired:rows[0].vehicleOpeningRequired===true})}
   }
   const observed=async(action,method='POST')=>{
     const [response]=await Promise.all([
@@ -200,7 +245,7 @@ try{
       assert.equal(record.response.request.originalRightId,input.originalRightId)
     }
   }else if(stage==='day2-open-a'||stage==='day2-load-a'){
-    await goto('/work/load?trip='+input.tripId)
+    await connectA()
     if(stage==='day2-open-a'){
       await check('Xác nhận xe không có tồn đầu SKU này')
       await observed(()=>click('Chuẩn bị tồn xe 0/0'))
@@ -210,7 +255,7 @@ try{
       assert.equal(record.request.lines[0].rightId,input.lines[0].rightId)
     }
   }else if(stage==='day2-deliver-a'){
-    await goto('/work/delivery?trip='+input.tripId)
+    await connectA()
     await fill('Số lượng đã giao dòng 1',input.quantity)
     await observed(()=>click('Xác nhận đã giao'))
   }else if(stage==='owner-report'||stage==='browser-restart-owner'){

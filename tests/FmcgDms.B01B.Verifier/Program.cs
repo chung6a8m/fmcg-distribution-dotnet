@@ -149,6 +149,10 @@ if (b01e)
     App05CloseReadiness.Map(app);
     B01E3WitnessRoutes.Map(app);
     App02c4Routes.Map(app); // Existing C4 authority; isolated B01E verifier only.
+    // LoadWorkspace and DeliveryWorkspace use the real C2 session on
+    // connect. Register only the authenticated read, not C2 write routes.
+    App02c2Routes.MapSession(app.MapGroup("/api/synthetic/app02c2").RequireAuthorization(),
+        visits: true, app03A1: true);
     app.Services.GetRequiredService<App02d4Runtime>().Map(app);
 }
 // Reuse the exact existing D1 grant/load lookup, C3 readiness, legacy

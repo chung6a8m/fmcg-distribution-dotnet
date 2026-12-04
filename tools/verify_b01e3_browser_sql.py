@@ -50,6 +50,7 @@ def main():
                     b["nonce"] == r["fixtureNonce"] and b["tenant"] == r["tenant"] and
                     (b["sourceHeadSha"], b["workflowSha"], b["runId"], b["attempt"]) == (args.source, checkout, run, attempt) and
                     b["httpStatus"] == 200 and b["response"] == o[name], "UI/SQL observation binding: " + name)
+            require(b["transport"] == {"requests": 1, "responses": [200], "failedRequests": 0}, "one original browser exchange: " + name)
             require(b["apiPid"] == (day2_pid if name.startswith("day2-") or name == "browser-restart-owner" else day1_pid), "same process per business day")
             require(b["origin"].startswith("http://127.0.0.1:") and b["ui"].startswith("/"), "isolated browser origin")
             if name in {"witness-bind", "witness-propose", "witness-verify"}:
@@ -69,7 +70,32 @@ def main():
                 steps["return"]["actor"] == "b01b-warehouse" and steps["close"]["actor"] == "b01e1-ops" and
                 steps["owner-report"]["actor"] == "b01e1-owner", "role chain")
         if r["mixed"]:
-            require(steps["day2-deliver-a"]["response"]["sourceId"] == o["day2-identity"]["nextSource"], "successor browser delivery")
+            ids = o["day2-identity"]
+            for name in ("day2-open-a", "day2-load-a", "day2-deliver-a"):
+                b = steps[name]
+                delivery = name == "day2-deliver-a"
+                role = "sales" if delivery else "warehouse"
+                actor = "b01b-" + role
+                prefix = "/api/synthetic/app02c" + ("4" if delivery else "3")
+                trip = prefix + "/trips/" + ids["nextTrip"]
+                expected = {"/api/synthetic/app02c2/session", prefix + "/trips"}
+                expected.update({trip + "/lines", trip + "/ar", trip + "/cases"} if delivery else {trip + "/rights"})
+                reads = b["readDependencies"]
+                require({x["route"] for x in reads} == expected and all(x["status"] == 200 for x in reads),
+                        "actual workspace dependency reads: " + name)
+                admission = b["workspaceAdmission"]
+                require(admission["tenantId"] == r["tenant"] and admission["actorId"] == b["actor"] == actor and
+                        admission["sessionId"] == r["fixtureNonce"] and admission["role"] == role and
+                        admission["tripId"] == ids["nextTrip"] and
+                        admission["rowId"] == ids["nextManifest" if delivery else "nextRight"],
+                        "successor workspace identity: " + name)
+                if delivery:
+                    require(admission["available"] == 3 and admission["shipToVersion"] == b["request"]["shipToVersion"],
+                            "successor delivery readiness")
+                else:
+                    require(admission["warehouseHeld"] == 3 and
+                            admission["vehicleOpeningRequired"] == (name == "day2-open-a"), "successor opening readiness")
+            require(steps["day2-deliver-a"]["response"]["sourceId"] == ids["nextSource"], "successor browser delivery")
     print("B01E.3: 4/4 isolated positive browser role journeys and exact SQL oracle verified; ordinary Owner lot-write remains disabled.")
 
 if __name__ == "__main__":
