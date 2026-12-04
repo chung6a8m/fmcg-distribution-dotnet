@@ -85,9 +85,8 @@ export function OwnerBLotWarehouse({ token, identity, offline }: { token: string
   }
   useEffect(() => {
     let active = true
-    if (offline) { setCatalog(null); setRights([]); setPrecheck(null); return }
-    if (inFlight.current) return
-    inFlight.current = true; setBusy(true)
+    if (offline) { setCatalog(null); setRights([]); setPrecheck(null); setBusy(false); return }
+    setBusy(true)
     void (async () => {
       try {
         const c = await read<Catalog>(token, '/catalog')
@@ -97,7 +96,7 @@ export function OwnerBLotWarehouse({ token, identity, offline }: { token: string
         const next = trip ? await read<Right[]>(token, '/trips/' + trip + '/rights') : []
         if (active) { setCatalog(c); setTripId(trip); setRights(next) }
       } catch { if (active) setNotice('Không tải được phạm vi kho hiện hành.') }
-      finally { inFlight.current = false; if (active) setBusy(false) }
+      finally { if (active) setBusy(false) }
     })()
     return () => { active = false }
     // identity is the shell's validated stable key. Do not re-send a command.
