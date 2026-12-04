@@ -169,4 +169,54 @@ public sealed class D2PeerHttpTraceTests
         }
     }
 
+    [Theory]
+    [InlineData(true, true, true, false)]
+    [InlineData(true, true, true, true)]
+    [InlineData(false, true, true, false)]
+    [InlineData(true, false, true, true)]
+    [InlineData(true, true, false, false)]
+    public async Task Confirm_stage_witness_requires_opt_in_route_and_header(bool enabled, bool marked, bool confirmRoute, bool fault)
+    {
+        var ctx = new DefaultHttpContext();
+        ctx.Request.Method = "POST";
+        ctx.Request.Path = confirmRoute ? "/api/synthetic/app02c2/confirm" : "/api/synthetic/app02d2/sales";
+        ctx.Request.Headers[D2PeerHttpTrace.Header] = Guid.NewGuid().ToString("N");
+        if (marked) ctx.Request.Headers[D2PeerHttpTrace.ConfirmStageHeader] = "1";
+        ctx.Request.Headers.Authorization = "Bearer private-token";
+        var rows = new List<string>();
+        var original = new InvalidOperationException("private-exception");
+        async Task Next()
+        {
+            D2PeerHttpTrace.MarkConfirmTransaction("transaction_started");
+            await Task.Yield();
+            D2PeerHttpTrace.MarkConfirmTransaction("order_batch_enter");
+            D2PeerHttpTrace.MarkConfirmTransaction("private-stage");
+            if (fault)
+            {
+                D2PeerHttpTrace.MarkConfirmTransaction("fault", fault: original);
+                D2PeerHttpTrace.MarkConfirmTransaction("rollback_enter");
+                D2PeerHttpTrace.MarkConfirmTransaction("rollback_returned");
+                throw original;
+            }
+            D2PeerHttpTrace.MarkConfirmTransaction("order_batch_returned");
+            D2PeerHttpTrace.MarkConfirmTransaction("commit_enter");
+            D2PeerHttpTrace.MarkConfirmTransaction("commit_returned");
+        }
+        Task Run() => D2PeerHttpTrace.Observe(ctx, Next, rows.Add, confirmWitness: enabled);
+        if (fault) Assert.Same(original, await Assert.ThrowsAsync<InvalidOperationException>(Run));
+        else await Run();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.DoesNotContain("private-", row));
+        using var terminal = JsonDocument.Parse(rows[1]["D2_PEER_HTTP ".Length..]);
+        Assert.Equal(enabled && marked && confirmRoute, terminal.RootElement.TryGetProperty("confirmTransaction", out var tx));
+        if (enabled && marked && confirmRoute)
+        {
+            string[] expected = fault
+                ? ["transaction_started", "order_batch_enter", "fault", "rollback_enter", "rollback_returned", "request_fault"]
+                : ["transaction_started", "order_batch_enter", "order_batch_returned", "commit_enter", "commit_returned"];
+            Assert.Equal(expected, tx.GetProperty("stages").EnumerateArray().Select(x => x.GetProperty("phase").GetString()).ToArray());
+            Assert.False(tx.GetProperty("truncated").GetBoolean());
+        }
+    }
+
 }
