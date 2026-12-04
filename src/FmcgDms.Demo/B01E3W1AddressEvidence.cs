@@ -29,7 +29,8 @@ internal static class B01E3W1AddressEvidence
     private sealed record SqlFact(string Tenant, string Phase, Guid Trip, Guid Customer, Guid Selection,
         Guid Command, Guid Snapshot, string Actor, string Recipient, string Address,
         int BindingCount, int SnapshotCount, int CommandCount, int Sales, int CashWitnesses,
-        int Receivables, int CashReceipts, int CrossTenantCount, bool HashMatches);
+        int Receivables, int CashReceipts, int CrossTenantCount, bool HashMatches,
+        string RequestHashBase64);
 
     internal static async Task Run(string root, string source)
     {
@@ -321,7 +322,8 @@ internal static class B01E3W1AddressEvidence
             return new(subject.Tenant, phase, subject.Trip, subject.Customer, subject.Selection,
                 receipt.CommandId, row.Snapshot, row.Actor, row.Recipient, row.Address,
                 counts.Bindings, counts.Snapshots, counts.Commands, counts.Sales,
-                counts.Cash, counts.Receivables, counts.CashReceipts, counts.Peer, hashMatch);
+                counts.Cash, counts.Receivables, counts.CashReceipts, counts.Peer, hashMatch,
+                Convert.ToBase64String(row.RequestHash));
         }
     }
     private static string Sales(App03DevHost h, string tenant) =>
