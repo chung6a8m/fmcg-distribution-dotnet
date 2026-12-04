@@ -19,6 +19,7 @@ export function resumeIdentity(req) {
   const route = req.method === 'POST' ? posts.get(path)
     : req.method === 'GET' && path === '/api/synthetic/app02c1/session' ? 'C1_SESSION'
     : req.method === 'GET' && path === '/api/synthetic/app02c2/session' ? 'C2_SESSION'
+    : req.method === 'GET' && path === '/api/synthetic/app02d2/trips' ? 'D2_TRIPS'
     : req.method === 'GET' && path === '/api/synthetic/app02c4/trips' ? 'C4_TRIPS'
     : req.method === 'GET' && c4 ? 'C4_' + c4[1].toUpperCase()
     : req.method === 'GET' && /^\/api\/synthetic\/app02d2\/sales\/[^/]+\/[^/]+$/.test(path ?? '') ? 'D2_LOOKUP' : null

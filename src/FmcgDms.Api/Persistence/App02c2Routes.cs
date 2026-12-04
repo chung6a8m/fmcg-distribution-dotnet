@@ -14,8 +14,7 @@ internal static class App02c2Routes
         });
         routes.MapGet("/catalog", async (ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
             Results.Ok(await service.CatalogC2(user, ct)));
-        routes.MapGet("/session", async (ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
-            Results.Ok((await service.IdentityC2(user, ct)) with { Visits = visits, Profile = app03A1 ? App03A1Profile.Name : null }));
+        MapSession(routes, visits, app03A1);
         routes.MapGet("/orders", async (ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
             Results.Ok(await service.OrdersC2(user, ct)));
         routes.MapGet("/commands/{id:guid}", async (Guid id, ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
@@ -26,6 +25,20 @@ internal static class App02c2Routes
             Response(await service.ConfirmC2(user, input, ct))).RequireAuthorization("SyntheticSales");
         routes.MapPost("/reserve", async (C2ReserveInput input, ClaimsPrincipal user, App01a2CommandService service, CancellationToken ct) =>
             Response(await service.ReserveC2(user, input, ct))).RequireAuthorization("SyntheticWarehouse");
+    }
+
+    // Shared read-only identity route for the normal C2 workspace and the
+    // isolated B01E browser verifier. IdentityC2 still checks the live role,
+    // tenant and SQL scratch session; this is not a grant of write authority.
+    internal static void MapSession(RouteGroupBuilder routes, bool visits, bool app03A1)
+    {
+        routes.MapGet("/session", async (HttpContext context, ClaimsPrincipal user,
+            App01a2CommandService service, CancellationToken ct) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Ok((await service.IdentityC2(user, ct)) with
+                { Visits = visits, Profile = app03A1 ? App03A1Profile.Name : null });
+        });
     }
 
     internal static IResult Response(BusinessCommandOutcome outcome) => outcome.Status switch

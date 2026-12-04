@@ -139,6 +139,8 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
     {
         browser.Environment["APP02D2_CHECKPOINTS"] = Checkpoints;
         browser.Environment["APP02D2_BROWSER_FIXTURE"] = Path.Combine(evidence, "browser-fixture.json");
+        browser.Environment.Remove("FMCG_F23209_CONNECT_SOURCE");
+        if (D2PeerWitness.F232Enabled) browser.Environment["FMCG_F23209_CONNECT_SOURCE"] = source.Split('+')[0];
         foreach (string tenant in DemoRun.Tenants)
             browser.Environment["APP02D2_SALES_TOKEN_" + Slot(tenant)] = d1.Credential(tenant, "sales");
     }
@@ -186,13 +188,14 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
         new(Actor(s.Tenant), Key(), Key(), s.Trip, s.Customer, s.ShipTo, s.Selection, s.Outlet, s.B20, s.Sku, qty, cash, witness);
     private static string Lookup(D2Request r) => $"{Sales}/{r.ProducerId}/{r.CommandId}?tripId={r.TripId}";
 
-    private async Task<Reply> Send(string tenant, HttpMethod method, string path, object? data = null, string role = "sales")
+    private async Task<Reply> Send(string tenant, HttpMethod method, string path, object? data = null, string role = "sales",
+        string? diagnosticPhase = null, string? diagnosticLabel = null)
     {
         using var request = new HttpRequestMessage(method, url + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", d1.D2Credential(tenant, role));
         if (data is not null) request.Content = JsonContent.Create(data, options: Json);
         var diagnostic = peerWitness;
-        var ticket = diagnostic?.Begin(tenant, request, client.Timeout);
+        var ticket = diagnostic?.Begin(tenant, request, client.Timeout, data, role, diagnosticPhase, diagnosticLabel);
         int? diagnosticStatus = null;
         Exception? diagnosticFailure = null;
         try
@@ -242,6 +245,7 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
             {
                 "D2-07" or "D2-13" or "D2-14" or "D2-15" => id + "-" + scope,
                 "D2-16" => scope,
+                "D2-08" or "D2-12" or "D2-18" when D2PeerWitness.F232Enabled => id + "-" + scope,
                 _ => null
             };
             {
@@ -249,8 +253,14 @@ internal sealed partial class App02d2Dev(string root, DemoRun run, string source
                     await D2PeerWitness.TryStart(root, source, run, "app02d2", diagnosticScope, witnessPids, ct);
                 peerWitness = diagnostic;
                 d1.D2PeerDiagnostic = diagnostic;
+                Exception? primary = null;
                 try { await test(); }
-                finally { peerWitness = null; d1.D2PeerDiagnostic = null; }
+                catch (Exception ex) { primary = ex; throw; }
+                finally
+                {
+                    try { if (diagnostic is not null) await diagnostic.F232Finish(run, primary); }
+                    finally { peerWitness = null; d1.D2PeerDiagnostic = null; }
+                }
             }
             results.Add(new(id, scope, "PASS", comparisons.ToArray(), null));
         }

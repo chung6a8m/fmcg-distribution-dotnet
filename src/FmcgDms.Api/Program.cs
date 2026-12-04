@@ -8,6 +8,9 @@ using FmcgDms.Api.Persistence;
 using FmcgDms.Api.Tenancy;
 
 var builder = WebApplication.CreateBuilder(args);
+// The isolated verifier has a separate executable and fixed nonce-owned configuration.
+// Owner/ordinary API configuration cannot opt into that verifier's write authority.
+B01VerifierAdmission.RequireOrdinaryHost(builder.Configuration);
 SyntheticAuth.Configure(builder);
 builder.Services.AddSingleton<TenantConnections>();
 builder.Services.AddSingleton<App02d4Runtime>();
@@ -74,7 +77,10 @@ if (!app03A1 && app.Environment.IsEnvironment("IntegrationTest")
     && app.Configuration.GetValue<bool>("App02D2:PeerWitness")
     && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
     && Environment.GetEnvironmentVariable("RUNNER_OS") == "Windows")
-    app.Use(next => context => D2PeerHttpTrace.Observe(context, () => next(context), Console.WriteLine));
+    app.Use(next => context => D2PeerHttpTrace.Observe(context, () => next(context), Console.WriteLine,
+        app02d2 && Environment.GetEnvironmentVariable("FMCG_F23209_WITNESS") == "1",
+        app02d1 && app.Configuration.GetValue<bool>("App02D2:ConfirmWitness")
+        && Environment.GetEnvironmentVariable("FMCG_F23209C_WITNESS") == "1"));
 
 // Do not reveal misrouted tenant connection information or allow a fallback DB.
 app.Use(async (context, next) =>

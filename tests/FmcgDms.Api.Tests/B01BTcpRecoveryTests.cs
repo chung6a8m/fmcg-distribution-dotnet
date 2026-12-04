@@ -517,7 +517,7 @@ public sealed partial class B01BCommandJourneyTests
     private static async Task<App01e4ApiProcess> StartB01BProcess(SqlScratchFixture scratch, string key, CancellationToken ct,
         bool b01d = false, bool browser = false, bool b01e = false)
     {
-        if (b01e && (!b01d || browser)) throw new ArgumentException("B01E requires explicit isolated HTTP mode.");
+        if (b01e && !b01d) throw new ArgumentException("B01E requires explicit isolated verifier mode.");
         string? root = AppContext.BaseDirectory;
         while (root is not null && !File.Exists(Path.Combine(root, "FmcgDms.slnx")))
             root = Directory.GetParent(root)?.FullName;

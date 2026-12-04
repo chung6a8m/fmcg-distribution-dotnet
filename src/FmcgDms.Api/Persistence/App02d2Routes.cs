@@ -35,7 +35,7 @@ internal sealed record D2SalePreview(decimal Payable, decimal CashReceived, deci
 
 internal static class App02d2Routes
 {
-    internal static void Map(WebApplication app)
+    internal static void Map(WebApplication app, bool isolatedVerifier = false)
     {
         var group = app.MapGroup("/api/synthetic/app02d2").RequireAuthorization("SyntheticSales");
         group.AddEndpointFilter(async (context, next) =>
@@ -61,7 +61,7 @@ internal static class App02d2Routes
         });
         // Explicit test-only lane. Persistent DEV and production hosts do not
         // map these endpoints. The service repeats profile/ownership checks.
-        if (app.Environment.IsEnvironment("IntegrationTest")
+        if (isolatedVerifier && app.Environment.IsEnvironment("IntegrationTest")
             && app.Configuration.GetValue<bool>("App03:B01BVerifier")
             && app.Configuration.GetValue<bool>("App03:B01DVerifier"))
         {

@@ -2039,7 +2039,7 @@ internal static class App03DevSessionEvidence
     private static Task StopUsingScript(string script, string runId, CancellationToken ct) =>
         RunScript(script, runId, ct, "Stop");
 
-    private static async Task RunScript(string script, string runId, CancellationToken ct, string action, params string[] arguments)
+    internal static async Task RunScript(string script, string runId, CancellationToken ct, string action, params string[] arguments)
     {
         var start = new ProcessStartInfo("pwsh")
         {

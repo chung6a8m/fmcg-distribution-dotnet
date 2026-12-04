@@ -9,7 +9,7 @@ namespace FmcgDms.Demo;
 // One managed child per tenant. A child cannot open a database until its parent
 // attaches the kill-on-close job and sends the start handshake. No arbitrary
 // server, database, query, destination or secrets are accepted by the child.
-internal sealed class DevSqlObserver : IAsyncDisposable
+internal sealed partial class DevSqlObserver : IAsyncDisposable
 {
     private const string Marker = "DEV_SQL_OBSERVER_V1 ";
     private static readonly ConcurrentDictionary<string, byte> UnsafeRuns = new(StringComparer.Ordinal);
@@ -107,12 +107,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             foreach (string arg in new[] { typeof(DevSqlObserver).Assembly.Location, "DevSqlObserver",
                 root, source, runId, profile, scope, tenant })
                 info.ArgumentList.Add(arg);
-            info.Environment.Clear();
-            foreach (string name in new[] { "SystemRoot", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "DOTNET_ROOT" })
-                if (Environment.GetEnvironmentVariable(name) is string value) info.Environment[name] = value;
-            info.Environment["GITHUB_ACTIONS"] = "true";
-            info.Environment["RUNNER_OS"] = "Windows";
-            info.Environment["FMCG_DEV_SQL_CHILD"] = "1";
+            DevSqlObserverEnvironment.Configure(info, Environment.GetEnvironmentVariable,
+                OperatingSystem.IsWindows(), profile, scope);
             job = new App03ChildJob();
             process = Process.Start(info) ?? throw new InvalidOperationException();
             pid = process.Id;
@@ -306,6 +302,9 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         var ct = deadline.Token;
         var run = new DemoRun(runId);
         var names = Names(profile, scope, tenant);
+        string observationMode = DevSqlObserverEnvironment.ObservationMode(Environment.GetEnvironmentVariable,
+            OperatingSystem.IsWindows(), profile, scope);
+        bool confirmPlanWitness = observationMode == DevSqlObserverEnvironment.ConfirmMode;
         StreamWriter? writer = null;
         string phase = "file", reason = "unavailable", finalSampleStatus = "notAttempted";
         long stamp = Stopwatch.GetTimestamp();
@@ -326,7 +325,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         {
             writer = new StreamWriter(File.Open(Path.Combine(directory, names.Sample), FileMode.CreateNew, FileAccess.Write, FileShare.Read));
             Row(new { @event = "start", schema = "DEV_SQL_OBSERVER_V1", source, runId, profile, scope, tenant,
-                pid = Environment.ProcessId, observerPid = Environment.ProcessId, handshakeUtc, utc = DateTimeOffset.UtcNow, observerMs = 0 });
+                pid = Environment.ProcessId, observerPid = Environment.ProcessId, handshakeUtc, observationMode,
+                utc = DateTimeOffset.UtcNow, observerMs = 0 });
             Emit("file-open");
             phase = "connection";
             var settings = new SqlConnectionStringBuilder(run.Connection(tenant))
@@ -387,9 +387,12 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             Emit("visibility-verified");
             phase = "sample";
             Row(new { @event = "available", sampleIntervalMs = 250, commandTimeoutMs = 1000,
-                connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
+                observationMode, connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
             Emit("sample-loop");
             bool first = true;
+            var planCandidates = new Dictionary<ConfirmPlanKey, int>();
+            bool candidateOverflow = false;
+            string sampleSql = confirmPlanWitness ? ConfirmSampleSql : SampleSql;
             reason = "deadline";
             while (!ct.IsCancellationRequested)
             {
@@ -399,7 +402,15 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 string sampleStatus;
                 try
                 {
-                    var rows = (await db.QueryAsync<SqlRow>(new CommandDefinition(SampleSql, commandTimeout: 1, cancellationToken: ct))).ToArray();
+                    var rows = (await db.QueryAsync<SqlRow>(new CommandDefinition(sampleSql, commandTimeout: 1, cancellationToken: ct))).ToArray();
+                    if (confirmPlanWitness)
+                        foreach (var row in rows.Take(32))
+                        {
+                            if (!TryConfirmPlanKey(row, out var key)) continue;
+                            if (planCandidates.TryGetValue(key, out int prior)) planCandidates[key] = Math.Max(prior, row.CpuMs);
+                            else if (planCandidates.Count < 256) planCandidates.Add(key, row.CpuMs);
+                            else candidateOverflow = true;
+                        }
                     foreach (var row in rows)
                         if (row.WaitType.Length > 80 || row.WaitType.Any(c => !(c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_'))) row.WaitType = "other";
                     bool truncated = rows.Length > 32;
@@ -420,6 +431,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 if (finalSample) { reason = "parentEnded"; break; }
                 await Task.WhenAny(stop, Task.Delay(250, ct));
             }
+            if (confirmPlanWitness && reason == "parentEnded")
+                await CaptureConfirmPlanMetadata(db, planCandidates, candidateOverflow, ct, Row);
             Row(new { @event = "stop", reason, finalSampleStatus, utc = DateTimeOffset.UtcNow });
             return reason == "parentEnded" ? 0 : 1;
         }
@@ -454,10 +467,21 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         public string BlockerScope { get; set; } = "";
         public int? BlockerSpid { get; set; }
         public int? BlockerTransactions { get; set; }
+        public int OpenTransactions { get; set; }
         public bool BlockerSleeping { get; set; }
         public string Family { get; set; } = "";
         public string LockKind { get; set; } = "";
         public string LockObject { get; set; } = "";
+        public string? PlanHandle { get; set; }
+        public string? QueryHash { get; set; }
+        public string? QueryPlanHash { get; set; }
+        public string? StatementHash { get; set; }
+        public int? StatementStartOffset { get; set; }
+        public int? StatementEndOffset { get; set; }
+        public string? RequestStatus { get; set; }
+        public string? RequestCommand { get; set; }
+        public Guid? ConnectionId { get; set; }
+        public long? TransactionId { get; set; }
     }
 
     private const string SampleSql = """
@@ -467,8 +491,12 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             CASE WHEN COALESCE(r.blocking_session_id,0)=0 THEN 'none'
                  WHEN b.session_id IS NULL THEN 'unresolved' ELSE 'sameDatabase' END AS blockerScope,
             CAST(b.session_id AS int) AS blockerSpid, b.open_transaction_count AS blockerTransactions,
+            r.open_transaction_count AS openTransactions,
             CAST(CASE WHEN b.status='sleeping' THEN 1 ELSE 0 END AS bit) AS blockerSleeping,
-            CASE WHEN txt.text LIKE '%SELECT t.Id AS TripId,t.Code AS Label,%'
+            CASE WHEN currentStatement.text LIKE '%INSERT dbo.SaleDelivery(%' THEN 'D2InsertSaleDelivery'
+                 WHEN currentStatement.text LIKE '%INSERT dbo.DeliveryStockIssue(%' THEN 'D2InsertStockIssue'
+                 WHEN currentStatement.text LIKE '%INSERT dbo.ReceivableOpenItem(%' THEN 'D2InsertReceivable'
+                 WHEN txt.text LIKE '%SELECT t.Id AS TripId,t.Code AS Label,%'
                       AND txt.text LIKE '%dbo.C4DeliveryWriter%' THEN 'D2TripList'
                  WHEN txt.text LIKE '%SELECT t.Id,t.Code,CASE WHEN @Field=1%' AND txt.text LIKE '%dbo.C4DeliveryWriter%' THEN 'C4TripList'
                  WHEN txt.text LIKE '%FROM dbo.App02ActorRoleGrant WITH(UPDLOCK,HOLDLOCK)%' THEN 'RoleCheck'
@@ -486,6 +514,10 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         FROM sys.dm_exec_requests r
         LEFT JOIN sys.dm_exec_sessions b ON b.session_id=r.blocking_session_id AND b.database_id=DB_ID()
         OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) txt
+        OUTER APPLY (SELECT SUBSTRING(txt.text, (COALESCE(r.statement_start_offset,0)/2)+1,
+            CASE WHEN r.statement_end_offset IS NULL OR r.statement_end_offset=-1 THEN DATALENGTH(txt.text)/2
+                 WHEN r.statement_end_offset>=r.statement_start_offset THEN (r.statement_end_offset-r.statement_start_offset)/2+1
+                 ELSE 0 END) AS text) currentStatement
         OUTER APPLY (
             SELECT TOP (1)
                 CASE WHEN locks.resource_type IN ('KEY','RID','PAGE','OBJECT','APPLICATION') THEN locks.resource_type ELSE 'other' END AS kind,
@@ -494,7 +526,10 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                     WHEN 'App02ActorRoleGrant' THEN 'App02ActorRoleGrant' WHEN 'Trip' THEN 'Trip'
                     WHEN 'Customer' THEN 'Customer' WHEN 'Sku' THEN 'Sku'
                     WHEN 'StockLocation' THEN 'StockLocation' WHEN 'StockPool' THEN 'StockPool'
-                    WHEN 'F03Unit' THEN 'F03Unit' ELSE 'other' END AS obj
+                    WHEN 'F03Unit' THEN 'F03Unit' WHEN 'SaleDelivery' THEN 'SaleDelivery'
+                    WHEN 'DeliveryStockIssue' THEN 'DeliveryStockIssue' WHEN 'ReceivableOpenItem' THEN 'ReceivableOpenItem'
+                    WHEN 'BusinessCommand' THEN 'BusinessCommand' WHEN 'BusinessSource' THEN 'BusinessSource'
+                    ELSE 'other' END AS obj
             FROM sys.dm_tran_locks locks
             LEFT JOIN sys.partitions p ON locks.resource_type IN ('KEY','RID','PAGE')
                 AND p.hobt_id=locks.resource_associated_entity_id

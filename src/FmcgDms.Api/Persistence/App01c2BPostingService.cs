@@ -155,8 +155,10 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
         await using SqlConnection db = d2 is null
             ? await connections.OpenSyntheticScratchAsync(principal, ct)
             : await OpenD2(principal, ct);
+        D2PeerHttpTrace.MarkSaleTransaction("connection_open", db);
         await using SqlTransaction tx =
             (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        D2PeerHttpTrace.MarkSaleTransaction("transaction_started");
         try
         {
             string key = "APP01A2:" + Convert.ToHexString(SHA256.HashData(
@@ -194,7 +196,9 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 if (existing.PayloadHashVersion != CommandPayloadHash.Version
                     || !CryptographicOperations.FixedTimeEquals(existing.PayloadHash, hash))
                 {
+                    D2PeerHttpTrace.MarkSaleTransaction("rollback_enter");
                     await tx.RollbackAsync(ct);
+                    D2PeerHttpTrace.MarkSaleTransaction("rollback_returned");
                     return BusinessCommandOutcome.Conflict();
                 }
                 if (existing.Status is not ("APPLIED" or "REJECTED"))
@@ -203,7 +207,9 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                     SELECT Id FROM dbo.BusinessSource
                     WHERE TenantId=@Tenant AND BusinessCommandId=@Command
                     """, new { Tenant = tenant, Command = existing.Id }, tx, ct));
+                D2PeerHttpTrace.MarkSaleTransaction("commit_enter");
                 await tx.CommitAsync(ct);
+                D2PeerHttpTrace.MarkSaleTransaction("commit_returned");
                 return new BusinessCommandOutcome(existing.Status, existing.OutcomeCode,
                     existing.ReasonCode, true, source);
             }
@@ -221,7 +227,9 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 await db.ExecuteAsync(Sql("""
                     INSERT dbo.D2SaleCommandScope(TenantId,CommandRowId,TripId) VALUES(@Tenant,@Command,@Trip)
                     """, new { Tenant = tenant, Command = commandId, Trip = request.TripId }, tx, ct));
+            D2PeerHttpTrace.MarkSaleTransaction("validate_enter");
             BusinessCommandOutcome result = await ValidateAndPost(db, tx, tenant, actor, commandId, request, d2, ct);
+            D2PeerHttpTrace.MarkSaleTransaction("validate_returned");
 
             if (result.Status is not ("APPLIED" or "REJECTED"))
                 throw new InvalidOperationException("Command cannot persist an incomplete outcome.");
@@ -233,13 +241,30 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 """, new { Tenant = tenant, Id = commandId, result.Status,
                     Outcome = result.OutcomeCode, Reason = result.ReasonCode }, tx, ct)) != 1)
                 throw new InvalidOperationException("Command completion was not unique.");
+            D2PeerHttpTrace.MarkSaleTransaction("commit_enter");
             await tx.CommitAsync(ct);
+            D2PeerHttpTrace.MarkSaleTransaction("commit_returned");
             return result;
         }
-        catch
+        catch (Exception ex)
         {
-            try { await tx.RollbackAsync(CancellationToken.None); }
-            catch (InvalidOperationException) { /* SQL Server already rolled back. */ }
+            D2PeerHttpTrace.MarkSaleTransaction("fault", fault: ex);
+            D2PeerHttpTrace.MarkSaleTransaction("rollback_enter");
+            try
+            {
+                await tx.RollbackAsync(CancellationToken.None);
+                D2PeerHttpTrace.MarkSaleTransaction("rollback_returned");
+            }
+            catch (InvalidOperationException rollback)
+            {
+                D2PeerHttpTrace.MarkSaleTransaction("rollback_not_confirmed", fault: rollback);
+                /* SQL Server already rolled back. */
+            }
+            catch (Exception rollback)
+            {
+                D2PeerHttpTrace.MarkSaleTransaction("rollback_not_confirmed", fault: rollback);
+                throw;
+            }
             throw;
         }
     }
@@ -503,6 +528,14 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
             d2Now, ct);
         if (payment is null)
             return BusinessCommandOutcome.Rejected(rejection!);
+        // Operational witness references are not interchangeable with the older
+        // fixture witness namespace. Check original address, maker and checker
+        // commands in this same posting transaction before applying any effects.
+        if (App02c1Service.IsB01E3CashReference(request.VerificationEvidenceRef)
+            && (d2 is not { B01D: true } || !await App02c1Service.HasB01E3CashProof(
+                db, tx, tenant, actor, request.TripId, request.CustomerId, request.ShipToSnapshotId,
+                d2.SelectionId, d2.OutletId, request.VerificationEvidenceRef, request.ReceivedCashAmount, ct)))
+            return BusinessCommandOutcome.Rejected("B01E3_CASH_PROVENANCE_INVALID");
         decimal creditDue = payable - payment.TotalApplied;
         Guid? d2Approval = null;
         if (d2 is not null && creditDue > 0)
@@ -595,6 +628,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 Sku = request.SkuId, Qty = request.BaseQuantity, Cost = cost }, tx, ct)) != 1)
             throw new InvalidOperationException("Vehicle custody changed under lock.");
 
+        D2PeerHttpTrace.MarkSaleTransaction("delivery_batch_enter");
         await db.ExecuteAsync(Sql($"""
             INSERT dbo.SaleDelivery(Id,TenantId,TripId,CustomerId,ShipToSnapshotId,
                 TripManifestLineId,LoadSourceLineId,StockRightId,RightKind,SkuId,
@@ -616,6 +650,7 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
                 Sku = request.SkuId, Source = sourceId, SourceLine = sourceLine,
                 Qty = request.BaseQuantity, Payable = payable, Cost = cost,
                 Date = trip.BusinessDate, D2Selection = d2?.SelectionId }, tx, ct));
+        D2PeerHttpTrace.MarkSaleTransaction("delivery_batch_returned");
 
         if (lotPicks is not null)
             await WriteB01DLotIssue(db, tx, tenant, deliveryId, lotPicks, ct);

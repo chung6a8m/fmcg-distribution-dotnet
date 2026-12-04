@@ -12,7 +12,7 @@ using Microsoft.Extensions.FileProviders;
 // migration, reset, arbitrary URL/connection string or production identity.
 bool b01e = args.Length == 3 && args[2] == "b01e";
 bool b01d = b01e || (args.Length == 3 && args[2] == "b01d");
-bool browser = b01d && !b01e && Environment.GetEnvironmentVariable("B01D_VERIFIER_BROWSER") == "1";
+bool browser = b01d && Environment.GetEnvironmentVariable("B01D_VERIFIER_BROWSER") == "1";
 if (!OperatingSystem.IsWindows() || (args.Length != 2 && !b01d) ||
     !Guid.TryParseExact(args[0], "N", out Guid run) || run.ToString("N") != args[0] ||
     !int.TryParse(args[1], out int port) || port is < 1024 or > 65535 ||
@@ -124,6 +124,13 @@ if (browser)
     if (!File.Exists(index)) throw new InvalidOperationException("B01D browser requires the built web app.");
     app.UseStaticFiles(new StaticFileOptions { FileProvider = new PhysicalFileProvider(dist) });
     app.MapGet("/work/b-sale", () => Results.File(index, "text/html"));
+    if (b01e)
+    {
+        foreach (string route in new[] { "customers", "commercial-b", "settlement", "finance",
+            "trip-close", "load", "delivery", "owner" })
+            app.MapGet("/work/" + route, () => Results.File(index, "text/html"));
+        app.MapGet("/qualification/b01e3", () => Results.Content(B01E3QualificationPage.Html, "text/html"));
+    }
 }
 app.UseAuthentication();
 app.UseAuthorization();
@@ -133,14 +140,19 @@ app.MapGet("/health/live", () => b01d
     : Results.Ok(new { scope = "B01B_TEST_PROCESS_ONLY", nonce, pid = Environment.ProcessId }));
 if (b01d)
 {
-    App02d2Routes.Map(app);
+    App02d2Routes.Map(app, isolatedVerifier: true);
     App02c1Routes.Map(app, visits: true);
     if (browser || b01e) App03WorkspaceRoutes.Map(app, clock, field: true, settlement: true, finance: true);
 }
 if (b01e)
 {
     App05CloseReadiness.Map(app);
+    B01E3WitnessRoutes.Map(app);
     App02c4Routes.Map(app); // Existing C4 authority; isolated B01E verifier only.
+    // LoadWorkspace and DeliveryWorkspace use the real C2 session on
+    // connect. Register only the authenticated read, not C2 write routes.
+    App02c2Routes.MapSession(app.MapGroup("/api/synthetic/app02c2").RequireAuthorization(),
+        visits: true, app03A1: true);
     app.Services.GetRequiredService<App02d4Runtime>().Map(app);
 }
 // Reuse the exact existing D1 grant/load lookup, C3 readiness, legacy

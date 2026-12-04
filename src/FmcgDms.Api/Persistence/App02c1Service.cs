@@ -97,7 +97,8 @@ internal sealed partial class App02c1Service(TenantConnections connections)
         InSession(principal, async s => await s.Outcome(commandId) is { Kind: not VisitCommand } old
             && old.Kind != SkuCreateKind && old.Kind != WarehouseSaveKind
             && old.Kind != BCommercialProposalKind && old.Kind != BCommercialApprovalKind
-            && !old.Kind.StartsWith(AdvancePrefix, StringComparison.Ordinal) ? old.ToOutcome() : null, ct);
+            && !old.Kind.StartsWith(AdvancePrefix, StringComparison.Ordinal)
+            && !old.Kind.StartsWith(B01E3WitnessPrefix, StringComparison.Ordinal) ? old.ToOutcome() : null, ct);
 
     public Task<C1Identity> Identity(ClaimsPrincipal principal, CancellationToken ct) =>
         InSession(principal, async s => new C1Identity(s.Tenant, s.Actor, await s.Db.QuerySingleAsync<string>(
@@ -240,9 +241,10 @@ internal sealed partial class App02c1Service(TenantConnections connections)
 
     private Task<C1Outcome> Run<T>(ClaimsPrincipal principal, T input, string kind, Func<Session, Task<Change>> decide,
         CancellationToken ct, Func<Session, Task<bool>>? canReplay = null,
-        string role = "sales") where T : IC1Command =>
+        string role = "sales", Func<Session, Task>? authorize = null) where T : IC1Command =>
         InSession(principal, async s =>
         {
+            if (authorize is not null) await authorize(s);
             if (input.CommandId == Guid.Empty) return new C1Outcome(400, "COMMAND_ID_INVALID");
             byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(kind + "\n" + JsonSerializer.Serialize(input, Json)));
 

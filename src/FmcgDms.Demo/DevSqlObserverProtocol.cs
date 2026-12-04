@@ -8,7 +8,9 @@ internal static class DevSqlObserverProtocol
     internal static bool IsScope(string profile, string scope) =>
         (profile is "app03-5" or "app03-6") && scope == "resume"
         || profile == "app02d2" && scope is ("D2-07-A" or "D2-07-B" or "D2-13-A" or "D2-13-B" or "D2-14-A" or "D2-14-B"
-            or "D2-15-A" or "D2-15-B" or "A-to-B" or "B-to-A" or "initial" or "setup")
+            or "D2-15-A" or "D2-15-B" or "A-to-B" or "B-to-A" or "initial" or "setup"
+            or "D2-08-A" or "D2-08-B" or "D2-12-A" or "D2-12-B"
+            or "D2-18-A" or "D2-18-B")
         || (profile is "dev-f01" or "dev-f06" or "app02c3") && scope == "initial"
         || profile == "app02c4" && scope == "browser";
 
@@ -37,7 +39,13 @@ internal static class DevSqlObserverProtocol
             or "evidence-bank-missing" or "evidence-bank-pending" or "evidence-credit-missing"
             or "evidence-bank-binding" or "evidence-credit-origin" or "evidence-credit-reserve"
             or "evidence-credit-excess" or "evidence-credit-foreign" or "evidence-posting"
-            or "evidence-cash-reuse" or "evidence-credit-reuse";
+            or "evidence-cash-reuse" or "evidence-credit-reuse"
+            or "f232-identity-seed" or "f232-identity-foreign-seed" or "f232-identity-cash"
+            or "f232-identity-negative" or "f232-race-seed" or "f232-race-bank-inputs"
+            or "f232-race-opening" or "f232-race-post" or "f232-race-arm-1" or "f232-race-arm-2"
+            or "f232-race-reconcile"
+            or "f232-old-seed" or "f232-old-ar" or "f232-old-custody"
+            or "f232-old-balances" or "f232-new-sale" or "f232-old-reconcile";
 
     internal sealed record StartupProof(string Status, DateTimeOffset HandshakeUtc,
         DateTimeOffset ChildStartUtc, DateTimeOffset AvailableUtc,

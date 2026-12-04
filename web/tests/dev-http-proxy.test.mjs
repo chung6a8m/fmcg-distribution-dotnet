@@ -26,3 +26,10 @@ test('fixed Windows hosted opt-in and strict port', () => {
   assert.equal(resumeProxyPort(['5173']),5173)
   for (const args of [['5116'],['5173','--config'],['1'],['05173']]) assert.throws(()=>resumeProxyPort(args))
 })
+
+test('D2 connect route label has no workspace identifiers or query values', () => {
+  assert.deepEqual(resumeIdentity(req('GET','/api/synthetic/app02d2/trips?private=value')), {id,route:'D2_TRIPS'})
+  assert.equal(resumeIdentity(req('POST','/api/synthetic/app02d2/trips')), null)
+  assert.equal(resumeIdentity(req('GET','/api/synthetic/app02d2/trips/private')), null)
+  assert.equal(resumeIdentity(req('GET','/api/synthetic/app02d2/trips','private')), null)
+})

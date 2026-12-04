@@ -150,14 +150,19 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
             (_, _, true) => await connections.OpenApp02c2Async(principal, ct),
             _ => await connections.OpenSyntheticScratchAsync(principal, ct)
         };
+        bool traceConfirm = kind == "C2_CONFIRM";
+        if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("connection_open", db);
         await using SqlTransaction tx =
             (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("transaction_started");
         bool traceLoad = kind == "D1_LOAD_MANIFEST";
         if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("transaction_started");
         try
         {
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("role_enter");
             if (c2Role is not null)
                 await App02a3Sql.RequireRole(db, tx, tenant, actor, c2Role, ct);
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("role_returned");
             // APP-03 receipt/promotion already hold this transaction-owned
             // tenant gate before stock or command ranges. C3/D1 load shares
             // custody/pool/source tables, so enter the same domain before trip
@@ -186,7 +191,9 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
             }
             if (deliveryTrip is Guid c4Trip)
                 await RequireC4Authority(principal, db, tx, tenant, actor, c4Trip, amendment, ct);
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("command_lock_enter");
             await LockCommand(db, tx, tenant, request, ct);
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("command_lock_returned");
             if ((connections.UsesApp02d3 || connections.UsesApp03Field)
                 && (loadTrip ?? deliveryTrip ?? d1GrantTrip) is Guid mixedTrip)
                 await App02a3Sql.Lock(db, tx, "APP01C:TRIP:" + tenant + ":" + mixedTrip.ToString("N"), ct);
@@ -205,11 +212,13 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 }
             }
 
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("command_lookup_enter");
             var existing = await db.QuerySingleOrDefaultAsync<ExistingCommand>(Sql("""
                 SELECT Id,PayloadHashVersion,PayloadHash,Status,OutcomeCode,ReasonCode
                 FROM dbo.BusinessCommand WITH (UPDLOCK,HOLDLOCK)
                 WHERE TenantId=@Tenant AND ProducerId=@Producer AND CommandId=@Command
                 """, new { Tenant = tenant, Producer = request.ProducerId, Command = request.CommandId }, tx, ct));
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("command_lookup_returned");
             if (existing is not null)
             {
                 string returnScope = isF05Return ? " AND IsF05Return=1" : "";
@@ -226,8 +235,10 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                     || !CryptographicOperations.FixedTimeEquals(existing.PayloadHash, hash))
                 {
                     if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_enter");
+                    if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("rollback_enter");
                     await tx.RollbackAsync(ct);
                     if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_returned");
+                    if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("rollback_returned");
                     return BusinessCommandOutcome.Conflict();
                 }
                 if (existing.Status is "APPLIED" or "REJECTED")
@@ -248,8 +259,10 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                             await RequireAdjustmentWarehouseScope(db, tx, tenant, actor, returnSource, ct);
                     }
                     if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_enter");
+                    if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("commit_enter");
                     await tx.CommitAsync(ct);
                     if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_returned");
+                    if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("commit_returned");
                     return new BusinessCommandOutcome(existing.Status, existing.OutcomeCode,
                         existing.ReasonCode, true, oldSource);
                 }
@@ -260,12 +273,17 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 throw new InvalidOperationException("Durable delivery command is missing.");
 
             Guid commandRowId = existing?.Id ?? Guid.NewGuid();
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("command_insert_enter");
             if (existing is null)
                 await InsertReceivedCommand(db, tx, tenant, actor, request, commandRowId, hash, c2Role, loadTrip, deliveryTrip, ct, d1GrantTrip, d1Load, isF05Return);
 
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("command_insert_returned");
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("apply_enter");
             BusinessCommandOutcome result = await apply(db, tx, tenant, actor, commandRowId, ct);
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("apply_returned");
             if (result.Status is not ("APPLIED" or "REJECTED"))
                 throw new InvalidOperationException("Only completed outcomes can be persisted.");
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("complete_enter");
             await db.ExecuteAsync(Sql($"""
                 UPDATE dbo.BusinessCommand
                 SET Status=@Status,OutcomeCode=@Outcome,ReasonCode=@Reason,
@@ -276,24 +294,36 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                     Tenant = tenant, Id = commandRowId, result.Status,
                     Outcome = result.OutcomeCode, Reason = result.ReasonCode
                 }, tx, ct));
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("complete_returned");
             if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_enter");
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("commit_enter");
             await tx.CommitAsync(ct);
             if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("commit_returned");
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("commit_returned");
             return result;
         }
         catch (Exception ex)
         {
             if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("fault", (ex as SqlException)?.Number);
+            if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("fault", fault: ex);
             try
             {
                 if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_enter");
+                if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("rollback_enter");
                 await tx.RollbackAsync(CancellationToken.None);
                 if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_returned");
+                if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("rollback_returned");
             }
-            catch (InvalidOperationException)
+            catch (InvalidOperationException rollback)
             {
                 if (traceLoad) D2PeerHttpTrace.MarkLoadTransaction("rollback_not_confirmed");
+                if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("rollback_not_confirmed", fault: rollback);
                 /* Already rolled back by SQL Server. */
+            }
+            catch (Exception rollback)
+            {
+                if (traceConfirm) D2PeerHttpTrace.MarkConfirmTransaction("rollback_not_confirmed", fault: rollback);
+                throw;
             }
             throw;
         }
