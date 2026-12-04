@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const api = '/api/synthetic/app03/b-lot-warehouse'
-type Command = { kind: string; commandId: string; sourceId: string | null }
+type Command = { kind: string; commandId: string; sourceId: string | null; requestJson: string }
 type Receipt = { runId: string; phase: string; tenant: string; trip: string; warehouse: string; sku: string;
   rightId: string; commands: Command[]; posts: number; lookups: number[] }
 
@@ -35,7 +35,7 @@ test('ordinary workspace warehouse qualification and fresh-browser original reco
     expect(outcome).toMatchObject({ status: 'APPLIED', outcomeCode: code, replayed: false })
     const body = response.request().postDataJSON()
     expect(body.tripId).toBe(trip)
-    receipt.commands.push({ kind, commandId: body.commandId, sourceId: outcome.sourceId ?? null })
+    receipt.commands.push({ kind, commandId: body.commandId, sourceId: outcome.sourceId ?? null, requestJson: JSON.stringify(body) })
     await expect(page.getByRole('status').filter({ hasText: label + ' thành công.' })).toBeVisible()
   }
   async function scopedRight() {

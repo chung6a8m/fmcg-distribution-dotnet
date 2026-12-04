@@ -26,7 +26,7 @@ internal static class B01E3OwnerWarehouseEvidence
     private static readonly string[] FinancialTables = ["SaleDelivery", "ReceivableOpenItem", "CashReceipt", "D2ShipToBinding", "VerifiedCashEvidence"];
     private sealed record Pair(string Tenant, Guid Warehouse, Guid Sku, Guid Trip, Guid Vehicle);
     private sealed record DatabaseIdentity(string Name, int DatabaseId, DateTime CreatedAt, string Owner, string Nonce, string BoundTenant);
-    private sealed record Command(string Kind, Guid CommandId, Guid? SourceId);
+    private sealed record Command(string Kind, Guid CommandId, Guid? SourceId, string RequestJson);
     private sealed record BrowserReceipt(string RunId, string Phase, string Tenant, Guid Trip, Guid Warehouse, Guid Sku,
         Guid RightId, Command[] Commands, int Posts, int[] Lookups);
     private sealed record Reply(int Status, JsonElement Body);
@@ -80,13 +80,16 @@ internal static class B01E3OwnerWarehouseEvidence
                 string token = WarehouseToken(host, pair.Tenant);
                 string other = pairs.Single(p => p.Tenant != pair.Tenant).Tenant;
                 var peerBefore = (await DevF01Evidence.Capture(run, ProtectedTables)).Where(x => x.Tenant == other).ToArray();
-                await Deny(host, pair.Tenant, pair.Tenant == "tenant-a" ? host.CommercialCheckerToken : host.PeerCommercialCheckerToken,
+                await Deny(host, pair.Tenant, (pair.Tenant == "tenant-a" ? host.CommercialCheckerToken : host.PeerCommercialCheckerToken)
+                        ?? throw new InvalidOperationException("Missing checker credential."),
                     Api + "/catalog", 403, "warehouse-role");
                 var receipt = await Browser(host, "load", pair);
                 receipts.Add(receipt);
                 await Check("loaded", pair, Loaded);
                 await CheckCommands(host, pair, receipt, lookupOnly: false);
+                await Check("after-replay", pair, Loaded);
                 var peerAfter = (await DevF01Evidence.Capture(run, ProtectedTables)).Where(x => x.Tenant == other).ToArray();
+                observations.Add(new { pair.Tenant, stage = "load-peer", before = peerBefore, after = peerAfter });
                 Require(peerBefore.SequenceEqual(peerAfter), "Peer changed during warehouse writes or replay.");
                 // The ordinary B-sale catalog must still exclude the loaded lot.
                 var sale = await Send(host, SalesToken(host, pair.Tenant), "/api/synthetic/app02d2/trips/" + pair.Trip);
@@ -130,11 +133,13 @@ internal static class B01E3OwnerWarehouseEvidence
                     "D3 exit replay changed source.");
                 observations.Add(new { pair.Tenant, stage = "unload", input, outcome = unloaded.Body, replay = unloadReplay.Body });
                 await Check("returned", pair, Returned);
-                Require(peerBefore.SequenceEqual((await DevF01Evidence.Capture(run, ProtectedTables)).Where(x => x.Tenant == peer.Tenant)),
-                    "Peer changed during Resume recovery or D3 exit.");
+                var peerAfter = (await DevF01Evidence.Capture(run, ProtectedTables)).Where(x => x.Tenant == peer.Tenant).ToArray();
+                observations.Add(new { pair.Tenant, stage = "return-peer", before = peerBefore, after = peerAfter });
+                Require(peerBefore.SequenceEqual(peerAfter), "Peer changed during Resume recovery or D3 exit.");
             }
-            Require(initialFinance.SequenceEqual(await DevF01Evidence.Capture(run, FinancialTables)),
-                "Warehouse qualification changed sale, AR, cash or witness tables.");
+            var finalFinance = await DevF01Evidence.Capture(run, FinancialTables);
+            observations.Add(new { tenant = "both", stage = "finance-containment", before = initialFinance, after = finalFinance });
+            Require(initialFinance.SequenceEqual(finalFinance), "Warehouse qualification changed sale, AR, cash or witness tables.");
             await Stop(host);
             passed = true;
         }
@@ -326,6 +331,19 @@ internal static class B01E3OwnerWarehouseEvidence
                     && (command.SourceId is Guid s ? outcome.Body.GetProperty("sourceId").GetGuid() == s
                         : outcome.Body.GetProperty("sourceId").ValueKind == JsonValueKind.Null), "Original lookup mismatch.");
                 observations.Add(new { pair.Tenant, stage = lookupOnly ? "resume-lookup" : "load-lookup", command, outcome = outcome.Body });
+                if (!lookupOnly)
+                {
+                    using var original = JsonDocument.Parse(command.RequestJson);
+                    Require(original.RootElement.GetProperty("commandId").GetGuid() == command.CommandId
+                        && original.RootElement.GetProperty("tripId").GetGuid() == pair.Trip, "Browser request identity mismatch.");
+                    var replay = await Send(h, token, Api + "/" + command.Kind, original.RootElement);
+                    Require(replay.Status == 200 && replay.Body.GetProperty("status").GetString() == "APPLIED"
+                        && replay.Body.GetProperty("outcomeCode").GetString() == Codes[i]
+                        && replay.Body.GetProperty("replayed").GetBoolean()
+                        && (command.SourceId is Guid sourceId ? replay.Body.GetProperty("sourceId").GetGuid() == sourceId
+                            : replay.Body.GetProperty("sourceId").ValueKind == JsonValueKind.Null), "Same-ID warehouse replay mismatch.");
+                    observations.Add(new { pair.Tenant, stage = "same-id-replay", command, outcome = replay.Body });
+                }
             }
         }
 
