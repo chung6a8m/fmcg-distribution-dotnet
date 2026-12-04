@@ -454,6 +454,7 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         public string BlockerScope { get; set; } = "";
         public int? BlockerSpid { get; set; }
         public int? BlockerTransactions { get; set; }
+        public int OpenTransactions { get; set; }
         public bool BlockerSleeping { get; set; }
         public string Family { get; set; } = "";
         public string LockKind { get; set; } = "";
@@ -467,8 +468,12 @@ internal sealed class DevSqlObserver : IAsyncDisposable
             CASE WHEN COALESCE(r.blocking_session_id,0)=0 THEN 'none'
                  WHEN b.session_id IS NULL THEN 'unresolved' ELSE 'sameDatabase' END AS blockerScope,
             CAST(b.session_id AS int) AS blockerSpid, b.open_transaction_count AS blockerTransactions,
+            r.open_transaction_count AS openTransactions,
             CAST(CASE WHEN b.status='sleeping' THEN 1 ELSE 0 END AS bit) AS blockerSleeping,
-            CASE WHEN txt.text LIKE '%SELECT t.Id AS TripId,t.Code AS Label,%'
+            CASE WHEN currentStatement.text LIKE '%INSERT dbo.SaleDelivery(%' THEN 'D2InsertSaleDelivery'
+                 WHEN currentStatement.text LIKE '%INSERT dbo.DeliveryStockIssue(%' THEN 'D2InsertStockIssue'
+                 WHEN currentStatement.text LIKE '%INSERT dbo.ReceivableOpenItem(%' THEN 'D2InsertReceivable'
+                 WHEN txt.text LIKE '%SELECT t.Id AS TripId,t.Code AS Label,%'
                       AND txt.text LIKE '%dbo.C4DeliveryWriter%' THEN 'D2TripList'
                  WHEN txt.text LIKE '%SELECT t.Id,t.Code,CASE WHEN @Field=1%' AND txt.text LIKE '%dbo.C4DeliveryWriter%' THEN 'C4TripList'
                  WHEN txt.text LIKE '%FROM dbo.App02ActorRoleGrant WITH(UPDLOCK,HOLDLOCK)%' THEN 'RoleCheck'
@@ -486,6 +491,10 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         FROM sys.dm_exec_requests r
         LEFT JOIN sys.dm_exec_sessions b ON b.session_id=r.blocking_session_id AND b.database_id=DB_ID()
         OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) txt
+        OUTER APPLY (SELECT SUBSTRING(txt.text, (COALESCE(r.statement_start_offset,0)/2)+1,
+            CASE WHEN r.statement_end_offset IS NULL OR r.statement_end_offset=-1 THEN DATALENGTH(txt.text)/2
+                 WHEN r.statement_end_offset>=r.statement_start_offset THEN (r.statement_end_offset-r.statement_start_offset)/2+1
+                 ELSE 0 END) AS text) currentStatement
         OUTER APPLY (
             SELECT TOP (1)
                 CASE WHEN locks.resource_type IN ('KEY','RID','PAGE','OBJECT','APPLICATION') THEN locks.resource_type ELSE 'other' END AS kind,
@@ -494,7 +503,10 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                     WHEN 'App02ActorRoleGrant' THEN 'App02ActorRoleGrant' WHEN 'Trip' THEN 'Trip'
                     WHEN 'Customer' THEN 'Customer' WHEN 'Sku' THEN 'Sku'
                     WHEN 'StockLocation' THEN 'StockLocation' WHEN 'StockPool' THEN 'StockPool'
-                    WHEN 'F03Unit' THEN 'F03Unit' ELSE 'other' END AS obj
+                    WHEN 'F03Unit' THEN 'F03Unit' WHEN 'SaleDelivery' THEN 'SaleDelivery'
+                    WHEN 'DeliveryStockIssue' THEN 'DeliveryStockIssue' WHEN 'ReceivableOpenItem' THEN 'ReceivableOpenItem'
+                    WHEN 'BusinessCommand' THEN 'BusinessCommand' WHEN 'BusinessSource' THEN 'BusinessSource'
+                    ELSE 'other' END AS obj
             FROM sys.dm_tran_locks locks
             LEFT JOIN sys.partitions p ON locks.resource_type IN ('KEY','RID','PAGE')
                 AND p.hobt_id=locks.resource_associated_entity_id
