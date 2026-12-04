@@ -172,7 +172,7 @@ public sealed partial class App01a2CommandService(TenantConnections connections)
                 ((loadTrip.HasValue && kind is ("C3_LOAD_MANIFEST" or "D1_LOAD_MANIFEST" or "C3_OPEN_A_VEHICLE"
                     or "D1_LOAD_B_LOT_MANIFEST" or "D1_OPEN_B_VEHICLE"))
                 || kind is "D1_GRANT_B_LOT_QUOTA"
-                || (connections.UsesB01BVerifier && kind is ("C2_RESERVE_A" or "D1_GRANT_B_QUOTA"))))
+                || ((connections.UsesB01BVerifier || connections.UsesOwnerB01Warehouse) && kind is ("C2_RESERVE_A" or "D1_GRANT_B_QUOTA"))))
                 await App02a3Sql.Lock(db, tx, "APP03:GR:WRITE:" + tenant, ct);
             if (kind.StartsWith("F08_", StringComparison.Ordinal))
                 await RequireRefundScope(db, tx, tenant, actor, requiredRole, ct);

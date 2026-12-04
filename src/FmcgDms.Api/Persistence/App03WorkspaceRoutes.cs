@@ -74,6 +74,7 @@ internal static class App03WorkspaceRoutes
                 CommercialChecker = commercialChecker is not null,
                 CommercialB = connections.UsesB01CCommercial,
                 FieldB = field,
+                OwnerBLotWarehouse = connections.UsesOwnerB01Warehouse && orders?.Warehouse == true,
                 HandoffRoles = handoff?.Roles ?? [],
                 AdvanceRole = advance?.Role,
                 GiftRole = gifts?.Role,

@@ -1169,6 +1169,14 @@ jobs:
           python -B -m unittest discover -s tests/ci -p test_b01e3_owner_preparation.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/verify_b01e3_owner_preparation.py
+      - name: Verify B01E.3 ordinary warehouse qualification and persistent no-sale exit
+        shell: pwsh
+        run: ./scripts/Run-App03Dev.ps1 -Action VerifyB01E3OwnerWarehouse
+      - name: Verify B01E.3 warehouse evidence inventory
+        run: |
+          python -B -m unittest discover -s tests/ci -p test_b01e3_owner_warehouse.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/verify_b01e3_owner_warehouse.py
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -1191,6 +1199,7 @@ jobs:
             TestResults/app05-7/
             TestResults/b01e3/
             TestResults/b01e3-owner-preparation/
+            TestResults/b01e3-owner-warehouse/
           if-no-files-found: warn
       - name: Upload test evidence
         if: always()
