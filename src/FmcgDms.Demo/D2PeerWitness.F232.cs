@@ -14,7 +14,9 @@ internal sealed partial class D2PeerWitness
         Environment.GetEnvironmentVariable("FMCG_F23209_WITNESS") == "1";
 
     private bool F232Target => F232Enabled &&
-        direction is ("D2-08-A" or "D2-08-B" or "D2-12-A" or "D2-12-B");
+        direction is ("D2-08-A" or "D2-08-B" or "D2-12-A" or "D2-12-B" or "D2-18-A" or "D2-18-B");
+
+    private bool F232OldBalances => F232Target && direction is ("D2-18-A" or "D2-18-B");
 
     private sealed record F232Identity(string Id, string Tenant, string Route, string CasePhase,
         string? Role, string? Label, string? Producer, string? CommandId, string? SourceNumber,
@@ -135,6 +137,12 @@ internal sealed partial class D2PeerWitness
                         JSON_QUERY((SELECT bs.Id AS sourceId,bs.TripId AS sourceTripId,
                             (SELECT COUNT(*) FROM dbo.SaleDelivery d WHERE d.TenantId=@tenant
                                 AND d.BusinessSourceId=bs.Id) AS sales,
+                            (SELECT COUNT(*) FROM dbo.DeliveryStockIssue i
+                                JOIN dbo.SaleDelivery d ON d.TenantId=i.TenantId AND d.Id=i.SaleDeliveryId
+                                WHERE d.TenantId=@tenant AND d.BusinessSourceId=bs.Id) AS stockIssues,
+                            (SELECT COALESCE(SUM(r.ReceivedAmount),0) FROM dbo.CashReceipt r
+                                JOIN dbo.SaleDelivery d ON d.TenantId=r.TenantId AND d.Id=r.SaleDeliveryId
+                                WHERE d.TenantId=@tenant AND d.BusinessSourceId=bs.Id) AS cashReceived,
                             (SELECT COALESCE(SUM(a.OutstandingAmount),0) FROM dbo.ReceivableOpenItem a
                                 JOIN dbo.SaleDelivery d ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId
                                 WHERE d.TenantId=@tenant AND d.BusinessSourceId=bs.Id) AS outstandingAr,
