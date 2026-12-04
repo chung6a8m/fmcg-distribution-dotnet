@@ -6,18 +6,17 @@ namespace FmcgDms.Api.Persistence;
 
 internal sealed record B01BOpenVehicleInput(Guid CommandId, Guid TripId, Guid RightId, bool Confirmed);
 
-// Deliberately no MapPost, no new D1 catalog entries, no D2 admission.
-// These entry points are callable only from an internal isolated verifier,
-// and still use the existing tenant, nonce, role, scope and command guards.
+// Shared transaction owners; verifier and ordinary warehouse qualification
+// have separate profile checks. Neither enables ordinary B sale.
 public sealed partial class App01a2CommandService
 {
-    private void RequireB01BVerifier()
+    private void RequireB01BWarehouseProfile(bool owner = false)
     {
         RequireD1Mode();
-        if (!connections.UsesB01BVerifier || !connections.UsesApp03BusinessDay ||
+        if (!(owner ? connections.UsesOwnerB01Warehouse : connections.UsesB01BVerifier) || !connections.UsesApp03BusinessDay ||
             !connections.UsesApp05Successor || !connections.UsesApp03Settlement ||
             !connections.UsesDevF03 || !connections.UsesApp02d3)
-            throw new UnauthorizedAccessException("B01B isolated verifier is disabled.");
+            throw new UnauthorizedAccessException("B01B warehouse profile is disabled.");
     }
 
     // k = active SKU; r = right (D1 query). Exact committed pair, not a
@@ -59,7 +58,7 @@ public sealed partial class App01a2CommandService
     internal Task<BusinessCommandOutcome> GrantB01BQuota(ClaimsPrincipal principal, GrantBQuotaCommand input,
         CancellationToken ct)
     {
-        RequireB01BVerifier();
+        RequireB01BWarehouseProfile();
         if (input.TripId == Guid.Empty)
             return Task.FromResult(BusinessCommandOutcome.Rejected("INVALID_REFERENCE"));
         return GrantQuota(principal, input with { ProducerId = D1Producer(principal) }, d1: true, ct, b01b: true);
@@ -102,9 +101,9 @@ public sealed partial class App01a2CommandService
     }
 
     internal Task<BusinessCommandOutcome> OpenB01BVehicle(ClaimsPrincipal principal,
-        B01BOpenVehicleInput input, CancellationToken ct)
+        B01BOpenVehicleInput input, CancellationToken ct, bool owner = false)
     {
-        RequireB01BVerifier();
+        RequireB01BWarehouseProfile(owner);
         return ExecuteAsync(principal, C2Key(principal, input.CommandId), "D1_OPEN_B_VEHICLE",
             [("Trip", input.TripId.ToString("N")), ("Right", input.RightId.ToString("N")),
                 ("Confirmed", input.Confirmed ? "true" : "false")],
@@ -136,9 +135,9 @@ public sealed partial class App01a2CommandService
             }, ct, "warehouse", input.TripId, d1Load: true);
     }
 
-    internal Task<BusinessCommandOutcome> LoadB01B(ClaimsPrincipal principal, C3LoadInput input, CancellationToken ct)
+    internal Task<BusinessCommandOutcome> LoadB01B(ClaimsPrincipal principal, C3LoadInput input, CancellationToken ct, bool owner = false)
     {
-        RequireB01BVerifier();
+        RequireB01BWarehouseProfile(owner);
         return LoadManifest(principal, input, ct, d1Load: true, b01b: true);
     }
 }

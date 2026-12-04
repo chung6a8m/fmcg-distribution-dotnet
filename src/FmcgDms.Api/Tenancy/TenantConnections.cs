@@ -23,6 +23,7 @@ public sealed class TenantConnections(IConfiguration config, IHostEnvironment ho
         && config.GetValue<bool>("App03:B01BVerifier");
     internal bool UsesB01DVerifier { get; } = host.IsEnvironment("IntegrationTest")
         && config.GetValue<bool>("App03:B01BVerifier") && config.GetValue<bool>("App03:B01DVerifier");
+    internal bool UsesOwnerB01Warehouse { get; } = B01OwnerWarehouseAdmission.Enabled(config, host);
     internal bool UsesApp03Field { get; } = config["App03:Profile"] is
         App03A1Profile.FieldName or App03A1Profile.SettlementName or App03A1Profile.FinanceName
         or App03A1Profile.CloseReadinessName or App03A1Profile.TripClosureName or App03A1Profile.SuccessorName;
