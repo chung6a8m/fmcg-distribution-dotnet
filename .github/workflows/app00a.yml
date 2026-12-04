@@ -1165,7 +1165,10 @@ jobs:
         shell: pwsh
         run: ./scripts/Run-App03Dev.ps1 -Action VerifyB01E3OwnerPreparation
       - name: Verify B01E.3 raw Owner preparation inventory
-        run: python -B tools/verify_b01e3_owner_preparation.py
+        run: |
+          python -B -m unittest discover -s tests/ci -p test_b01e3_owner_preparation.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/verify_b01e3_owner_preparation.py
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@v7

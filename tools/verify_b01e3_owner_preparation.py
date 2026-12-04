@@ -51,6 +51,18 @@ def gid(value):
     return str(result)
 
 
+def normalized_sql(value):
+    # SQL Server FOR JSON may render uniqueidentifier values in uppercase.
+    # Normalize GUID fields for comparison, not embedded payloads or hashes.
+    if isinstance(value, dict):
+        return {k: normalized_sql(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [normalized_sql(v) for v in value]
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+        return gid(value)
+    return value
+
+
 def equal(row, expected):
     for k, v in expected.items():
         need(row[k] == v, f"{k}: expected {v!r}, actual {row[k]!r}")
@@ -239,7 +251,7 @@ def verify(folder, source, head, run_id, attempt):
             need(b == read(folder / (phase + "-" + t + ".json")), "raw browser mismatch")
             need(sql == read(folder / (phase + "-" + t + "-sql.json")), "raw SQL mismatch")
             originals[t].update(check_writes(b, phase, t, nonce))
-            check_sql(sql, originals[t], t, phase)
+            check_sql(normalized_sql(sql), originals[t], t, phase)
             check_reads(b, phase, originals[t])
             if t in previous_sql:
                 old = previous_sql[t]
