@@ -87,3 +87,11 @@ Offline replay against a separate copy of this exact artifact now returns **exit
 Decision: the collector remediation is verified and successful setup evidence is reviewable. The next justified execution is the original Chromium/36-case D.2 matrix under its existing diagnostic boundaries; another setup-only run is not justified by this parser defect. That matrix has not run in this follow-up. No business-timeout remediation or root-cause claim is established. PR #232, required final-source Full CI and Owner lot-write/persistent qualification gates retain their prior disposition.
 
 Current follow-up disposition: `COLLECTOR_HOSTED_VERIFIED / INITIALIZE_RETURNED / CONFIRM_COMMIT_VERIFIED_14_OF_14 / DIAGNOSTICS_COMPLETE_BY_OFFLINE_REPLAY / MATRIX_NOT_EXECUTED / NO_MERGE_INTENT`.
+
+### Owner-authorized original D.2 matrix continuation — 4 December 2026
+
+After reviewing the corrected collector and immutable-artifact replay, the Owner explicitly authorized the proposed next step: execute the original Chromium/36-case D.2 matrix with unchanged timeout, retry and oracle. Continue from diagnostic source `3f1c30e6a3f1d88bae4b8b901cddbd6816893806` using the existing F232-09B branch/path-scoped workflow. A comment-only workflow edit triggers one new push run; execution steps, original `Run-App02D2.ps1`, three existing B witness flags, Playwright configuration and application/oracle source remain identical. The separately scoped F232-09C setup-only mode is not enabled for this matrix.
+
+Review the exact resulting source/run/attempt, original 36-case SQL report and Chromium inventory, raw setup Load evidence, D2-08 identity negatives, D2-12 concurrent race outcomes, D2-18 source/transaction effects and D2-17 browser dependencies. Preserve any original failure and incomplete observations; do not automatically rerun for a green result. A diagnostic summary remains separate from original D.2 acceptance and from required final-source Full CI. This continuation does not authorize merge or change the existing Owner lot-write/persistent qualification disposition.
+
+Continuation disposition before execution: `MATRIX_RUN_AUTHORIZED / HOSTED_PENDING / NO_MERGE_INTENT`.
