@@ -107,12 +107,8 @@ internal sealed partial class DevSqlObserver : IAsyncDisposable
             foreach (string arg in new[] { typeof(DevSqlObserver).Assembly.Location, "DevSqlObserver",
                 root, source, runId, profile, scope, tenant })
                 info.ArgumentList.Add(arg);
-            info.Environment.Clear();
-            foreach (string name in new[] { "SystemRoot", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "DOTNET_ROOT" })
-                if (Environment.GetEnvironmentVariable(name) is string value) info.Environment[name] = value;
-            info.Environment["GITHUB_ACTIONS"] = "true";
-            info.Environment["RUNNER_OS"] = "Windows";
-            info.Environment["FMCG_DEV_SQL_CHILD"] = "1";
+            DevSqlObserverEnvironment.Configure(info, Environment.GetEnvironmentVariable,
+                OperatingSystem.IsWindows(), profile, scope);
             job = new App03ChildJob();
             process = Process.Start(info) ?? throw new InvalidOperationException();
             pid = process.Id;
@@ -306,6 +302,9 @@ internal sealed partial class DevSqlObserver : IAsyncDisposable
         var ct = deadline.Token;
         var run = new DemoRun(runId);
         var names = Names(profile, scope, tenant);
+        string observationMode = DevSqlObserverEnvironment.ObservationMode(Environment.GetEnvironmentVariable,
+            OperatingSystem.IsWindows(), profile, scope);
+        bool confirmPlanWitness = observationMode == DevSqlObserverEnvironment.ConfirmMode;
         StreamWriter? writer = null;
         string phase = "file", reason = "unavailable", finalSampleStatus = "notAttempted";
         long stamp = Stopwatch.GetTimestamp();
@@ -326,7 +325,8 @@ internal sealed partial class DevSqlObserver : IAsyncDisposable
         {
             writer = new StreamWriter(File.Open(Path.Combine(directory, names.Sample), FileMode.CreateNew, FileAccess.Write, FileShare.Read));
             Row(new { @event = "start", schema = "DEV_SQL_OBSERVER_V1", source, runId, profile, scope, tenant,
-                pid = Environment.ProcessId, observerPid = Environment.ProcessId, handshakeUtc, utc = DateTimeOffset.UtcNow, observerMs = 0 });
+                pid = Environment.ProcessId, observerPid = Environment.ProcessId, handshakeUtc, observationMode,
+                utc = DateTimeOffset.UtcNow, observerMs = 0 });
             Emit("file-open");
             phase = "connection";
             var settings = new SqlConnectionStringBuilder(run.Connection(tenant))
@@ -387,10 +387,9 @@ internal sealed partial class DevSqlObserver : IAsyncDisposable
             Emit("visibility-verified");
             phase = "sample";
             Row(new { @event = "available", sampleIntervalMs = 250, commandTimeoutMs = 1000,
-                connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
+                observationMode, connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
             Emit("sample-loop");
             bool first = true;
-            bool confirmPlanWitness = profile == "app02d2" && scope == "setup" && D2PeerWitness.F232ConfirmEnabled;
             var planCandidates = new Dictionary<ConfirmPlanKey, int>();
             bool candidateOverflow = false;
             string sampleSql = confirmPlanWitness ? ConfirmSampleSql : SampleSql;

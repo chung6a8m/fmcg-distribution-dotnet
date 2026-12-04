@@ -83,6 +83,8 @@ def sql_outcome(row, identity):
 
 
 def plan_key(row):
+    if not isinstance(row, dict):
+        return None
     h = row.get("planHandle")
     start, end = row.get("statementStartOffset"), row.get("statementEndOffset")
     if (not isinstance(h, str) or len(h) < 2 or len(h) > 128 or len(h) % 2
@@ -92,41 +94,60 @@ def plan_key(row):
     return h.upper(), start, end
 
 
-def observer(directory, tenant, source, nonce):
-    prefix = directory / f"d2-peer-setup-{tenant}"
-    startup = load(Path(str(prefix) + "-observer.json"))
-    cleanup = load(Path(str(prefix) + "-cleanup.json"))
-    for record in (startup, cleanup):
-        require(record["source"] == source and record["runId"] == nonce and record["tenant"] == tenant
-                and record["scope"] == "setup", "observer identity mismatch")
-    require(startup["status"] == "ready" and cleanup["exitCode"] == 0
-            and cleanup["cleanup"] != "unconfirmed", "observer startup/reap incomplete")
-    events = [json.loads(s) for s in Path(str(prefix) + "-sql.ndjson").read_text(encoding="utf-8-sig").splitlines()]
-    require(events and events[0]["event"] == "start" and events[-1]["event"] == "stop", "observer terminal missing")
-    require(events[0]["source"] == source and events[0]["runId"] == nonce and events[0]["tenant"] == tenant
-            and events[0]["scope"] == "setup", "observer sample provenance")
-    require(events[-1]["reason"] == "parentEnded" and events[-1]["finalSampleStatus"] == "usable", "observer stop incomplete")
-    samples = [e for e in events if e["event"] == "sample"]
-    bad = [e["event"] for e in events if e["event"] in ("sampleUnavailable", "unavailable") or e.get("truncated")]
+def sample_candidates(samples, extended):
     require(samples, "no usable samples")
-    plan_events = [e for e in events if e["event"] == "confirmPlanMetadata"]
-    require(len(plan_events) == 1, "missing/duplicate plan metadata attempt")
-    plan = plan_events[0]
-    require(utc(plan["startedUtc"]) >= utc(samples[-1]["utc"]) and utc(plan["utc"]) <= utc(events[-1]["utc"]),
-            "plan cache read not after final sample")
     candidates = {}
     for sample in samples:
+        require(utc(sample["startedUtc"]) <= utc(sample["utc"])
+                and sample["truncated"] is False and isinstance(sample["rows"], list),
+                "invalid or truncated SQL sample")
         for row in sample["rows"]:
-            require("statementHash" in row and "queryHash" in row and "queryPlanHash" in row
-                    and "requestStatus" in row and "requestCommand" in row and "transactionId" in row,
-                    "missing extended sample columns")
+            require(type(row["spid"]) is int and row["spid"] > 0, "invalid sample SPID")
+            for name in ("requestId", "cpuMs", "elapsedMs", "logicalReads"):
+                require(type(row[name]) is int and row[name] >= 0, "invalid sample " + name)
+            require(all(name in row for name in (
+                "planHandle", "statementHash", "queryHash", "queryPlanHash", "statementStartOffset",
+                "statementEndOffset", "requestStatus", "requestCommand", "connectionId", "transactionId")),
+                "missing extended sample columns")
             for name, digits in (("statementHash", 64), ("queryHash", 16), ("queryPlanHash", 16)):
                 require(row[name] is None or hex_id(row[name], digits), "invalid sample hash")
+            handle = row["planHandle"]
+            require(handle is None or (isinstance(handle, str) and len(handle) <= 128 and len(handle) % 2 == 0
+                    and re.fullmatch(r"[0-9a-fA-F]*", handle)), "invalid sample plan handle")
+            for name, minimum in (("statementStartOffset", 0), ("statementEndOffset", -1), ("transactionId", 0)):
+                require(row[name] is None or (type(row[name]) is int and row[name] >= minimum), "invalid sample " + name)
+            require(row["connectionId"] is None or (isinstance(row["connectionId"], str) and re.fullmatch(
+                r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", row["connectionId"])),
+                "invalid sample connection identity")
+            if extended:
+                # These CASE projections always return an allowlisted string.
+                # All-null legacy columns cannot prove extended SQL ran, even
+                # if a mode label was mistakenly added to a basic collector.
+                require(row["requestStatus"] in (
+                    "running", "runnable", "suspended", "sleeping", "background", "rollback", "pending", "other")
+                    and row["requestCommand"] in (
+                    "SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "EXECUTE RPC",
+                    "COMMIT TRANSACTION", "ROLLBACK TRANSACTION", "other"),
+                    "invalid extended sample request status/command")
             key = plan_key(row)
             if key is not None:
                 candidates[key] = max(candidates.get(key, 0), row["cpuMs"])
+    return candidates
+
+
+def plan_metadata(events, samples, candidates, database_id):
+    plans = [e for e in events if e["event"] == "confirmPlanMetadata"]
+    require(len(plans) == 1, "missing/duplicate plan metadata attempt")
+    require(candidates is not None, "plan metadata cannot be validated without valid samples")
+    plan = plans[0]
+    require(utc(samples[-1]["utc"]) <= utc(plan["startedUtc"]) <= utc(plan["utc"]) <= utc(events[-1]["utc"]),
+            "plan cache read not after final sample")
+    require(type(plan["candidateCount"]) is int and type(plan["candidateOverflow"]) is bool,
+            "invalid plan candidate accounting")
+    require(isinstance(plan["selected"], list), "invalid selected plan array")
     selected = [plan_key(k) for k in plan["selected"]]
-    require(None not in selected and len(selected) <= 16, "invalid selected plan keys")
+    require(None not in selected and len(selected) == len(set(selected)) <= 16, "invalid selected plan keys")
+    bad = []
     if not plan["candidateOverflow"]:
         require(plan["candidateCount"] == len(candidates), "plan candidate count mismatch")
         expected = sorted(candidates, key=lambda k: (-candidates[k], k))[:16]
@@ -136,13 +157,19 @@ def observer(directory, tenant, source, nonce):
         bad.append("planCandidateOverflow")
     cache = {}
     if plan["status"] in ("observed", "noPlanHandleObserved"):
+        require((plan["status"] == "noPlanHandleObserved") == (len(selected) == 0),
+                "plan status/selected handles mismatch")
         rows = plan["rows"]
+        require(isinstance(rows, list), "invalid cached metadata array")
         same_inventory(selected, [plan_key(r) for r in rows], "cached metadata inventory")
         for row in rows:
             require(row["cacheStatus"] in ("MATCHED", "CACHE_MISS_OR_OTHER_DB", "STATEMENT_CACHE_MISS"),
                     "invalid cache status")
+            for name in ("queryHash", "queryPlanHash"):
+                require(row[name] is None or hex_id(row[name], 16), "invalid cached plan hash")
             if row["cacheStatus"] == "MATCHED":
                 require(type(row["databaseId"]) is int and row["databaseId"] > 0, "cache database missing")
+                require(database_id is None or row["databaseId"] == database_id, "cached plan database mismatch")
                 for name in ("compileCpuMs", "compileTimeMs", "compileMemoryKb", "executionCount",
                              "lastWorkerUs", "lastElapsedUs", "lastLogicalReads"):
                     require(row[name] is None or (type(row[name]) is int and row[name] >= 0),
@@ -151,10 +178,55 @@ def observer(directory, tenant, source, nonce):
     else:
         require(plan["status"] == "unavailable", "unknown cache observation result")
         bad.append("planMetadataUnavailable")
-    return samples, cache, {"tenant": tenant, "samples": len(samples), "gaps": bad,
-                            "candidateCount": plan["candidateCount"], "selected": len(selected),
-                            "cacheMatched": sum(r["cacheStatus"] == "MATCHED" for r in cache.values()),
-                            "cacheStatus": plan["status"]}
+    return cache, {"candidateCount": plan["candidateCount"], "selected": len(selected),
+                   "cacheMatched": sum(r["cacheStatus"] == "MATCHED" for r in cache.values()),
+                   "cacheStatus": plan["status"]}, bad
+
+
+def observer(directory, tenant, source, nonce, database_id=None):
+    prefix = directory / f"d2-peer-setup-{tenant}"
+    startup = load(Path(str(prefix) + "-observer.json"))
+    cleanup = load(Path(str(prefix) + "-cleanup.json"))
+    for record in (startup, cleanup):
+        require(record["source"] == source and record["runId"] == nonce and record["tenant"] == tenant
+                and record["scope"] == "setup", "observer identity mismatch")
+    require(startup["status"] == "ready" and cleanup["exitCode"] == 0
+            and cleanup["cleanup"] != "unconfirmed", "observer startup/reap incomplete")
+    events = [json.loads(s) for s in Path(str(prefix) + "-sql.ndjson").read_text(encoding="utf-8-sig").splitlines()]
+    require(all(isinstance(e, dict) for e in events), "invalid observer event")
+    require(events and events[0]["event"] == "start" and events[-1]["event"] == "stop", "observer terminal missing")
+    require(events[0]["source"] == source and events[0]["runId"] == nonce and events[0]["tenant"] == tenant
+            and events[0]["scope"] == "setup", "observer sample provenance")
+    require(events[-1]["reason"] == "parentEnded" and events[-1]["finalSampleStatus"] == "usable", "observer stop incomplete")
+    raw_samples = [e for e in events if e["event"] == "sample"]
+    bad = [e["event"] for e in events if e["event"] in ("sampleUnavailable", "unavailable") or e.get("truncated")]
+    available = [e for e in events if e["event"] == "available"]
+    mode = events[0].get("observationMode")
+    mode_ok = len(available) == 1 and mode == available[0].get("observationMode") == "confirmStatementPlan"
+    if not mode_ok:
+        bad.append("extended Confirm observation mode missing, basic or inconsistent")
+    samples, candidates = [], None
+    try:
+        candidates = sample_candidates(raw_samples, mode_ok)
+        if mode_ok:
+            samples = raw_samples
+    except (KeyError, TypeError, ValueError) as exc:
+        bad.append("SQL samples unavailable: " + type(exc).__name__ + ": " + str(exc))
+    cache = {}
+    detail = {"candidateCount": None, "selected": 0, "cacheMatched": 0, "cacheStatus": "unavailable"}
+    try:
+        observed_cache, detail, plan_gaps = plan_metadata(events, raw_samples, candidates, database_id)
+        bad.extend(plan_gaps)
+        if mode_ok and samples:
+            cache = observed_cache
+        else:
+            detail = {**detail, "cacheMatched": 0, "cacheStatus": "unavailable"}
+    except (KeyError, TypeError, ValueError) as exc:
+        bad.append("plan metadata unavailable: " + type(exc).__name__ + ": " + str(exc))
+    return samples, cache, {"tenant": tenant, "observationMode": mode, "samples": len(samples),
+                            "rawSampleCount": len(raw_samples), "sampleStatus": "AVAILABLE" if samples else "UNAVAILABLE",
+                            "planMetadataAttempts": sum(e["event"] == "confirmPlanMetadata" for e in events),
+                            "gaps": bad, **detail}
 
 
 def sample_matches(samples, cache, tx, api_start, api_end, dbid):
@@ -323,7 +395,17 @@ def main():
             else:
                 require(snap["readOutcome"] == "NOT_EXECUTED" and snap["rows"] is None, "unexecuted tenant has SQL claims")
                 sql = {}
-            samples, cache, obs = observer(directory, tenant, args.source, nonce)
+            # Observer validity does not determine the independently observed
+            # command outcome. An unavailable/untrusted collector contributes
+            # no rows or cache entries, remains a failing gap, and cannot stop
+            # inspection of the other tenant.
+            try:
+                samples, cache, obs = observer(directory, tenant, args.source, nonce, snap["databaseId"])
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                samples, cache = [], {}
+                obs = {"tenant": tenant, "samples": 0, "rawSampleCount": None, "sampleStatus": "UNAVAILABLE",
+                       "observationMode": None, "candidateCount": None, "selected": 0, "cacheMatched": 0,
+                       "cacheStatus": "unavailable", "gaps": [type(exc).__name__ + ": " + str(exc)]}
             summary["observers"].append(obs)
             summary["gaps"].extend(tenant + ": " + g for g in obs["gaps"])
             for key in sorted(keys, key=lambda k: identities[k]["sceneIndex"]):
@@ -334,7 +416,18 @@ def main():
                     response = load(directory / f"f23209c-{key}-response.json")
                     prov(response, "F23209C_RESPONSE_V1")
                     result = inspect_command(identities[key], clients[key], end, response, records,
-                                             sql[key], snap, samples, cache)
+                                             sql[key], snap, [], {})
+                    result["sampleStatus"] = obs["sampleStatus"]
+                    # Keep valid identity/transport/commit evidence even if a
+                    # separate sample/cache attribution check fails.
+                    try:
+                        starts, ends, _ = transport(records, key, "C2_CONFIRM")
+                        result["matchedSamples"] = sample_matches(
+                            samples, cache, ends[0]["confirmTransaction"], starts[0], ends[0], snap["databaseId"])
+                    except (KeyError, TypeError, ValueError) as exc:
+                        result["sampleStatus"] = "UNAVAILABLE"
+                        result["matchedSamples"] = []
+                        summary["gaps"].append(key + ": sample attribution unavailable: " + type(exc).__name__ + ": " + str(exc))
                     summary["commands"].append(result)
                     if result["clientOutcome"] != "RESPONSE_PARSED" and not result["matchedSamples"]:
                         summary["gaps"].append(key + ": no matched SQL samples on failed Confirm")
@@ -349,7 +442,7 @@ def main():
     (args.root / "f23209c-review.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({**summary, "commands": [
         {k: c[k] for k in ("identity", "clientOutcome", "clientElapsedMs", "apiElapsedMs", "transactionDisposition",
-                           "sqlObserved", "spid", "longestStageIntervals")} | {"matchedSamples": len(c["matchedSamples"])}
+                           "sqlObserved", "spid", "longestStageIntervals", "sampleStatus")} | {"matchedSamples": len(c["matchedSamples"])}
         for c in summary["commands"]]}, indent=2))
     return 0 if summary["diagnostics"] == "COMPLETE" else 1
 

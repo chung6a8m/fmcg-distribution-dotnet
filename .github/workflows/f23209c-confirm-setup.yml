@@ -73,7 +73,10 @@ jobs:
         run: python -B -m unittest discover -s tests/ci -p 'test_f23209*.py' -v
       - name: Verify scoped Confirm transaction trace and exception preservation
         shell: pwsh
-        run: dotnet test --project tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 5 -- --filter-method 'FmcgDms.Api.Tests.D2PeerHttpTraceTests.Confirm_stage_witness_requires_opt_in_route_and_header' --report-trx
+        run: dotnet test --project tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 5 -- --filter-method 'FmcgDms.Api.Tests.D2PeerHttpTraceTests.Confirm_stage_witness_requires_opt_in_route_and_header' --report-trx --results-directory TestResults/f23209c-confirm-markers
+      - name: Verify actual observer child environment and scoped Confirm admission
+        shell: pwsh
+        run: dotnet test --project tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj -c Release --no-build --minimum-expected-tests 42 -- --filter-class 'FmcgDms.Api.Tests.DevSqlObserverEnvironmentTests' --report-trx --results-directory TestResults/f23209c-child-admission
       - name: Verify fixed proxy route allowlist
         working-directory: web
         run: node --test tests/dev-http-proxy.test.mjs
