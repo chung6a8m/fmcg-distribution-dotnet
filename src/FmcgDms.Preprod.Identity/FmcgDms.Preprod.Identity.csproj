@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <InternalsVisibleTo Include="FmcgDms.Preprod.Identity.Tests" />
     <InternalsVisibleTo Include="FmcgDms.Preprod.Identity.SqlServer.Tests" />
