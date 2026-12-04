@@ -186,7 +186,7 @@ export function OwnerBLotWarehouse({ token, identity, offline }: { token: string
       <form onSubmit={e => submit(e, 'quota')} className="panel-content">
         <div className="field"><label htmlFor="owner-b-lot-pair">Cặp kho và SKU đã chuẩn bị</label>
           <select id="owner-b-lot-pair" value={pairKey} disabled={!enabled || !tripId}
-            onChange={e => { setPairKey(e.currentTarget.value); setPrecheck(null) }}>
+            onChange={e => { setPairKey(e.currentTarget.value); setPrecheck(null); setRightId(''); setConfirmed(false) }}>
             <option value="">Chọn cặp kho/SKU</option>{catalog.pairs.map(p =>
               <option key={p.warehouseId + ':' + p.skuId} value={p.warehouseId + ':' + p.skuId}>{p.warehouseCode} · {p.skuCode}</option>)}
           </select></div>

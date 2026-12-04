@@ -63,6 +63,12 @@ test('ordinary workspace warehouse qualification and fresh-browser original reco
     await expect(page.getByRole('button', { name: 'Mở xe 0/0', exact: true })).toBeDisabled()
     await confirmation.check()
     await submit('open', 'Mở xe 0/0', 'B_VEHICLE_OPENED')
+    // Changing the stock pair must invalidate the previously selected right.
+    await pair.selectOption('')
+    await expect(right).toHaveValue('')
+    await expect(page.getByRole('button', { name: 'Nạp hàng theo lô', exact: true })).toBeDisabled()
+    await pair.selectOption(warehouse + ':' + sku)
+    await right.selectOption(receipt.rightId)
     await expect(page.getByLabel('Số lượng nạp B theo lô')).toBeEnabled()
     await page.getByLabel('Số lượng nạp B theo lô').fill('4')
     await submit('load', 'Nạp hàng theo lô', 'MANIFEST_LOADED')

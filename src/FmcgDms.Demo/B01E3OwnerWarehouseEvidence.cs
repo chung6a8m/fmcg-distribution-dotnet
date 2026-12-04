@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Dapper;
 using Microsoft.Data.SqlClient;
@@ -49,6 +50,7 @@ internal static class B01E3OwnerWarehouseEvidence
         var ct = deadline.Token;
         Task? hostTask = null;
         bool passed = false, removed = false;
+        Exception? journeyFailure = null;
         var pairs = new List<Pair>();
         var receipts = new List<BrowserReceipt>();
         var observations = new List<object>();
@@ -144,16 +146,28 @@ internal static class B01E3OwnerWarehouseEvidence
             await Stop(host);
             passed = true;
         }
+        catch (Exception exception)
+        {
+            journeyFailure = exception;
+            throw;
+        }
         finally
         {
+            Exception? cleanupFailure = null;
             try
             {
                 if (hostTask is { IsCompleted: false }) await StopSignal();
+            }
+            catch (Exception exception) { cleanupFailure ??= exception; }
+            try
+            {
                 if (App03DevSession.HasManifest(run.Id))
                     await App03DevSession.Run("Remove", root, source, run.Id);
                 removed = !App03DevSession.HasManifest(run.Id) && !await run.Exists("tenant-a") && !await run.Exists("tenant-b");
+                if (!removed) throw new InvalidOperationException("Owned session cleanup incomplete.");
             }
-            finally
+            catch (Exception exception) { cleanupFailure ??= exception; }
+            try
             {
                 await File.WriteAllTextAsync(Path.Combine(folder, "warehouse-review.json"), JsonSerializer.Serialize(new
                 {
@@ -166,6 +180,14 @@ internal static class B01E3OwnerWarehouseEvidence
                     paymentWitness = "AUTHORITY_CONTRACT_ONLY", integratedLotJourney = "NOT_VERIFIED",
                     pairs, receipts, observations, processIds, databaseStages, denials, removed
                 }, Json));
+            }
+            catch (Exception exception) { cleanupFailure ??= exception; }
+            if (cleanupFailure is not null)
+            {
+                if (journeyFailure is not null)
+                    Console.Error.WriteLine("B01E.3 secondary finalization failure: " + cleanupFailure.GetType().Name);
+                else
+                    ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
             }
         }
         Require(passed && removed, "Owner warehouse qualification or owned cleanup failed.");
