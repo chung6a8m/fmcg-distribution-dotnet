@@ -341,6 +341,68 @@ class F23209CReviewTests(unittest.TestCase):
                 self.assert_outcomes(result)
                 self.assertEqual(sum(len(c["matchedSamples"]) for c in result["commands"]), 7)
 
+    def test_unknown_statement_offsets_keep_request_samples_without_cache_attribution(self):
+        row = self.evidence.events["tenant-a"][2]["rows"][0]
+        for start, end in ((-1, -1), (None, None)):
+            with self.subTest(offsets=(start, end)):
+                row.update(statementStartOffset=start, statementEndOffset=end, cpuMs=999)
+                original = dict(row)
+                code, result = self.evidence.review()
+                self.assertEqual(code, 0, result["gaps"])
+                self.assert_outcomes(result)
+                self.assertEqual(sum(len(c["matchedSamples"]) for c in result["commands"]), 14)
+                observer = next(o for o in result["observers"] if o["tenant"] == "tenant-a")
+                self.assertEqual(observer["statementOffsetsUnavailableRows"], 1)
+                match = result["commands"][0]["matchedSamples"][0]
+                self.assertEqual(match["statementAttribution"], "UNAVAILABLE_OFFSETS")
+                self.assertEqual(match["cacheMatch"], "NO_CACHE_METADATA")
+                self.assertIsNone(match["cacheMetadata"])
+                self.assertEqual(match["sample"], original)
+                self.assertEqual(row, original)
+
+    def test_only_unknown_offsets_report_explicit_no_plan_handle(self):
+        for event in self.evidence.events["tenant-a"]:
+            if event["event"] == "sample":
+                for row in event["rows"]:
+                    row.update(statementStartOffset=-1, statementEndOffset=-1)
+            elif event["event"] == "confirmPlanMetadata":
+                event.update(status="noPlanHandleObserved", candidateCount=0, selected=[], rows=[])
+        code, result = self.evidence.review()
+        self.assertEqual(code, 0, result["gaps"])
+        self.assert_outcomes(result)
+        observer = next(o for o in result["observers"] if o["tenant"] == "tenant-a")
+        self.assertEqual(observer["statementOffsetsUnavailableRows"], 7)
+        self.assertEqual(observer["candidateCount"], 0)
+        self.assertEqual(observer["cacheStatus"], "noPlanHandleObserved")
+        for command in result["commands"]:
+            if command["identity"]["tenant"] == "tenant-a":
+                self.assertEqual(len(command["matchedSamples"]), 1)
+                match = command["matchedSamples"][0]
+                self.assertEqual(match["statementAttribution"], "UNAVAILABLE_OFFSETS")
+                self.assertIsNone(match["cacheMetadata"])
+
+    def test_invalid_statement_offsets_remain_failing_gaps(self):
+        row = self.evidence.events["tenant-a"][2]["rows"][0]
+        for start, end in ((-2, -1), (False, -1), ("0", -1), (0, -2), (4, 2)):
+            with self.subTest(offsets=(start, end)):
+                row.update(statementStartOffset=start, statementEndOffset=end)
+                code, result = self.evidence.review()
+                self.assertEqual(code, 1)
+                self.assert_outcomes(result)
+                self.assertTrue(any("invalid sample statement" in g for g in result["gaps"]))
+                self.assertEqual(sum(len(c["matchedSamples"]) for c in result["commands"]), 7)
+
+    def test_unknown_offsets_cannot_be_selected_as_cache_key(self):
+        plan = self.evidence.events["tenant-a"][-2]
+        plan["selected"][0]["statementStartOffset"] = -1
+        code, result = self.evidence.review()
+        self.assertEqual(code, 1)
+        self.assert_outcomes(result)
+        self.assertTrue(any("invalid selected plan keys" in g for g in result["gaps"]))
+        self.assertEqual(sum(len(c["matchedSamples"]) for c in result["commands"]), 14)
+        self.assertTrue(all(s["cacheMetadata"] is None for c in result["commands"]
+                            if c["identity"]["tenant"] == "tenant-a" for s in c["matchedSamples"]))
+
     def test_invalid_cache_hash_or_database_keeps_independent_outcome(self):
         row = self.evidence.events["tenant-a"][-2]["rows"][0]
         for field, value in (("queryHash", "invalid"), ("databaseId", 999)):

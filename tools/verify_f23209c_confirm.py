@@ -82,6 +82,11 @@ def sql_outcome(row, identity):
     return "NONTERMINAL_OBSERVED", None
 
 
+def statement_offsets_available(row):
+    start, end = row.get("statementStartOffset"), row.get("statementEndOffset")
+    return type(start) is int and start >= 0 and type(end) is int and (end == -1 or end >= start)
+
+
 def plan_key(row):
     if not isinstance(row, dict):
         return None
@@ -89,7 +94,7 @@ def plan_key(row):
     start, end = row.get("statementStartOffset"), row.get("statementEndOffset")
     if (not isinstance(h, str) or len(h) < 2 or len(h) > 128 or len(h) % 2
             or not re.fullmatch(r"[0-9a-fA-F]+", h) or not int(h, 16)
-            or type(start) is not int or type(end) is not int or start < 0 or (end != -1 and end < start)):
+            or not statement_offsets_available(row)):
         return None
     return h.upper(), start, end
 
@@ -114,8 +119,14 @@ def sample_candidates(samples, extended):
             handle = row["planHandle"]
             require(handle is None or (isinstance(handle, str) and len(handle) <= 128 and len(handle) % 2 == 0
                     and re.fullmatch(r"[0-9a-fA-F]*", handle)), "invalid sample plan handle")
-            for name, minimum in (("statementStartOffset", 0), ("statementEndOffset", -1), ("transactionId", 0)):
+            # The hosted DMV capture includes start/end=-1/-1. Preserve its
+            # request counters, but never turn unknown offsets (or the raw
+            # fallback batch hash/family) into a statement/cache identity.
+            for name, minimum in (("statementStartOffset", -1), ("statementEndOffset", -1), ("transactionId", 0)):
                 require(row[name] is None or (type(row[name]) is int and row[name] >= minimum), "invalid sample " + name)
+            start, end = row["statementStartOffset"], row["statementEndOffset"]
+            require(start is None or end is None or start == -1 or end == -1 or end >= start,
+                    "invalid sample statement offset order")
             require(row["connectionId"] is None or (isinstance(row["connectionId"], str) and re.fullmatch(
                 r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", row["connectionId"])),
                 "invalid sample connection identity")
@@ -225,6 +236,9 @@ def observer(directory, tenant, source, nonce, database_id=None):
         bad.append("plan metadata unavailable: " + type(exc).__name__ + ": " + str(exc))
     return samples, cache, {"tenant": tenant, "observationMode": mode, "samples": len(samples),
                             "rawSampleCount": len(raw_samples), "sampleStatus": "AVAILABLE" if samples else "UNAVAILABLE",
+                            "statementOffsetsUnavailableRows": sum(
+                                not statement_offsets_available(row) for sample in samples for row in sample["rows"])
+                                if samples else None,
                             "planMetadataAttempts": sum(e["event"] == "confirmPlanMetadata" for e in events),
                             "gaps": bad, **detail}
 
@@ -253,6 +267,8 @@ def sample_matches(samples, cache, tx, api_start, api_end, dbid):
             else:
                 match = plan["cacheStatus"] if plan else "NO_CACHE_METADATA"
             matches.append({"startedUtc": sample["startedUtc"], "utc": sample["utc"], "sample": row,
+                            "statementAttribution": "OFFSETS_AVAILABLE" if statement_offsets_available(row)
+                                else "UNAVAILABLE_OFFSETS",
                             "cacheMatch": match, "cacheMetadata": plan})
     return matches
 
@@ -308,7 +324,7 @@ def inspect_command(identity, start, end, response, records, row, snap, samples,
             "proxyPhases": sorted(proxy), "sqlObserved": observed, "sourceId": source_id,
             "transactionDisposition": disposition, "spid": tx["spid"], "clientConnectionId": tx["clientConnectionId"],
             "stages": stages, "longestStageIntervals": phase_times[:5], "matchedSamples": matches,
-            "note": "CPU is cumulative request CPU; sampled statement/hash and cache metadata are not proof of compilation/execution causation."}
+            "note": "CPU is cumulative request CPU; sampled statement/hash and cache metadata are not proof of compilation/execution causation. With unavailable offsets, raw hash/family are batch context only."}
 
 
 def main():
