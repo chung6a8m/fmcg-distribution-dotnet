@@ -77,7 +77,8 @@ if (!app03A1 && app.Environment.IsEnvironment("IntegrationTest")
     && app.Configuration.GetValue<bool>("App02D2:PeerWitness")
     && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
     && Environment.GetEnvironmentVariable("RUNNER_OS") == "Windows")
-    app.Use(next => context => D2PeerHttpTrace.Observe(context, () => next(context), Console.WriteLine));
+    app.Use(next => context => D2PeerHttpTrace.Observe(context, () => next(context), Console.WriteLine,
+        app02d2 && Environment.GetEnvironmentVariable("FMCG_F23209_WITNESS") == "1"));
 
 // Do not reveal misrouted tenant connection information or allow a fallback DB.
 app.Use(async (context, next) =>
