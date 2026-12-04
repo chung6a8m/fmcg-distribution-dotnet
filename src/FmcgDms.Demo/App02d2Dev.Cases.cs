@@ -9,7 +9,7 @@ internal sealed partial class App02d2Dev
     private async Task<Reply> NoEffect(string tenant, object request, string label, string role = "sales")
     {
         string before = await D2Sql.Fingerprint(run, tenant);
-        var outcome = await Send(tenant, HttpMethod.Post, Sales, request, role);
+        var outcome = await Send(tenant, HttpMethod.Post, Sales, request, role, diagnosticLabel: label);
         Verify(outcome.Denied, true, $"{label}: HTTP {outcome.Http}, status {outcome.Status}, reason {outcome.Reason}");
         Verify(outcome.Source, (Guid?)null, label + " has no source");
         Verify(await D2Sql.Fingerprint(run, tenant), before, label + " preserves protected SQL rows");
@@ -81,9 +81,13 @@ internal sealed partial class App02d2Dev
 
     private async Task IdentityCase(string tenant)
     {
+        peerWitness?.SelectPhase("f232-identity-seed");
         var s = await d1.SeedD2(tenant, "D2-08", withOutlet: true);
+        peerWitness?.SelectPhase("f232-identity-foreign-seed");
         var other = await d1.SeedD2(tenant, "D2-08-FOREIGN", withOutlet: true);
+        peerWitness?.SelectPhase("f232-identity-cash");
         var input = Request(s, await d1.SeedD2Cash(s, 60), 60);
+        peerWitness?.SelectPhase("f232-identity-negative");
         foreach (var (invalid, label) in new[]
         {
             (input with { CustomerId = other.Customer }, "Wrong Customer"),
@@ -189,14 +193,20 @@ internal sealed partial class App02d2Dev
     private async Task RaceCase(string tenant, bool grantRace)
     {
         string id = grantRace ? "D2-12" : "D2-11";
+        if (grantRace) peerWitness?.SelectPhase("f232-race-seed");
         var s = await d1.SeedD2(tenant, id);
+        if (grantRace) peerWitness?.SelectPhase("f232-race-bank-inputs");
         var inputs = new List<D2Request>();
         for (int i = 0; i < 2; i++)
             inputs.Add(grantRace
                 ? Request(s, qty: 8) with { PendingBankEvidenceRef = await d1.SeedD2Bank(s, 80) }
                 : Request(s, await d1.SeedD2Cash(s, 60), 60, 6) with { TripManifestLineId = s.B10 });
+        if (grantRace) peerWitness?.SelectPhase("f232-race-opening");
         var opening = await D2Sql.Read(run, s);
-        var replies = await Task.WhenAll(inputs.Select(r => Send(tenant, HttpMethod.Post, Sales, r)));
+        if (grantRace) peerWitness?.SelectPhase("f232-race-post");
+        var replies = await Task.WhenAll(inputs.Select((r, index) => Send(tenant, HttpMethod.Post, Sales, r,
+            diagnosticPhase: grantRace ? $"f232-race-arm-{index + 1}" : null)));
+        if (grantRace) peerWitness?.SelectPhase("f232-race-reconcile");
         Verify(replies.Count(x => x.Applied), 1, "Exactly one concurrent winner");
         Verify(replies.Count(x => x.Denied), 1, "Exactly one concurrent rejection");
         int winner = Array.FindIndex(replies, x => x.Applied);
