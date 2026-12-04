@@ -1,0 +1,16 @@
+# F232-09 — D2 identity and credit race diagnostic-only candidate
+
+Base: PR #232 source `7491d39c028aa3661fd8f6014d6a3e5178727365`; historical required APP-00A run 47250281532, attempts 1 and 2. [Independent recurrence report](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/232#issuecomment-7400380953). The two original failures (D2-08/A outlet from different customer and D2-12/A credit race) are retained.
+
+## Scope and limits
+- Separate investigation branch; no merge intent and no change to required workflow definitions, application runtime, business snapshot, permissions, migration, oracle, original timeout or retry behavior.
+- Hosted opt-in only: `FMCG_D2_PEER_WITNESS=1` and `FMCG_F23209_WITNESS=1`. Reuse the existing two owned LocalDB observers and correlation headers. Start on four scopes D2-08/12 A/B; preserve the original complete D.2 execution and all 36 cases, including original Chromium acceptance. The observer and additional receipt writes may perturb timing; a clean run does not prove a fix.
+- Identity phases retain original seeding, negative cases and labels; the two concurrent race arms have distinct phase labels without serializing them. Capture original request identity (allowlisted properties only) and correlated start/end even on transport failure. Record the case phase before setup, bank witness creation, opening, race POST and reconciliation.
+- One bounded read-only SQL snapshot after the original case completes or fails, before scratch removal. Verify ownership and nonce on the same connection and use the existing read-only oracle user; no fallback/retry. Capture command rows, terminal states, source, sales/AR/grant effects and pending witness use. Observation of no row is not proof of rollback. Do not resend a command. A diagnostic failure cannot turn an original scenario into PASS; independently verify diagnostic completeness.
+- Job logs supply API and proxy lifecycle for each correlation ID. SQL observer brackets provide temporal wait/blocker context, not a unique HTTP-to-SPID attribution; no claim that observed SQL state alone establishes a causal root cause. Independent review must join actual job logs to client receipts and raw SQL, retain gaps, and distinguish observation from inference.
+
+## Hosted validation
+Single branch-scoped push run; original D.2 scenario only (not APP-00A rerun), unchanged browser/SQL acceptance. A Python verifier checks exact source/run/attempt, four scope receipts, original 36-case report, phase inventory, terminal pairs, original command identity, SQL rows, race winners and loser witness, and both observer lifecycle brackets. Separate summary `TestResults/f23209-diagnostic-review.json` does not certify root cause or Full CI. Upload all raw TestResults and D.2 browser files on failure. Review original scenario result and diagnostic status separately. If setup fails, observer coverage is incomplete, or no timeout recurs, do not infer root cause or automatically repeat. A targeted follow-up needs specific evidence-based justification.
+
+## Disposition
+SOURCE_CANDIDATE / HOSTED_PENDING / NO_MERGE_INTENT. PR #232 remains Draft/HOLD, OWNER_LOT_WRITE_DISABLED and persistent positive launcher qualification blocked. No production/physical claim. No root cause or remediation claim.
