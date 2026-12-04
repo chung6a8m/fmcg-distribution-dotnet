@@ -9,7 +9,7 @@ namespace FmcgDms.Demo;
 // One managed child per tenant. A child cannot open a database until its parent
 // attaches the kill-on-close job and sends the start handshake. No arbitrary
 // server, database, query, destination or secrets are accepted by the child.
-internal sealed class DevSqlObserver : IAsyncDisposable
+internal sealed partial class DevSqlObserver : IAsyncDisposable
 {
     private const string Marker = "DEV_SQL_OBSERVER_V1 ";
     private static readonly ConcurrentDictionary<string, byte> UnsafeRuns = new(StringComparer.Ordinal);
@@ -390,6 +390,10 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 connection = ConnectionEvidence(), utc = DateTimeOffset.UtcNow });
             Emit("sample-loop");
             bool first = true;
+            bool confirmPlanWitness = profile == "app02d2" && scope == "setup" && D2PeerWitness.F232ConfirmEnabled;
+            var planCandidates = new Dictionary<ConfirmPlanKey, int>();
+            bool candidateOverflow = false;
+            string sampleSql = confirmPlanWitness ? ConfirmSampleSql : SampleSql;
             reason = "deadline";
             while (!ct.IsCancellationRequested)
             {
@@ -399,7 +403,15 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 string sampleStatus;
                 try
                 {
-                    var rows = (await db.QueryAsync<SqlRow>(new CommandDefinition(SampleSql, commandTimeout: 1, cancellationToken: ct))).ToArray();
+                    var rows = (await db.QueryAsync<SqlRow>(new CommandDefinition(sampleSql, commandTimeout: 1, cancellationToken: ct))).ToArray();
+                    if (confirmPlanWitness)
+                        foreach (var row in rows.Take(32))
+                        {
+                            if (!TryConfirmPlanKey(row, out var key)) continue;
+                            if (planCandidates.TryGetValue(key, out int prior)) planCandidates[key] = Math.Max(prior, row.CpuMs);
+                            else if (planCandidates.Count < 256) planCandidates.Add(key, row.CpuMs);
+                            else candidateOverflow = true;
+                        }
                     foreach (var row in rows)
                         if (row.WaitType.Length > 80 || row.WaitType.Any(c => !(c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_'))) row.WaitType = "other";
                     bool truncated = rows.Length > 32;
@@ -420,6 +432,8 @@ internal sealed class DevSqlObserver : IAsyncDisposable
                 if (finalSample) { reason = "parentEnded"; break; }
                 await Task.WhenAny(stop, Task.Delay(250, ct));
             }
+            if (confirmPlanWitness && reason == "parentEnded")
+                await CaptureConfirmPlanMetadata(db, planCandidates, candidateOverflow, ct, Row);
             Row(new { @event = "stop", reason, finalSampleStatus, utc = DateTimeOffset.UtcNow });
             return reason == "parentEnded" ? 0 : 1;
         }
@@ -459,6 +473,16 @@ internal sealed class DevSqlObserver : IAsyncDisposable
         public string Family { get; set; } = "";
         public string LockKind { get; set; } = "";
         public string LockObject { get; set; } = "";
+        public string? PlanHandle { get; set; }
+        public string? QueryHash { get; set; }
+        public string? QueryPlanHash { get; set; }
+        public string? StatementHash { get; set; }
+        public int? StatementStartOffset { get; set; }
+        public int? StatementEndOffset { get; set; }
+        public string? RequestStatus { get; set; }
+        public string? RequestCommand { get; set; }
+        public Guid? ConnectionId { get; set; }
+        public long? TransactionId { get; set; }
     }
 
     private const string SampleSql = """
