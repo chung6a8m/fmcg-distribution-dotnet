@@ -105,7 +105,8 @@ internal static class B01E3OwnerWarehouseEvidence
             await Stop(host);
 
             host = await Open("Resume", true);
-            Require(loadedState.SequenceEqual(await DevF01Evidence.Capture(run, ProtectedTables)), "Resume changed loaded business state.");
+            var resumedState = await DevF01Evidence.Capture(run, ProtectedTables);
+            Require(loadedState.SequenceEqual(resumedState), "Resume changed loaded business state.");
             foreach (var pair in pairs)
             {
                 string token = WarehouseToken(host, pair.Tenant);
