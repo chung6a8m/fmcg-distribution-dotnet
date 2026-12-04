@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile, writeFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 
 const app03 = '/api/synthetic/app03'
 const c1 = '/api/synthetic/app02c1'
@@ -10,7 +11,7 @@ const guid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 type Write = { name: string; path: string; commandId: string; id: string;
   input: Record<string, unknown>; outcome: Record<string, unknown> }
 type Stage = { runId: string; phase: string; tenant: string; businessDate: string; writes: Write[]; posts: string[];
-  reads: { name: string; status: number }[]; completed: boolean }
+  reads: { name: string; status: number; data: unknown }[]; completed: boolean }
 const { APP02C1_RUN_ID: run, B01E3_OWNER_PHASE: phase, B01E3_OWNER_DATE: date,
   B01E3_OWNER_DIR: directory, B01E3_OWNER_A: salesA, B01E3_OWNER_B: salesB,
   B01E3_OWNER_CHECKER_A: checkerA, B01E3_OWNER_CHECKER_B: checkerB } = process.env
@@ -64,12 +65,13 @@ for (const tenant of ['tenant-a', 'tenant-b'] as const) {
     }
     async function read(name: string, path: string, token = sales, status = 200) {
       const response = await request.get(path, { headers: { Authorization: 'Bearer ' + token } })
-      stage.reads.push({ name, status: response.status() })
+      const data = response.status() === 200 ? await response.json() : null
+      stage.reads.push({ name, status: response.status(), data })
       await publish()
       expect(response.status()).toBe(status)
-      return status === 200 ? await response.json() : null
+      return data
     }
-    async function original(p: string, t = tenant) {
+    async function original(p: string, t: 'tenant-a' | 'tenant-b' = tenant) {
       const value = JSON.parse(await readFile(join(directory!, p + '-' + t + '.json'), 'utf8')) as Stage
       expect(value).toMatchObject({ runId: run, phase: p, tenant: t, completed: true })
       return value
@@ -198,6 +200,14 @@ for (const tenant of ['tenant-a', 'tenant-b'] as const) {
       expect(Number(pair.value)).toBe(120000)
       for (const name of ['early', 'late']) {
         const row = write(writes, name)
+        const input = row.input as { commandId: string; warehouseId: string; sourceNumber: string; note: string | null;
+          confirmed: boolean; lines: { skuId: string; quantity: string; lotCode: string; expiry: string; unitCost: string }[] }
+        const fields = ['APP03-GR-v1', tenant, 'c1-dev-sales', input.commandId, input.warehouseId,
+          input.sourceNumber, input.note, input.confirmed ? '1' : '0', String(input.lines.length),
+          ...input.lines.flatMap(l => [l.skuId, l.quantity, l.lotCode, l.expiry, l.unitCost])]
+        const hash = createHash('sha256').update(fields.map(v => v === null ? '-' : Buffer.from(v, 'utf8').toString('base64')).join('\n')).digest('hex')
+        expect(await read('lookup-' + name, gr + '/commands/' + row.commandId + '?hash=' + hash))
+          .toMatchObject({ id: row.id, code: 'APPLIED', replayed: true })
         const receipt = await read('receipt-' + name, gr + '/' + row.id)
         expect(receipt.header.id).toBe(row.id)
         expect(receipt.lines).toHaveLength(1)
