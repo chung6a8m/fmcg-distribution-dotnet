@@ -6,7 +6,8 @@ namespace FmcgDms.Demo;
 internal sealed record App03DevHost(HttpClient Client, string WebUrl, string SourceToken, int ApiPid, int VitePid,
     string PeerToken, string FinanceToken, string ExpiredToken, string ReceiverToken, string CashierToken, string QaToken, IReadOnlyDictionary<string, string>? FinanceCredentials = null,
     IReadOnlyDictionary<string, string>? CloseCredentials = null,
-    string? CommercialCheckerToken = null, string? PeerCommercialCheckerToken = null);
+    string? CommercialCheckerToken = null, string? PeerCommercialCheckerToken = null,
+    string? PeerReceiverToken = null);
 
 internal sealed class App03DevSession
 {
@@ -121,6 +122,12 @@ internal sealed class App03DevSession
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 warehouse requires Windows LocalDB.");
             await B01E3OwnerWarehouseEvidence.Run(root, source);
+            return;
+        }
+        if (operation == "VerifyB01E3W1Address")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W1 requires Windows LocalDB.");
+            await B01E3W1AddressEvidence.Run(root, source);
             return;
         }
         if (operation == "VerifyB01E3Admission")
