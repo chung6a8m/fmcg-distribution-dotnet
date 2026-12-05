@@ -315,21 +315,35 @@ internal static class B01E3W1AddressEvidence
                 (SELECT COUNT(*) FROM dbo.D2ShipToBinding WHERE TenantId<>@Tenant AND SelectionId=@Selection) Peer
                 """, new { Tenant = subject.Tenant, subject.Customer, subject.Selection, Snapshot = row.Snapshot,
                     Command = receipt.CommandId, subject.Actor }, cancellationToken: ct));
+            // Two physically separate tenant databases: a WHERE TenantId<>@Tenant
+            // query in the source database alone cannot prove peer containment.
+            string peerTenant = DemoRun.Tenants.Single(x => x != subject.Tenant);
+            await run.Verify(peerTenant, app03Session: true);
+            await using var peerDb = new SqlConnection(run.Connection(peerTenant));
+            int peerRows = await peerDb.QuerySingleAsync<int>(new CommandDefinition("""
+                SELECT (SELECT COUNT(*) FROM dbo.C1ShipToSelection WHERE Id=@Selection)
+                    + (SELECT COUNT(*) FROM dbo.C1Command WHERE CommandId=@Command AND Kind='B01E3_ADDRESS_BIND')
+                    + (SELECT COUNT(*) FROM dbo.ShipToSnapshot WHERE Id=@Snapshot)
+                    + (SELECT COUNT(*) FROM dbo.D2ShipToBinding WHERE SelectionId=@Selection OR ShipToSnapshotId=@Snapshot)
+                """, new { Selection = subject.Selection, Command = receipt.CommandId, Snapshot = row.Snapshot },
+                cancellationToken: ct));
+            int crossTenantCount = counts.Peer + peerRows;
             Require(hashMatch && row.Snapshot == receipt.SnapshotId && row.Actor == subject.Actor
                 && counts.Bindings == 1 && counts.Snapshots == 1 && counts.Commands == 1
                 && counts.Sales == 0 && counts.Cash == 0 && counts.Receivables == 0
-                && counts.CashReceipts == 0 && counts.Peer == 0, "W1 independent SQL mismatch.");
+                && counts.CashReceipts == 0 && crossTenantCount == 0, "W1 independent SQL mismatch.");
             return new(subject.Tenant, phase, subject.Trip, subject.Customer, subject.Selection,
                 receipt.CommandId, row.Snapshot, row.Actor, row.Recipient, row.Address,
                 counts.Bindings, counts.Snapshots, counts.Commands, counts.Sales,
-                counts.Cash, counts.Receivables, counts.CashReceipts, counts.Peer, hashMatch,
+                counts.Cash, counts.Receivables, counts.CashReceipts, crossTenantCount, hashMatch,
                 Convert.ToBase64String(row.RequestHash));
         }
     }
     private static string Sales(App03DevHost h, string tenant) =>
         tenant == "tenant-a" ? h.SourceToken : h.PeerToken;
     // Peer token may also be Sales+Warehouse; use warehouse-only receiver for denial.
-    private static string Warehouse(App03DevHost h, string tenant) => h.ReceiverToken;
+    private static string Warehouse(App03DevHost h, string tenant) => tenant == "tenant-a"
+        ? h.ReceiverToken : h.PeerReceiverToken ?? throw new InvalidOperationException("Tenant-b receiver credential missing.");
     private static void Require(bool passed, string reason)
     {
         if (!passed) throw new InvalidOperationException(reason);

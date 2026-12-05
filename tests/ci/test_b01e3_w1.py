@@ -51,6 +51,25 @@ class W1VerifierTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     w1.verify_binding(x, y, z, subject)
 
+    def test_junit_must_prove_original_browser_case_passed(self):
+        valid = ('<testsuites tests="1" failures="0" errors="0" skipped="0">'
+                 '<testsuite tests="1" failures="0" errors="0" skipped="0">'
+                 '<testcase name="ordinary writer binds immutable C1 selection and recovers after new host">'
+                 '</testcase></testsuite></testsuites>')
+        self.assertTrue(w1.verify_junit(valid))
+        invalid = [
+            valid.replace('failures="0"', 'failures="1"', 1),
+            valid.replace('errors="0"', 'errors="1"', 1),
+            valid.replace('skipped="0"', 'skipped="1"', 1),
+            valid.replace('tests="1"', 'tests="0"', 1),
+            valid.replace('</testcase>', '<error message="timeout"/></testcase>'),
+            valid.replace('name="ordinary writer', 'name="another test', 1),
+        ]
+        for mutated in invalid:
+            with self.subTest(mutated=mutated):
+                with self.assertRaises(AssertionError):
+                    w1.verify_junit(mutated)
+
     def test_invalid_guid_is_refused(self):
         with self.assertRaises(AssertionError):
             w1.uid("00000000-0000-0000-0000-000000000000")

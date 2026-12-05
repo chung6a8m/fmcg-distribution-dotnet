@@ -37,3 +37,11 @@ The W1 screen is `/work/b-address`, visible only with **`ownerBAddressBinding` +
 ## Local developer test
 
 Run W1 only against the **fresh owner-run scratch session**, never against another local DEV database. `VerifyB01E3W1Address` creates its own GUID-named pair and removes those only. No automatic retry of failed business commands, missing evidence, timeout or Playwright steps. The W1 runner is an admission test and not a persistence/production authorization mechanism.
+
+## Independent review — 2026-12-05
+
+- **F235-01 (P1, source remediation):** Hosted APP-00A on `6b16b499` stopped at resume tenant-a; raw JUnit reports a 120-second `response.json()` timeout after HTTP 200. The initial screen already displayed the bound snapshot. The resume test now checks the initial UI read and performs one explicitly bounded, body-validated original outcome GET without an overlapping refresh; it does not skip the lookup or relax the browser assertion.
+- **F235-02 (P1, evidence):** The raw verifier previously checked JUnit existence without verifying browser success. The gate now parses every JUnit suite and case fail-closed, and hashes the exact captured canonical browser JSON bytes. Added negative-mutation tests.
+- **F235-03 (P2, tenant isolation):** A source-database `TenantId <> @Tenant` count cannot witness a physically separate tenant DB. The SQL evidence now independently reads the verified peer DB for leaked selection/command/snapshot/binding identities. Warehouse-only denial uses a correctly scoped signed tenant-b warehouse token, not the tenant-a receiver token.
+
+**Disposition:** `SOURCE_FIXED / HOSTED_FINAL_HEAD_RECHECK_REQUIRED`; these findings are not `FIX_VERIFIED` until the new HEAD passes required Full CI and independent raw W1 verification. Keep the PR Draft and do not merge prematurely. The previous failing run/artifact remains part of the history.

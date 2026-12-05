@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from collections import Counter
+from xml.etree import ElementTree as ET
 from pathlib import Path
 from uuid import UUID
 
@@ -35,8 +36,8 @@ def verify_binding(original, resumed, facts, subject):
         "commandId": original["commandId"], "tripId": original["trip"],
         "customerId": original["customer"], "selectionId": original["selection"], "outletId": None
     }, "browser request did not originate from one owned C1 selection"
-    original_hash = hashlib.sha256(("B01E3_ADDRESS_BIND\n" + json.dumps(
-        request, separators=(",", ":"), ensure_ascii=False)).encode("utf8")).digest()
+    assert original["requestJson"] == json.dumps(request, separators=(",", ":"), ensure_ascii=False), "browser body is not canonical"
+    original_hash = hashlib.sha256(("B01E3_ADDRESS_BIND\n" + original["requestJson"]).encode("utf8")).digest()
     assert len(facts) == 3 and {f["phase"] for f in facts} == STAGES
     expected = {"bound", "replayed", "resumed"}
     for f in facts:
@@ -108,6 +109,20 @@ def validate(report, source, workflow_sha, run_id, attempt):
     return True
 
 
+def verify_junit(raw):
+    root = ET.fromstring(raw)
+    assert root.tag == 'testsuites', 'unexpected JUnit root'
+    suites = root.findall('testsuite')
+    assert len(suites) == 1, 'expected exactly one W1 browser suite'
+    for node in (root, suites[0]):
+        assert all(node.get(k) == v for k, v in (('tests', '1'), ('failures', '0'),
+            ('errors', '0'), ('skipped', '0'))), 'JUnit did not complete successfully'
+    cases = suites[0].findall('testcase')
+    assert len(cases) == 1 and cases[0].get('name') == (
+        'ordinary writer binds immutable C1 selection and recovers after new host'), 'wrong W1 test case'
+    assert not any(node.tag in ('failure', 'error', 'skipped') for node in cases[0]), 'JUnit has a failed case'
+    return True
+
 def main():
     root = Path("TestResults/b01e3-w1")
     found = list(root.glob("*/w1-review.json"))
@@ -124,7 +139,9 @@ def main():
         assert raw == receipt, "browser report differs from saved checkpoint"
     for tenant in TENANTS:
         for phase in PHASES:
-            assert (path.parent / (phase + "-" + tenant) / "junit.xml").is_file(), "missing Chromium JUnit"
+            junit_path = path.parent / (phase + "-" + tenant) / "junit.xml"
+            assert junit_path.is_file(), "missing Chromium JUnit"
+            verify_junit(junit_path.read_text(encoding="utf-8-sig"))
     print("B01E3-W1 two tenants, four Chromium receipts, six SQL facts, twelve denials: VERIFIED")
 
 

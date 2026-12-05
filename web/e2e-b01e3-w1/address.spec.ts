@@ -78,19 +78,19 @@ test('ordinary writer binds immutable C1 selection and recovers after new host',
       receipt.requestJson = old.requestJson
       checkpoint()
       await expect(page.getByText('Snapshot ' + receipt.snapshotId, { exact: false })).toBeVisible()
+      // Initial navigation has already loaded the immutable snapshot into the UI.
+      // Query the original outcome once, without racing an unrelated refresh.
       const lookup = api + '/trips/' + trip + '/commands/' + old.commandId
-      const [response] = await Promise.all([
-        page.waitForResponse(r => new URL(r.url()).pathname === lookup && r.request().method() === 'GET'),
-        page.getByRole('button', { name: 'Tải lại địa chỉ theo chuyến' }).click().then(async () => {
-          // Explicit signed same-command outcome query: read only.
-          await page.evaluate(async ({ path, bearer }) => {
-            const response = await fetch(path, { headers: { Authorization: 'Bearer ' + bearer } })
-            if (response.status !== 200) throw new Error('Original outcome missing')
-          }, { path: lookup, bearer: token })
-        }),
-      ])
-      expect(response.status()).toBe(200)
-      expect((await response.json()).id).toBe(old.snapshotId)
+      const observed = await page.evaluate(async ({ path, bearer }) => {
+        const response = await fetch(path, {
+          headers: { Authorization: 'Bearer ' + bearer }, cache: 'no-store',
+          signal: AbortSignal.timeout(15_000),
+        })
+        const body = await response.json() as { id: string; httpStatus: number; code: string; replayed: boolean }
+        return { status: response.status, body }
+      }, { path: lookup, bearer: token })
+      expect(observed.status).toBe(200)
+      expect(observed.body).toMatchObject({ id: old.snapshotId, httpStatus: 200, code: 'APPLIED', replayed: true })
       receipt.lookups++
     }
     if (error) throw error

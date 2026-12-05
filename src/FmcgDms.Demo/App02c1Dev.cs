@@ -420,7 +420,8 @@ internal static class App02c1Dev
                     Sign("tenant-a", "cashier", App03SettlementBootstrap.Cashier),
                     Sign("tenant-a", "case_checker", DevF05Evidence.Qa), financeCredentials, closeCredentials,
                     persistent?.UsesBusinessDay == true ? Sign("tenant-a", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null,
-                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null));
+                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null,
+                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", "warehouse", DevF05Evidence.Receiver) : null));
                 await Task.Delay(Timeout.InfiniteTimeSpan, lifetime.Token);
                 return;
             }
