@@ -1,5 +1,7 @@
 # Agent guidance — DMS application
 
+- **Current priority (2026-11-30):** [OWN-REL-01..05](docs/decisions/owner-reliability-debt-2026-11-30.md) authorizes DEV-first and parks unresolved REL-75/#68/#75/#176/#188 and DOC-CI-02D as open Reliability Debt with specific re-entry triggers. APP-05.7 is merged (#167); follow the DEV continuation in that decision and APP-05. No automatic C.11, diagnostic candidate merge/rebase, matrix dispatch or blanket closure prerequisite for unrelated DEV work. Apply the bounded incident triage, hard-block affected correctness/security/unknown outcomes, keep independent review and required CI on final HEAD/main, and continue independent work from verified main when an unrelated PR is blocked. No CI bypass or operational admission. This priority rule supersedes only earlier blanket sequencing; original closure gates and historical evidence remain.
+
 - Business-first, solo developer, small PRs. `business/` and `business.lock.json` are immutable locked copies; never change them to pass implementation tests.
 - All tenant routing comes from server-validated identity, never request-selected connection string.
 - APP-00A uses LocalDB synthetic scratch only. Protect all DROP/reset/migration targets by instance, database name, ownership marker and nonce.
