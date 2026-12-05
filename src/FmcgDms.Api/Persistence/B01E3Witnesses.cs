@@ -131,7 +131,9 @@ internal sealed partial class App02c1Service
 
     internal Task<C1Outcome> BindB01E3Address(ClaimsPrincipal principal, B01E3AddressInput input, CancellationToken ct)
     {
-        RequireB01E3WitnessProfile();
+        // Reuse the original immutable C1/D2 transaction in the strictly owned
+        // ordinary W1 qualification. Cash routes remain isolated and disabled.
+        if (!connections.UsesOwnerB01Warehouse) RequireB01E3WitnessProfile();
         return Run(principal, input, BindKind, async s =>
         {
             if (!await CurrentTrip(s, input.TripId)) return Reject(409, "B01E3_TRIP_NOT_CURRENT");

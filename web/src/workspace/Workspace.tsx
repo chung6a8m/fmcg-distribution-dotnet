@@ -16,6 +16,7 @@ const Delivery = lazy(() => import('../sales/DeliveryWorkspace').then(m => ({ de
 const Visit = lazy(() => import('../sales/VisitWorkspace').then(m => ({ default: m.VisitWorkspace })))
 const BStock = lazy(() => import('../sales/BStockWorkspace').then(m => ({ default: m.BStockWorkspace })))
 const OwnerBLotWarehouse = lazy(() => import('./OwnerBLotWarehouse').then(m => ({ default: m.OwnerBLotWarehouse })))
+const OwnerBAddress = lazy(() => import('./OwnerBAddressBinding').then(m => ({ default: m.OwnerBAddressBinding })))
 const BSale = lazy(() => import('../sales/BSaleWorkspace').then(m => ({ default: m.BSaleWorkspace })))
 const Ar = lazy(() => import('../sales/ArReport').then(m => ({ default: m.ScopedArReport })))
 const Returns = lazy(() => import('../sales/ReturnWorkspace').then(m => ({ default: m.ReturnWorkspace })))
@@ -42,6 +43,7 @@ const guid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 type Access = Identity & {
   goodsReceipt?: boolean
   ownerBLotWarehouse?: boolean
+  ownerBAddressBinding?: boolean
   commercialMaker?: boolean; commercialChecker?: boolean; commercialB?: boolean
   handoffRoles?: HandoffRole[]; advanceRole?: AdvanceRole | null; giftRole?: GiftRole | null
   adjustmentRole?: 'finance' | 'case_checker' | null
@@ -69,6 +71,7 @@ const routes = [
   { id: 'load', label: 'Nạp hàng lên xe', group: 'Kho', show: (a: Access) => a.warehouse },
   { id: 'b-stock', label: 'Quota và nạp hàng B', group: 'Kho', show: (a: Access) => !!a.fieldB && a.warehouse },
   { id: 'b-lot-warehouse', label: 'Kho B theo lô — kiểm chứng DEV', group: 'Kho', show: (a: Access) => a.ownerBLotWarehouse === true && a.warehouse },
+  { id: 'b-address', label: 'Gắn địa chỉ B — kiểm chứng DEV', group: 'Hiện trường', show: (a: Access) => a.ownerBAddressBinding === true && a.sales },
   { id: 'field', label: 'Chuyến và công việc', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
   { id: 'delivery', label: 'Giao hàng A', group: 'Hiện trường', show: (a: Access) => a.sales },
   { id: 'b-sale', label: 'Bán và giao hàng B', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
@@ -311,7 +314,8 @@ function Workspace() {
       authorized.access.warehouse, authorized.access.returnRole, authorized.access.fieldB,
       authorized.access.handoffRoles, authorized.access.advanceRole, authorized.access.giftRole,
       authorized.access.accountingRoles, authorized.access.adjustmentRole, authorized.access.refundRole, authorized.access.owner,
-      authorized.access.tripClose, authorized.access.tripClosure, authorized.access.aSuccessor, authorized.access.aSuccessorReserve, authorized.access.app05DeliveryRecovery, authorized.access.commercialMaker, authorized.access.commercialChecker, authorized.access.commercialB])} {...authorized} offline={offline} />}
+      authorized.access.tripClose, authorized.access.tripClosure, authorized.access.aSuccessor, authorized.access.aSuccessorReserve, authorized.access.app05DeliveryRecovery, authorized.access.commercialMaker, authorized.access.commercialChecker, authorized.access.commercialB,
+      authorized.access.ownerBLotWarehouse, authorized.access.ownerBAddressBinding])} {...authorized} offline={offline} />}
     <footer><a className="page-link" href="/dev">Công cụ DEV và UI Lab</a></footer>
   </main>
 }
@@ -460,6 +464,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
         {current?.id === 'field' && <FieldTrips token={token} settlement={!!access.handoffRoles?.length} />}
         {current?.id === 'b-stock' && <BStock workspaceToken={token} startTrip={trip} onTripChange={saveTrip} />}
         {current?.id === 'b-lot-warehouse' && access.ownerBLotWarehouse === true && <OwnerBLotWarehouse key={token} token={token} identity={access} offline={offline} />}
+        {current?.id === 'b-address' && access.ownerBAddressBinding === true && <OwnerBAddress key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'b-sale' && <BSale workspaceToken={token} startTrip={trip} requestedTrip={query.get('trip')}
           onTripChange={saveTrip} />}
         {current?.id === 'visits' && <Visit token={token} identity={access} startCustomer={customer} onCustomerChange={saveCustomer} />}
