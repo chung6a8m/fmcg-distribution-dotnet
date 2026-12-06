@@ -58,7 +58,7 @@ internal sealed partial class App02c1Service
         ClaimsPrincipal principal, Guid tripId, CancellationToken ct)
     {
         RequireOrdinaryBAddressProfile();
-        return InSession(principal, async s =>
+        return InSession<B01OrdinaryCashCatalog>(principal, async s =>
         {
             await RequireWriter(s, tripId);
             if (!await CurrentTrip(s, tripId))
