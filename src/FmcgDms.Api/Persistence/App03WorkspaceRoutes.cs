@@ -76,6 +76,9 @@ internal static class App03WorkspaceRoutes
                 FieldB = field,
                 OwnerBLotWarehouse = connections.UsesOwnerB01Warehouse && orders?.Warehouse == true,
                 OwnerBAddressBinding = connections.UsesOwnerB01Warehouse && orders?.Sales == true,
+                OwnerBCashProposal = connections.UsesOwnerB01Warehouse && orders?.Sales == true,
+                // No ordinary checker authority has been approved; there is no verify route.
+                OwnerBCashChecker = false,
                 HandoffRoles = handoff?.Roles ?? [],
                 AdvanceRole = advance?.Role,
                 GiftRole = gifts?.Role,

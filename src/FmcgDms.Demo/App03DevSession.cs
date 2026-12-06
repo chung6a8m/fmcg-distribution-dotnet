@@ -130,6 +130,12 @@ internal sealed class App03DevSession
             await B01E3W1AddressEvidence.Run(root, source);
             return;
         }
+        if (operation == "VerifyB01E3W2Cash")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W2 requires Windows LocalDB.");
+            await B01E3W2CashEvidence.Run(root, source);
+            return;
+        }
         if (operation == "VerifyB01E3Admission")
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 requires Windows LocalDB.");
