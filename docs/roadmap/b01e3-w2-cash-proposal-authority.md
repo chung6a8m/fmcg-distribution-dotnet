@@ -49,3 +49,19 @@ The V2 receipt records per-tenant denial stage/credential role and exact routes 
 ## Acceptance and next step
 
 Require hosted Full CI on **final PR source HEAD**, independent inspection of raw Chromium and SQL evidence, and findings remediation. Then merge only if gates all pass and capture a separate main Full CI receipt. W2 positive PENDING proposal cannot close full B01E.3 or authorize checker/verified money flow. The unresolved checker business decision remains explicitly **OWNER_DECISION_REQUIRED**, never silently set to Accountant/Cashier/Owner.
+
+
+## Owner follow-up — W2.01–W2.03 and W3A (2026-12-06)
+
+The original W2 checker question above remains historical context for the
+**separate pre-sale verification design**. The Owner has since approved a
+different **atomic writer-count** path for cash-only B sale: W2.01 Trip Writer
+counts money / Cashier independently accepts the later handover; W2.02 sale
+and received cash must post in the same transaction; W2.03 handover must
+match the offered amount or create a discrepancy CASE. No ordinary pre-sale
+independent verifier grant is introduced. The W2 PENDING command/rows and
+their evidence stay immutable and **do not** become paid or VERIFIED by this
+decision. W3A implementation is in
+[b01e3-w3a-atomic-cash-sale.md](b01e3-w3a-atomic-cash-sale.md), while UI,
+discrepancy CASE and complete journey are W3B–W3D. The earlier W2 raw review
+and historical attempts are not retroactively reclassified as W3A verification.

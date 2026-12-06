@@ -809,6 +809,13 @@ jobs:
           APP02A4_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: pwsh
         run: ./scripts/Verify-App02A4.ps1
+      - name: Fail closed on B01E.3 W3A atomic cash two-tenant SQL receipts
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests/ci -p test_b01e3_w3a.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/verify_b01e3_w3a.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Fail closed on B01D raw lot sale, return and TCP recovery
         run: python -B tools/verify_b01d_sql.py --mode core --source "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Fail closed on B01E.1 signed daily close raw evidence

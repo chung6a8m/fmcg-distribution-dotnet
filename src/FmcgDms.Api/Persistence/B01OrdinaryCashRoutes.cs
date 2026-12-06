@@ -43,8 +43,22 @@ internal static class B01OrdinaryCashRoutes
             await service.B01OrdinaryCashOutcome(user, tripId, commandId, ct) is { } outcome
                 ? Results.Ok(outcome) : Results.NotFound());
 
-        // No /verify, /approve, /checker, /sale or finance posting route.
-        // Isolated B01E3 verification requires its separate verifier executable.
+        // W3A is a new atomic sale+writer-count command, NOT a W2 PENDING
+        // approval and NOT an independent pre-sale cash checker.
+        routes.MapPost("/sales", async (B01E3AtomicSaleInput input, ClaimsPrincipal user,
+            App01c2BPostingService service, CancellationToken ct) =>
+        {
+            var outcome = await service.PostB01E3AtomicCashSale(user, input, ct);
+            return outcome.Status == "CONFLICT" ? Results.Conflict(outcome) : Results.Ok(outcome);
+        });
+        routes.MapGet("/sales/{tripId:guid}/{producerId}/{commandId}", async (
+            Guid tripId, string producerId, string commandId, ClaimsPrincipal user,
+            App01c2BPostingService service, CancellationToken ct) =>
+            await service.GetB01E3AtomicCashOutcome(user, tripId, producerId, commandId, ct) is { } outcome
+                ? Results.Ok(outcome) : Results.NotFound());
+
+        // No /verify, /approve or /checker: the isolated pre-sale cash verifier
+        // and cashier AP-06 acceptance remain separate, restricted flows.
     }
 }
 
