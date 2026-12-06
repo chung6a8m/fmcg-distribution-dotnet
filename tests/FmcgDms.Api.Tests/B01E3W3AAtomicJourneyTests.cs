@@ -249,7 +249,7 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(2, await db.ExecuteScalarAsync<int>(new CommandDefinition("""
                 SELECT COUNT(*) FROM dbo.VerifiedCashEvidence
                 WHERE TenantId=@Tenant AND EvidenceRef LIKE 'B01E3-W3A-%'
-                """, new { Tenant = tenant }, cancellationToken: ct));
+                """, new { Tenant = tenant }, cancellationToken: ct)));
             var values = await db.QuerySingleAsync<W3AOracle>(new CommandDefinition("""
                 SELECT
                     (SELECT COALESCE(SUM(BaseQuantity),0) FROM dbo.SaleDelivery
