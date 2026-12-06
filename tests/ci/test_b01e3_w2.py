@@ -60,8 +60,17 @@ def fixture():
             denials.append({
                 "kind": kind, "expected": expected, "actual": actual,
                 "tenant": "tenant-a" if i % 2 == 0 else "tenant-b",
+                "method": ("POST" if kind in (
+                    "ordinary-checker-absent", "isolated-checker-absent",
+                    "warehouse-write-not-writer", "uncounted", "currency-not-authorized",
+                    "nonpositive", "peer-binding"
+                ) else "GET"),
+                "transport": "API_DIRECT" if kind in (
+                    "ordinary-checker-absent", "isolated-checker-absent"
+                ) else "VITE_PROXY",
                 "path": ("/api/synthetic/app03/session" if kind == "old-host-token"
                          else "/__b01e3-witness/verify" if kind == "isolated-checker-absent"
+                         else "/api/synthetic/app03/b-cash/verify" if kind == "ordinary-checker-absent"
                          else "/api/synthetic/app03/b-cash/proposals")
             })
     return {
@@ -97,6 +106,15 @@ class RawW2VerifierTests(unittest.TestCase):
             ("pretend-checker-authorized", lambda r: r.update(checkerAuthority="accountant")),
             ("pretend-verified", lambda r: r.update(verificationAllowed=True)),
             ("wrong-denial-result", lambda r: r["denials"][0].update(actual=200)),
+            ("checker-probed-through-vite", lambda r: next(
+                d for d in r["denials"] if d["kind"] == "isolated-checker-absent"
+            ).update(transport="VITE_PROXY")),
+            ("checker-probed-with-get", lambda r: next(
+                d for d in r["denials"] if d["kind"] == "isolated-checker-absent"
+            ).update(method="GET")),
+            ("checker-probed-on-wrong-path", lambda r: next(
+                d for d in r["denials"] if d["kind"] == "ordinary-checker-absent"
+            ).update(path="/api/synthetic/app03/b-cash/proposals")),
             ("incorrect-source", lambda r: r.update(sourceHeadSha="c" * 40)),
             ("reuse-database", lambda r: r["databases"][2][0].update(databaseId=99)),
             ("replay-post", lambda r: r["browsers"][1].update(posts=1)),
