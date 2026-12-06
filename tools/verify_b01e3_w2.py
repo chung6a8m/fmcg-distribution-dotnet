@@ -126,6 +126,20 @@ def validate(report, head, workflow_sha, run, attempt):
             "/api/synthetic/app03/b-cash", "/__b01e3-witness/verify",
             "/api/synthetic/app03/session"
         ))
+        # A 404 from a business handler is not proof that a route is absent.
+        # Unproxied GETs through Vite can also return SPA index.html (HTTP 200).
+        # Checker routes must be probed as malformed POSTs against Kestrel itself.
+        if d["kind"] in ("ordinary-checker-absent", "isolated-checker-absent"):
+            assert d["method"] == "POST" and d["transport"] == "API_DIRECT"
+            assert d["path"] == ("/__b01e3-witness/verify"
+                                  if d["kind"] == "isolated-checker-absent"
+                                  else "/api/synthetic/app03/b-cash/verify")
+        else:
+            assert d["transport"] == "VITE_PROXY"
+            assert d["method"] == ("GET" if d["kind"] in (
+                "default-off", "no-verify-default", "old-host-token",
+                "warehouse-read-not-writer", "wrong-trip-original-outcome"
+            ) else "POST")
     return True
 
 
