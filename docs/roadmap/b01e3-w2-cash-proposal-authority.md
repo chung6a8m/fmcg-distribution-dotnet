@@ -30,6 +30,14 @@ For each tenant SQL must show one source-bound proposal with original request ha
 
 APP-00A keeps all predecessor W1, B01D/E1/E2 and original approval gates; it adds mandatory W2 runner, independent Python gate and artifact upload on failure. No SQL migration, business snapshot, isolation/timeout/retry weakening, or default lot-write admission.
 
+## Independent review: F236-02 — Checker-route absence probe
+
+On W2 first compiling HEAD `c9a6d08`, APP-00A app03 failed with `W2 containment failure isolated-checker-absent: 200` (run 47589647870). The test sent a **GET** to `/__b01e3-witness/verify` through the Vite web URL. The canonical Vite config proxies `/api` but not `/__b01e3-witness`; Vite's SPA fallback can return index HTML with HTTP 200. That is a false test route probe, **not evidence that ordinary Kestrel mapped a checker endpoint**.
+
+The review fix sends malformed **POST** bodies directly to the owned loopback Kestrel URL for both ordinary `/api/synthetic/app03/b-cash/verify` and isolated `/__b01e3-witness/verify`, using a signed Sales/tenant-scoped Accountant probe respectively. A mapped endpoint would reject the malformed contract with a non-404 status; an absent API route must return 404. Raw denials now record both `method` and `transport`. The Python gate rejects checker-absence receipts unless both are `POST / API_DIRECT` on the exact route, and three independent negative mutants detect downgraded GET, Vite fallback or wrong-route probes.
+
+This addresses the testing weakness without adding any ordinary checker delegation, verification endpoint or business posting. Preserve earlier failure attempts. **Fix status: SOURCE_FIXED; hosted W2 and Full CI verification remain mandatory.**
+
 ## Acceptance and next step
 
 Require hosted Full CI on **final PR source HEAD**, independent inspection of raw Chromium and SQL evidence, and findings remediation. Then merge only if gates all pass and capture a separate main Full CI receipt. W2 positive PENDING proposal cannot close full B01E.3 or authorize checker/verified money flow. The unresolved checker business decision remains explicitly **OWNER_DECISION_REQUIRED**, never silently set to Accountant/Cashier/Owner.
