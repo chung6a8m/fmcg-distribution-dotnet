@@ -18,7 +18,7 @@ G = lambda n: f"{n * 8}-{n * 4}-4{n * 3}-8{n * 3}-{n * 12}"
 
 
 def fixture():
-    subjects, browsers, sql = [], [], []
+    subjects, browsers, sql, replays = [], [], [], []
     for tenant in sorted(w2.TENANTS):
         suffix = "1" if tenant == "tenant-a" else "2"
         customer, trip, selection = G(suffix), G("3" if suffix == "1" else "4"), G("5" if suffix == "1" else "6")
@@ -36,6 +36,15 @@ def fixture():
         expected_hash = base64.b64encode(
             hashlib.sha256(("B01E3_CASH_PROPOSE\n" + raw).encode()).digest()
         ).decode()
+        address_raw = json.dumps(dict(commandId=address, tripId=trip, customerId=customer,
+                                      selectionId=selection, outletId=None), separators=(",", ":"))
+        address_hash = base64.b64encode(
+            hashlib.sha256(("B01E3_ADDRESS_BIND\n" + address_raw).encode()).digest()
+        ).decode()
+        replays.append(dict(tenant=tenant, commandId=proposal, originalAmount=20000, changedAmount=21000,
+                            replayStatus=200, conflictStatus=409,
+                            replayBody=dict(httpStatus=200, code="APPLIED", id=proposal, replayed=True),
+                            conflictBody=dict(httpStatus=409, code="COMMAND_PAYLOAD_CONFLICT")))
         for phase, posts in [("propose", 1), ("resume", 0)]:
             browsers.append({
                 **subject, "runId": RUN, "phase": phase, "proposalCommand": proposal,
@@ -45,9 +54,10 @@ def fixture():
                 **subject, "phase": "proposed" if phase == "propose" else "resumed",
                 "proposalCommand": proposal, "actor": subject["actor"], "amount": 20000,
                 "currency": "VND", "verificationStatus": "PENDING", "verifiedBy": None,
+                "verifiedAtUtc": None, "paymentMethod": "CASH", "addressHashBase64": address_hash,
                 "reference": "B01E3-CASH-" + proposal.replace("-", ""),
                 "hashMatches": True, "requestHashBase64": expected_hash,
-                "proposalRows": 1, "verificationCommands": 0, "cashReceipts": 0,
+                "proposalRows": 1, "appliedProposals": 1, "verificationCommands": 0, "cashReceipts": 0,
                 "arRows": 0, "sales": 0, "peerRows": 0
             })
     identities = [{
@@ -56,30 +66,39 @@ def fixture():
     } for i, t in enumerate(sorted(w2.TENANTS))]
     denials = []
     for (kind, expected, actual), n in w2.DENIALS.items():
-        for i in range(n):
-            denials.append({
-                "kind": kind, "expected": expected, "actual": actual,
-                "tenant": "tenant-a" if i % 2 == 0 else "tenant-b",
-                "method": ("POST" if kind in (
-                    "ordinary-checker-absent", "isolated-checker-absent",
-                    "warehouse-write-not-writer", "uncounted", "currency-not-authorized",
-                    "nonpositive", "peer-binding"
-                ) else "GET"),
-                "transport": "API_DIRECT" if kind in (
-                    "ordinary-checker-absent", "isolated-checker-absent"
-                ) else "VITE_PROXY",
-                "path": ("/api/synthetic/app03/session" if kind == "old-host-token"
-                         else "/__b01e3-witness/verify" if kind == "isolated-checker-absent"
-                         else "/api/synthetic/app03/b-cash/verify" if kind == "ordinary-checker-absent"
-                         else "/api/synthetic/app03/b-cash/proposals")
-            })
+        if kind == "old-host-token":
+            for stage in (2, 3):
+                for tenant, role in (("tenant-a", "sales"), ("tenant-b", "sales"), ("tenant-a", "warehouse")):
+                    denials.append(dict(kind=kind, tenant=tenant, stage=stage, credentialRole=role,
+                                        method="GET", transport="VITE_PROXY", path="/api/synthetic/app03/session",
+                                        expected=expected, actual=actual))
+            continue
+        for subject in subjects:
+            tenant = subject["tenant"]
+            first = next(b for b in browsers if b["tenant"] == tenant and b["phase"] == "propose")
+            path = (w2.API + "/trips" if kind == "default-off"
+                    else w2.API + "/verify" if kind in ("no-verify-default", "ordinary-checker-absent")
+                    else "/__b01e3-witness/verify" if kind == "isolated-checker-absent"
+                    else w2.API + "/trips/" + subject["trip"] if kind == "warehouse-read-not-writer"
+                    else w2.API + "/trips/" + G("d") + "/commands/" + first["proposalCommand"]
+                    if kind == "wrong-trip-original-outcome" else w2.API + "/proposals")
+            direct = kind in ("ordinary-checker-absent", "isolated-checker-absent")
+            method = "GET" if kind in ("default-off", "no-verify-default", "warehouse-read-not-writer",
+                                       "wrong-trip-original-outcome") else "POST"
+            denials.append(dict(kind=kind, expected=expected, actual=actual, tenant=tenant,
+                                stage=1 if kind in ("default-off", "no-verify-default") else 2,
+                                credentialRole=None, method=method, transport="API_DIRECT" if direct else "VITE_PROXY",
+                                path=path))
+    table_states = [dict(tenant=t, table=table, rows=0, sha256="a" * 64)
+                    for t in sorted(w2.TENANTS) for table in sorted(w2.UNCHANGED)]
     return {
-        "schema": "B01E3_W2_PENDING_V1", "sourceHeadSha": SHA, "source": CHECKOUT,
+        "schema": "B01E3_W2_PENDING_V2", "sourceHeadSha": SHA, "source": CHECKOUT,
         "workflowRunId": "123", "workflowAttempt": "1", "runId": RUN,
         "status": "COMPLETE", "removed": True, "noEffects": True,
         "checkerAuthority": "OWNER_DECISION_REQUIRED",
         "verificationAllowed": False, "saleAllowed": False,
-        "subjects": subjects, "browsers": browsers, "sql": sql, "denials": denials,
+        "subjects": subjects, "browsers": browsers, "sql": sql, "denials": denials, "replays": replays,
+        "tableStatesBefore": table_states, "tableStatesAfter": copy.deepcopy(table_states),
         "databases": [copy.deepcopy(identities) for _ in range(3)],
         "processes": [
             {"action": "Start", "qualified": False, "apiPid": 1, "vitePid": 4},
@@ -118,6 +137,27 @@ class RawW2VerifierTests(unittest.TestCase):
             ("incorrect-source", lambda r: r.update(sourceHeadSha="c" * 40)),
             ("reuse-database", lambda r: r["databases"][2][0].update(databaseId=99)),
             ("replay-post", lambda r: r["browsers"][1].update(posts=1)),
+            ("duplicate-denial-tenant", lambda r: next(
+                d for d in r["denials"] if d["kind"] == "peer-binding" and d["tenant"] == "tenant-b"
+            ).update(tenant="tenant-a")),
+            ("duplicate-old-host-stage", lambda r: next(
+                d for d in r["denials"] if d["kind"] == "old-host-token" and d["stage"] == 3
+            ).update(stage=2)),
+            ("wrong-old-host-role", lambda r: next(
+                d for d in r["denials"] if d["kind"] == "old-host-token" and d["credentialRole"] == "warehouse"
+            ).update(credentialRole="sales")),
+            ("wrong-nonchecker-path", lambda r: next(
+                d for d in r["denials"] if d["kind"] == "warehouse-read-not-writer"
+            ).update(path=w2.API + "/trips")),
+            ("missing-table-digest", lambda r: [r[k].pop() for k in ("tableStatesBefore", "tableStatesAfter")]),
+            ("changed-table-digest", lambda r: r["tableStatesAfter"][0].update(sha256="b" * 64)),
+            ("missing-replay-proof", lambda r: r["replays"].pop()),
+            ("wrong-replay-id", lambda r: r["replays"][0]["replayBody"].update(id=G("e"))),
+            ("wrong-replay-conflict", lambda r: r["replays"][0]["conflictBody"].update(code="APPLIED")),
+            ("corrupt-address-hash", lambda r: r["sql"][0].update(
+                addressHashBase64=base64.b64encode(b"Z" * 32).decode())),
+            ("verified-at-set", lambda r: r["sql"][0].update(verifiedAtUtc="2026-12-06T00:00:00Z")),
+            ("extra-applied-proposal", lambda r: r["sql"][0].update(appliedProposals=2)),
         ]
         for kind, change in changes:
             with self.subTest(kind=kind):

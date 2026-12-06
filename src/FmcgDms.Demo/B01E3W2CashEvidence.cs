@@ -28,10 +28,15 @@ internal static class B01E3W2CashEvidence
     private sealed record DatabaseIdentity(string Name, int DatabaseId, DateTime CreatedAt,
         string Owner, string Nonce, string BoundTenant);
     private sealed record Reply(int Status, JsonElement Body);
+    private sealed record CashDbRow(string Tenant, Guid Trip, Guid Customer, Guid Selection,
+        Guid AddressCommand, Guid Snapshot, Guid ProposalCommand, string Actor, decimal Amount,
+        string VerificationStatus, string? VerifiedBy, DateTime? VerifiedAtUtc, string PaymentMethod,
+        string Reference, byte[] RequestHash, byte[] AddressHash);
     private sealed record CashSql(string Tenant, string Phase, Guid Trip, Guid Customer, Guid Selection,
         Guid AddressCommand, Guid Snapshot, Guid ProposalCommand, string Actor,
         decimal Amount, string Currency, string VerificationStatus, string? VerifiedBy,
-        string Reference, bool HashMatches, string RequestHashBase64, int ProposalRows,
+        DateTime? VerifiedAtUtc, string PaymentMethod, string Reference, bool HashMatches,
+        string RequestHashBase64, string AddressHashBase64, int ProposalRows, int AppliedProposals,
         int VerificationCommands, int CashReceipts, int ArRows, int Sales, int PeerRows);
 
     internal static async Task Run(string root, string source)
@@ -50,9 +55,11 @@ internal static class B01E3W2CashEvidence
         var denials = new List<object>();
         var processes = new List<object>();
         var databases = new List<DatabaseIdentity[]>();
+        var replays = new List<object>();
         var baseline = Array.Empty<DevF01Evidence.TableState>();
+        var after = Array.Empty<DevF01Evidence.TableState>();
         bool completed = false, removed = false, noEffects = false;
-        string[] previousTokens = [];
+        (string Tenant, string Role, string Token)[] previousTokens = [];
         try
         {
             live = await Open("Start", false);
@@ -116,7 +123,12 @@ internal static class B01E3W2CashEvidence
                 var replay = await Send(live, sales, Api + "/proposals", body);
                 Require(replay.Status == 200 && replay.Body.GetProperty("id").GetGuid() == browser.ProposalCommand
                     && replay.Body.GetProperty("replayed").GetBoolean(), "W2 original replay changed proposal.");
-                var mismatch = await Send(live, sales, Api + "/proposals", body with { Amount = 21000m });
+                var changed = body with { Amount = 21000m };
+                var mismatch = await Send(live, sales, Api + "/proposals", changed);
+                replays.Add(new { tenant = subject.Tenant, commandId = browser.ProposalCommand,
+                    originalAmount = body.Amount, changedAmount = changed.Amount,
+                    replayStatus = replay.Status, replayBody = replay.Body,
+                    conflictStatus = mismatch.Status, conflictBody = mismatch.Body });
                 Require(mismatch.Status == 409
                     && mismatch.Body.GetProperty("code").GetString() == "COMMAND_PAYLOAD_CONFLICT",
                     "W2 same-ID mismatch was not rejected.");
@@ -136,7 +148,7 @@ internal static class B01E3W2CashEvidence
                 Require(original.ProposalCommand == browser.ProposalCommand &&
                     browser.Posts == 0 && browser.Lookups == 1, "W2 resumed browser posted new cash.");
             }
-            var after = await DevF01Evidence.Capture(run, Unchanged);
+            after = await DevF01Evidence.Capture(run, Unchanged);
             noEffects = baseline.SequenceEqual(after);
             Require(noEffects, "W2 proposal affected stock, sales, AR, ledger or custody.");
             await Stop(live); live = null;
@@ -146,6 +158,10 @@ internal static class B01E3W2CashEvidence
         finally
         {
             Exception? cleanupError = null;
+            // Preserve the scenario evidence before destructive owned-scratch cleanup.
+            // The post-cleanup receipt remains the only acceptance candidate.
+            try { await WriteReport("w2-precleanup.json"); }
+            catch (Exception ex) { cleanupError ??= ex; }
             try
             {
                 if (hostTask is { IsCompleted: false })
@@ -165,21 +181,7 @@ internal static class B01E3W2CashEvidence
                 if (!removed) throw new InvalidOperationException("W2 owned DB cleanup failed.");
             }
             catch (Exception ex) { cleanupError ??= ex; }
-            try
-            {
-                await File.WriteAllTextAsync(Path.Combine(folder, "w2-review.json"),
-                    JsonSerializer.Serialize(new
-                    {
-                        schema = "B01E3_W2_PENDING_V1", source,
-                        sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
-                        workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
-                        workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                        runId = run.Id, status = completed && removed && noEffects ? "COMPLETE" : "INCOMPLETE_OR_FAILED",
-                        checkerAuthority = B01OrdinaryCashRoutes.CheckerAuthority,
-                        verificationAllowed = false, saleAllowed = false,
-                        subjects, browsers, sql, denials, processes, databases, noEffects, removed
-                    }, Json));
-            }
+            try { await WriteReport("w2-review.json"); }
             catch (Exception ex) { cleanupError ??= ex; }
             if (cleanupError is not null)
             {
@@ -189,6 +191,20 @@ internal static class B01E3W2CashEvidence
             }
         }
         Require(completed && removed && noEffects, "W2 ordinary qualification incomplete.");
+
+        Task WriteReport(string name) => File.WriteAllTextAsync(Path.Combine(folder, name),
+            JsonSerializer.Serialize(new
+            {
+                schema = "B01E3_W2_PENDING_V2", source,
+                sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
+                workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+                workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                runId = run.Id, status = completed && removed && noEffects ? "COMPLETE" : "INCOMPLETE_OR_FAILED",
+                checkerAuthority = B01OrdinaryCashRoutes.CheckerAuthority,
+                verificationAllowed = false, saleAllowed = false, failureType = originalFailure?.GetType().Name,
+                subjects, browsers, sql, denials, processes, databases, replays,
+                tableStatesBefore = baseline, tableStatesAfter = after, noEffects, removed
+            }, Json));
 
         async Task<App03DevHost> Open(string action, bool qualified)
         {
@@ -201,9 +217,11 @@ internal static class B01E3W2CashEvidence
             if (await Task.WhenAny(ready.Task, hostTask).WaitAsync(ct) == hostTask) await hostTask;
             var h = await ready.Task.WaitAsync(ct);
             processes.Add(new { action, qualified, h.ApiPid, h.VitePid });
-            foreach (string old in previousTokens)
-                await Deny(h, "expired", old, "/api/synthetic/app03/session", 401, "old-host-token");
-            previousTokens = [h.SourceToken, h.PeerToken, h.ReceiverToken];
+            foreach (var old in previousTokens)
+                await Deny(h, old.Tenant, old.Token, "/api/synthetic/app03/session", 401, "old-host-token",
+                    credentialRole: old.Role);
+            previousTokens = [("tenant-a", "sales", h.SourceToken), ("tenant-b", "sales", h.PeerToken),
+                ("tenant-a", "warehouse", h.ReceiverToken)];
             var rows = new List<DatabaseIdentity>();
             foreach (string tenant in DemoRun.Tenants)
             {
@@ -251,10 +269,11 @@ internal static class B01E3W2CashEvidence
             return new((int)response.StatusCode, value);
         }
         async Task Deny(App03DevHost host, string tenant, string token, string path,
-            int status, string kind, object? input = null, bool directApi = false)
+            int status, string kind, object? input = null, bool directApi = false, string? credentialRole = null)
         {
             var reply = await Send(host, token, path, input, directApi);
-            denials.Add(new { tenant, kind, path, method = input is null ? "GET" : "POST",
+            denials.Add(new { tenant, kind, path, stage = processes.Count, credentialRole,
+                method = input is null ? "GET" : "POST",
                 transport = directApi ? "API_DIRECT" : "VITE_PROXY", expected = status, actual = reply.Status });
             Require(reply.Status == status, "W2 containment failure " + kind + ": " + reply.Status);
         }
@@ -331,35 +350,45 @@ internal static class B01E3W2CashEvidence
         {
             await run.Verify(subject.Tenant, app03Session: true);
             await using var db = new SqlConnection(run.Connection(subject.Tenant));
-            var row = await db.QuerySingleAsync<(string Status, string? Verifier, decimal Amount,
-                string Reference, byte[] Hash, Guid ResultId, string Actor)>(new CommandDefinition("""
-                SELECT e.VerificationStatus AS Status,e.VerifiedBy AS Verifier,
-                    e.VerifiedAmount AS Amount,e.EvidenceRef AS Reference,
-                    c.RequestHash AS Hash,c.ResultId,c.ActorId AS Actor
+            var row = await db.QuerySingleAsync<CashDbRow>(new CommandDefinition("""
+                SELECT e.TenantId AS Tenant,e.TripId AS Trip,e.CustomerId AS Customer,b.SelectionId AS Selection,
+                    ac.CommandId AS AddressCommand,e.ShipToSnapshotId AS Snapshot,c.CommandId AS ProposalCommand,
+                    c.ActorId AS Actor,e.VerifiedAmount AS Amount,e.VerificationStatus,e.VerifiedBy,e.VerifiedAtUtc,
+                    e.PaymentMethod,e.EvidenceRef AS Reference,c.RequestHash,ac.RequestHash AS AddressHash
                 FROM dbo.VerifiedCashEvidence e
                 JOIN dbo.C1Command c ON c.TenantId=e.TenantId AND c.CommandId=@Command
                     AND c.Kind='B01E3_CASH_PROPOSE' AND c.ResultId=@Command
                     AND c.HttpStatus=200 AND c.Code='APPLIED' AND c.HashVersion=1
                 JOIN dbo.D2ShipToBinding b ON b.TenantId=e.TenantId
                     AND b.ShipToSnapshotId=e.ShipToSnapshotId AND b.CustomerId=e.CustomerId
+                JOIN dbo.C1ShipToSelection a ON a.TenantId=b.TenantId AND a.CustomerId=b.CustomerId AND a.Id=b.SelectionId
+                    AND a.ActorId COLLATE Latin1_General_100_BIN2=c.ActorId AND a.OutletId IS NULL
+                JOIN dbo.C1Command ac ON ac.TenantId=e.TenantId AND ac.CommandId=@AddressCommand
+                    AND ac.ActorId COLLATE Latin1_General_100_BIN2=c.ActorId AND ac.ResultId=b.ShipToSnapshotId
+                    AND ac.Kind='B01E3_ADDRESS_BIND' AND ac.Code='APPLIED' AND ac.HttpStatus=200 AND ac.HashVersion=1
                 WHERE e.TenantId=@Tenant AND e.EvidenceRef=@Reference
                     AND e.TripId=@Trip AND e.CustomerId=@Customer AND b.SelectionId=@Selection
+                    AND e.ShipToSnapshotId=@Snapshot
                 """, new { Tenant = subject.Tenant, Trip = subject.Trip, Customer = subject.Customer,
-                    Selection = subject.Selection, Command = receipt.ProposalCommand,
+                    Selection = subject.Selection, subject.Snapshot, subject.AddressCommand, Command = receipt.ProposalCommand,
                     Reference = App02c1Service.B01E3CashRef(receipt.ProposalCommand) }, cancellationToken: ct));
             var original = JsonSerializer.Deserialize<B01E3CashInput>(receipt.RequestJson, Json)
                 ?? throw new InvalidOperationException("W2 original browser body unreadable.");
-            bool hash = CryptographicOperations.FixedTimeEquals(row.Hash,
+            bool hash = CryptographicOperations.FixedTimeEquals(row.RequestHash,
                 SHA256.HashData(Encoding.UTF8.GetBytes("B01E3_CASH_PROPOSE\n" + receipt.RequestJson)));
-            var counts = await db.QuerySingleAsync<(int Proposals, int Verifications, int Receipts,
+            string addressJson = JsonSerializer.Serialize(new B01E3AddressInput(subject.AddressCommand,
+                subject.Trip, subject.Customer, subject.Selection, null), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            bool addressHash = CryptographicOperations.FixedTimeEquals(row.AddressHash,
+                SHA256.HashData(Encoding.UTF8.GetBytes("B01E3_ADDRESS_BIND\n" + addressJson)));
+            var counts = await db.QuerySingleAsync<(int Proposals, int Applied, int Verifications, int Receipts,
                 int Ar, int Sales)>(new CommandDefinition("""
-                SELECT (SELECT COUNT(*) FROM dbo.VerifiedCashEvidence WHERE TenantId=@Tenant AND EvidenceRef=@Reference),
+                SELECT (SELECT COUNT(*) FROM dbo.VerifiedCashEvidence WHERE TenantId=@Tenant AND EvidenceRef LIKE 'B01E3-CASH-%'),
+                    (SELECT COUNT(*) FROM dbo.C1Command WHERE TenantId=@Tenant AND Kind='B01E3_CASH_PROPOSE' AND Code='APPLIED' AND HttpStatus=200),
                     (SELECT COUNT(*) FROM dbo.C1Command WHERE TenantId=@Tenant AND Kind='B01E3_CASH_VERIFY'),
                     (SELECT COUNT(*) FROM dbo.CashReceipt WHERE TenantId=@Tenant AND CustomerId=@Customer),
                     (SELECT COUNT(*) FROM dbo.ReceivableOpenItem WHERE TenantId=@Tenant AND CustomerId=@Customer),
                     (SELECT COUNT(*) FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND CustomerId=@Customer)
-                """, new { Tenant = subject.Tenant, Customer = subject.Customer, Reference = row.Reference },
-                cancellationToken: ct));
+                """, new { Tenant = subject.Tenant, Customer = subject.Customer }, cancellationToken: ct));
             string peerTenant = DemoRun.Tenants.Single(t => t != subject.Tenant);
             await run.Verify(peerTenant, app03Session: true);
             await using var peerDb = new SqlConnection(run.Connection(peerTenant));
@@ -369,19 +398,24 @@ internal static class B01E3W2CashEvidence
                     + (SELECT COUNT(*) FROM dbo.D2ShipToBinding WHERE ShipToSnapshotId=@Snapshot)
                 """, new { Reference = row.Reference, Command = receipt.ProposalCommand, Snapshot = subject.Snapshot },
                 cancellationToken: ct));
-            Require(hash && row.Status == "PENDING" && row.Verifier is null && row.Amount == 20000m
-                && row.Actor == subject.Actor && row.ResultId == receipt.ProposalCommand
+            Require(hash && addressHash && row.VerificationStatus == "PENDING" && row.VerifiedBy is null
+                && row.VerifiedAtUtc is null && row.PaymentMethod == "CASH" && row.Amount == 20000m
+                && row.Actor == subject.Actor && row.ProposalCommand == receipt.ProposalCommand
+                && row.Tenant == subject.Tenant && row.Trip == subject.Trip && row.Customer == subject.Customer
+                && row.Selection == subject.Selection && row.AddressCommand == subject.AddressCommand
+                && row.Snapshot == subject.Snapshot
                 && original.CommandId == receipt.ProposalCommand && original.TripId == subject.Trip
                 && original.CustomerId == subject.Customer && original.SelectionId == subject.Selection
                 && original.ShipToSnapshotId == subject.Snapshot && original.Amount == 20000m
-                && original.Currency == "VND" && original.Counted
-                && counts.Proposals == 1 && counts.Verifications == 0 && counts.Receipts == 0
+                && original.Currency == "VND" && original.Counted && original.OutletId is null
+                && counts.Proposals == 1 && counts.Applied == 1 && counts.Verifications == 0 && counts.Receipts == 0
                 && counts.Ar == 0 && counts.Sales == 0 && peer == 0,
                 "W2 independent SQL mismatch.");
-            return new(subject.Tenant, phase, subject.Trip, subject.Customer, subject.Selection,
-                subject.AddressCommand, subject.Snapshot, receipt.ProposalCommand, row.Actor,
-                row.Amount, "VND", row.Status, row.Verifier, row.Reference, hash,
-                Convert.ToBase64String(row.Hash), counts.Proposals, counts.Verifications,
+            return new(row.Tenant, phase, row.Trip, row.Customer, row.Selection,
+                row.AddressCommand, row.Snapshot, row.ProposalCommand, row.Actor,
+                row.Amount, "VND", row.VerificationStatus, row.VerifiedBy, row.VerifiedAtUtc,
+                row.PaymentMethod, row.Reference, hash, Convert.ToBase64String(row.RequestHash),
+                Convert.ToBase64String(row.AddressHash), counts.Proposals, counts.Applied, counts.Verifications,
                 counts.Receipts, counts.Ar, counts.Sales, peer);
         }
     }

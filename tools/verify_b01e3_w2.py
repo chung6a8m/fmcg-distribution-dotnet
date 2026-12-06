@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 from uuid import UUID
@@ -11,6 +12,9 @@ from xml.etree import ElementTree as ET
 TENANTS = {"tenant-a", "tenant-b"}
 PHASES = {"propose", "resume"}
 STAGES = {"proposed", "resumed"}
+API = "/api/synthetic/app03/b-cash"
+UNCHANGED = {"SaleDelivery", "ReceivableOpenItem", "CashReceipt", "LedgerEffect",
+             "BusinessSource", "PhysicalStockBalance", "StockRight", "StockPool"}
 DENIALS = {
     ("default-off", 404, 404): 2,
     ("no-verify-default", 404, 404): 2,
@@ -58,6 +62,10 @@ def verify_proposal(first, resumed, rows, subject):
     }
     assert raw == json.dumps(request, separators=(",", ":"), ensure_ascii=False), "non-canonical original JSON"
     expected_hash = hashlib.sha256(("B01E3_CASH_PROPOSE\n" + raw).encode("utf8")).digest()
+    address = dict(commandId=first["addressCommand"], tripId=first["trip"],
+                   customerId=first["customer"], selectionId=first["selection"], outletId=None)
+    address_raw = json.dumps(address, separators=(",", ":"), ensure_ascii=False)
+    address_hash = hashlib.sha256(("B01E3_ADDRESS_BIND\n" + address_raw).encode("utf8")).digest()
     assert len(rows) == 2 and {r["phase"] for r in rows} == STAGES
     for row in rows:
         for key in ("tenant", "trip", "customer", "selection", "snapshot", "addressCommand"):
@@ -66,10 +74,12 @@ def verify_proposal(first, resumed, rows, subject):
         assert row["actor"] == subject["actor"] and isinstance(row["actor"], str)
         assert row["amount"] == 20000 and row["currency"] == "VND"
         assert row["verificationStatus"] == "PENDING" and row["verifiedBy"] is None
+        assert row["verifiedAtUtc"] is None and row["paymentMethod"] == "CASH"
         assert row["reference"] == "B01E3-CASH-" + UUID(first["proposalCommand"]).hex
         assert row["hashMatches"] is True
         assert base64.b64decode(row["requestHashBase64"], validate=True) == expected_hash
-        assert row["proposalRows"] == 1
+        assert base64.b64decode(row["addressHashBase64"], validate=True) == address_hash
+        assert row["proposalRows"] == row["appliedProposals"] == 1
         assert all(row[k] == 0 for k in (
             "verificationCommands", "cashReceipts", "arRows", "sales", "peerRows"
         ))
@@ -77,11 +87,19 @@ def verify_proposal(first, resumed, rows, subject):
 
 
 def validate(report, head, workflow_sha, run, attempt):
-    assert report["schema"] == "B01E3_W2_PENDING_V1"
+    assert report["schema"] == "B01E3_W2_PENDING_V2"
     assert report["sourceHeadSha"] == head and report["source"] == workflow_sha
     assert report["workflowRunId"] == run and report["workflowAttempt"] == attempt
     assert report["status"] == "COMPLETE" and report["removed"] is True
     assert report["noEffects"] is True
+    before, after = report["tableStatesBefore"], report["tableStatesAfter"]
+    assert before == after, "stock/ledger/source table state changed"
+    assert Counter((s["tenant"], s["table"]) for s in before) == Counter(
+        {(t, table): 1 for t in TENANTS for table in UNCHANGED}
+    ), "missing or duplicate no-effect table state"
+    for state in before:
+        assert type(state["rows"]) is int and state["rows"] >= 0
+        assert isinstance(state["sha256"], str) and re.fullmatch(r"[0-9a-fA-F]{64}", state["sha256"])
     assert report["checkerAuthority"] == "OWNER_DECISION_REQUIRED"
     assert report["verificationAllowed"] is False and report["saleAllowed"] is False
     uid(report["runId"])
@@ -103,6 +121,18 @@ def validate(report, head, workflow_sha, run, attempt):
         resumed = next(b for b in browsers if b["tenant"] == tenant and b["phase"] == "resume")
         verify_proposal(first, resumed, [s for s in sql if s["tenant"] == tenant], subject)
 
+    replays = report["replays"]
+    assert Counter(r["tenant"] for r in replays) == Counter({t: 1 for t in TENANTS})
+    for replay in replays:
+        first = next(b for b in browsers if b["tenant"] == replay["tenant"] and b["phase"] == "propose")
+        assert replay["commandId"] == first["proposalCommand"]
+        assert replay["originalAmount"] == 20000 and replay["changedAmount"] == 21000
+        assert replay["replayStatus"] == 200 and replay["conflictStatus"] == 409
+        body, conflict = replay["replayBody"], replay["conflictBody"]
+        assert body["httpStatus"] == 200 and body["code"] == "APPLIED"
+        assert body["id"] == first["proposalCommand"] and body["replayed"] is True
+        assert conflict["httpStatus"] == 409 and conflict["code"] == "COMMAND_PAYLOAD_CONFLICT"
+
     databases = report["databases"]
     assert len(databases) == 3 and databases[0] == databases[1] == databases[2]
     for stage in databases:
@@ -120,26 +150,42 @@ def validate(report, head, workflow_sha, run, attempt):
     denials = report["denials"]
     assert len(denials) == sum(DENIALS.values())
     assert Counter((d["kind"], d["expected"], d["actual"]) for d in denials) == Counter(DENIALS)
+    expected_scopes = Counter({
+        (kind, tenant, 1 if kind in ("default-off", "no-verify-default") else 2, None): 1
+        for kind, _, _ in DENIALS if kind != "old-host-token" for tenant in TENANTS
+    })
+    for stage in (2, 3):
+        for tenant, role in (("tenant-a", "sales"), ("tenant-b", "sales"), ("tenant-a", "warehouse")):
+            expected_scopes[("old-host-token", tenant, stage, role)] = 1
+    assert Counter((d["kind"], d["tenant"], d["stage"], d["credentialRole"]) for d in denials) == expected_scopes
     for d in denials:
+        kind, path = d["kind"], d["path"]
+        subject = next(s for s in subjects if s["tenant"] == d["tenant"])
         assert d["expected"] == d["actual"]
-        assert d["path"].startswith((
-            "/api/synthetic/app03/b-cash", "/__b01e3-witness/verify",
-            "/api/synthetic/app03/session"
-        ))
-        # A 404 from a business handler is not proof that a route is absent.
-        # Unproxied GETs through Vite can also return SPA index.html (HTTP 200).
-        # Checker routes must be probed as malformed POSTs against Kestrel itself.
-        if d["kind"] in ("ordinary-checker-absent", "isolated-checker-absent"):
+        # Route absence needs direct Kestrel POST, not Vite's SPA fallback.
+        if kind in ("ordinary-checker-absent", "isolated-checker-absent"):
             assert d["method"] == "POST" and d["transport"] == "API_DIRECT"
-            assert d["path"] == ("/__b01e3-witness/verify"
-                                  if d["kind"] == "isolated-checker-absent"
-                                  else "/api/synthetic/app03/b-cash/verify")
+            assert path == ("/__b01e3-witness/verify" if kind == "isolated-checker-absent" else API + "/verify")
+            continue
+        assert d["transport"] == "VITE_PROXY"
+        if kind == "default-off":
+            assert (d["method"], path) == ("GET", API + "/trips")
+        elif kind == "no-verify-default":
+            assert (d["method"], path) == ("GET", API + "/verify")
+        elif kind == "old-host-token":
+            assert (d["method"], path) == ("GET", "/api/synthetic/app03/session")
+        elif kind == "warehouse-read-not-writer":
+            assert (d["method"], path) == ("GET", API + "/trips/" + subject["trip"])
+        elif kind == "wrong-trip-original-outcome":
+            first = next(b for b in browsers if b["tenant"] == d["tenant"] and b["phase"] == "propose")
+            parts = path.removeprefix(API + "/trips/").split("/")
+            assert d["method"] == "GET" and len(parts) == 3
+            wrong_trip, commands, command = parts
+            uid(wrong_trip)
+            assert wrong_trip != subject["trip"] and commands == "commands" and command == first["proposalCommand"]
+            assert path == API + "/trips/" + wrong_trip + "/commands/" + command
         else:
-            assert d["transport"] == "VITE_PROXY"
-            assert d["method"] == ("GET" if d["kind"] in (
-                "default-off", "no-verify-default", "old-host-token",
-                "warehouse-read-not-writer", "wrong-trip-original-outcome"
-            ) else "POST")
+            assert (d["method"], path) == ("POST", API + "/proposals")
     return True
 
 

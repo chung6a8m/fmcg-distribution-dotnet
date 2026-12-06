@@ -38,6 +38,14 @@ The review fix sends malformed **POST** bodies directly to the owned loopback Ke
 
 This addresses the testing weakness without adding any ordinary checker delegation, verification endpoint or business posting. Preserve earlier failure attempts. **Fix status: SOURCE_FIXED; hosted W2 and Full CI verification remain mandatory.**
 
+## Independent review: F236-03 — Exact raw W2 provenance
+
+On source `e7e50e2`, APP-00A run 47592769956 completed with 9/10 required workflows successful and 837/837 .NET tests passed. All LocalDB bootstrap workers succeeded. APP-03.2 failed before W2 at the existing concurrent `PromoteSalesStock` scenario (3-second HTTP timeout; cancellation in `ReadSalesReadiness`). The production method and predecessor harness are byte-identical to W1 main. The immediately preceding SQL error 51296 is the deliberate rollback injection, not a proven cause of the subsequent timeout. Preserve the original failed run; root cause remains unconfirmed. Do not change the timeout, retry, SQL isolation or business logic to make this predecessor green.
+
+Independent source review found that the V1 W2 raw gate accepted the correct total denial count with one tenant missing; a replay/conflict and zero-effect assertion were also not independently reconstructable from the report. The SQL checkpoint copied subject identities rather than selecting the exact W1 command/snapshot, and counted only the original evidence reference. These are evidence findings, not established runtime money effects.
+
+The V2 receipt records per-tenant denial stage/credential role and exact routes (still 28 probes), both original replay/conflict response bodies, all 16 before/after stock/ledger/source table digests, the actual SQL-bound W1 address identity/hash and cash identity/hash, payment method, null verification timestamp, and exact applied-proposal counts. The runner retains a pre-cleanup receipt and the post-cleanup acceptance receipt separately. The gate rejects V1 receipts and incomplete V2 inventories; negative mutants cover tenant/stage/role substitution, wrong paths, missing or changed digests, replay failures, wrong address hash, verification timestamps and duplicate applied proposals. No ordinary checker authority, payment posting, B lot sale, migration or predecessor gate changes are authorized. Hosted W2 execution and independent raw artifact inspection remain required.
+
 ## Acceptance and next step
 
 Require hosted Full CI on **final PR source HEAD**, independent inspection of raw Chromium and SQL evidence, and findings remediation. Then merge only if gates all pass and capture a separate main Full CI receipt. W2 positive PENDING proposal cannot close full B01E.3 or authorize checker/verified money flow. The unresolved checker business decision remains explicitly **OWNER_DECISION_REQUIRED**, never silently set to Accountant/Cashier/Owner.
