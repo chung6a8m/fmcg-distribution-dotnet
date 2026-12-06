@@ -113,6 +113,7 @@ if (app03Workspace)
     {
         B01OwnerWarehouseRoutes.Map(app);
         B01OrdinaryAddressRoutes.Map(app);
+        B01OrdinaryCashRoutes.Map(app);
     }
 }
 
