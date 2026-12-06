@@ -139,6 +139,15 @@ public sealed partial class B01BCommandJourneyTests
                     new C1Address("VN", "HN", "DEV", "01 W3A", "W3A Receiver")), ct));
             Guid shipTo = Applied(await c1.BindB01E3Address(sales,
                 new B01E3AddressInput(Guid.NewGuid(), trip, customer, selection, null), ct));
+            // The original D2 selection may be perfectly valid yet lack W1
+            // provenance for THIS trip. A real other-trip W1 command must not
+            // be usable to sell from the current vehicle.
+            var (otherTrip, _) = await PrepareTrip(db, tenant, "W3A-OTHER", new DateTime(2026, 11, 23));
+            Guid otherSelection = Applied(await c1.SelectAddress(sales,
+                new(Guid.NewGuid(), customer, null, null, null,
+                    new C1Address("VN", "HN", "DEV", "02 W3A", "Other receiver")), ct));
+            Guid otherShipTo = Applied(await c1.BindB01E3Address(sales,
+                new B01E3AddressInput(Guid.NewGuid(), otherTrip, customer, otherSelection, null), ct));
             Guid quotaSource = Applied(await commands.GrantOwnerB01Quota(wh,
                 new B01OwnerQuotaInput(Guid.NewGuid(), trip, warehouse, sku, 5), ct));
             Guid right = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
@@ -182,6 +191,9 @@ public sealed partial class B01BCommandJourneyTests
                 NewSale(money: 39999), ct), "APP03_B_EXACT_CASH_REQUIRED");
             Rejected(await posting.PostB01E3AtomicCashSale(sales,
                 NewSale() with { ShipToSnapshotId = Guid.NewGuid() }, ct), "D2_SHIPTO_SELECTION_INVALID");
+            Rejected(await posting.PostB01E3AtomicCashSale(sales,
+                NewSale() with { ShipToSnapshotId = otherShipTo, SelectionId = otherSelection }, ct),
+                "B01E3_W3A_ADDRESS_PROVENANCE_INVALID");
             Assert.Equal(0, await db.ExecuteScalarAsync<int>(new CommandDefinition("""
                 SELECT COUNT(*) FROM dbo.VerifiedCashEvidence
                 WHERE TenantId=@Tenant AND EvidenceRef LIKE 'B01E3-W3A-%'

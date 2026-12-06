@@ -42,6 +42,10 @@ isolated B01E3 verifier remains isolated and AP-06 handover unchanged.
 - Live Sales grant and exact `C4DeliveryWriter` trip assignment are checked
   within transaction. Synthetic tenant/actor are read from signed identity;
   producer must match actor. Revoke means deny even the original outcome lookup.
+- W1 address provenance is checked from the **original immutable C1 binding command**:
+  its payload hash must bind the signed writer, selected ShipTo, outlet and
+  **exact trip**. A valid legacy D2 address or a W1 binding for another trip
+  cannot be substituted in W3A. This is rechecked inside the posting tx.
 - Shared command lock, payload hash and `BusinessCommand` enforce same-payload
   replay / changed-payload conflict. The receipt reference additionally binds
   tenant + producer + command; another command cannot consume it.

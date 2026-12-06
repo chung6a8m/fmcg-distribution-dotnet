@@ -414,6 +414,15 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
         if (d2 is not null && !await MatchesD2Selection(db, tx, tenant, request, d2, ct))
             return BusinessCommandOutcome.Rejected("D2_SHIPTO_SELECTION_INVALID");
 
+        // Ordinary W3A must consume a genuine, actor-owned W1 address binding
+        // for this exact trip. The legacy D2 snapshot match alone does not
+        // prove the immutable W1 command's actor, trip or request hash.
+        if (d2?.AtomicCash is not null &&
+            !await App02c1Service.HasB01E3W3AAddressProof(
+                db, tx, tenant, actor, request.TripId, request.CustomerId,
+                request.ShipToSnapshotId, d2.SelectionId, d2.OutletId, ct))
+            return BusinessCommandOutcome.Rejected("B01E3_W3A_ADDRESS_PROVENANCE_INVALID");
+
         var right = await db.QuerySingleOrDefaultAsync<ManifestRight>(Sql($"""
             SELECT l.Id AS ManifestLineId,l.LoadSourceLineId,l.StockRightId,
                 l.SkuId,l.WarehouseLocationId,l.VehicleLocationId,l.LoadedBaseQuantity,
