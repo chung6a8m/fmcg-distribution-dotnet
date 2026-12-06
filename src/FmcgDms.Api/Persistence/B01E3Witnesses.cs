@@ -194,7 +194,9 @@ internal sealed partial class App02c1Service
 
     internal Task<C1Outcome> ProposeB01E3Cash(ClaimsPrincipal principal, B01E3CashInput input, CancellationToken ct)
     {
-        RequireB01E3WitnessProfile();
+        // W2 permits PENDING creation only in the separately nonce-owned ordinary host.
+        // VerifyB01E3Cash still requires the isolated verifier profile.
+        if (!connections.UsesOwnerB01Warehouse) RequireB01E3WitnessProfile();
         if (input.Amount == decimal.Truncate(input.Amount)) input = input with { Amount = decimal.Truncate(input.Amount) };
         return Run(principal, input, CashKind, async s =>
         {
