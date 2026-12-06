@@ -98,11 +98,16 @@ internal static class B01E3W2CashEvidence
                 await Deny(live, subject.Tenant, sales, Api + "/proposals", 404,
                     "peer-binding", empty with { CommandId = Guid.NewGuid(), CustomerId = peer.Customer,
                         SelectionId = peer.Selection, ShipToSnapshotId = peer.Snapshot, Counted = true });
-                await Deny(live, subject.Tenant, sales, Api + "/verify", 404, "ordinary-checker-absent",
-                    new B01E3VerifyCashInput(Guid.NewGuid(), Guid.NewGuid(), subject.Trip,
-                        subject.Customer, subject.Selection, subject.Snapshot, null, "VND", 20000m, true));
-                await Deny(live, subject.Tenant, sales, "/__b01e3-witness/verify", 404,
-                    "isolated-checker-absent");
+                // Probe route *existence*, not a business 404 from a mapped handler.
+                // Vite serves its SPA fallback with 200 for unproxied GET paths;
+                // both checks must POST malformed bodies directly to Kestrel.
+                await Deny(live, subject.Tenant, sales, Api + "/verify", 404,
+                    "ordinary-checker-absent", new { RouteAbsentProbe = true }, directApi: true);
+                string checker = live.FinanceCredentials?[
+                    subject.Tenant == "tenant-a" ? "ACCOUNTANT" : "PEER_ACCOUNTANT"]
+                    ?? throw new InvalidOperationException("Tenant-scoped checker probe credential missing.");
+                await Deny(live, subject.Tenant, checker, "/__b01e3-witness/verify", 404,
+                    "isolated-checker-absent", new { RouteAbsentProbe = true }, directApi: true);
                 var browser = await Browser(live, subject, "propose");
                 browsers.Add(browser);
                 sql.Add(await CheckSql(subject, browser, "proposed"));
@@ -231,9 +236,10 @@ internal static class B01E3W2CashEvidence
             hostTask = null;
             Require(api.HasExited && vite.HasExited, "W2 Stop left child processes.");
         }
-        async Task<Reply> Send(App03DevHost host, string token, string path, object? input = null)
+        async Task<Reply> Send(App03DevHost host, string token, string path, object? input = null, bool directApi = false)
         {
-            using var request = new HttpRequestMessage(input is null ? HttpMethod.Get : HttpMethod.Post, host.WebUrl + path);
+            string origin = directApi ? $"http://127.0.0.1:{App02c1Dev.ApiPort}" : host.WebUrl;
+            using var request = new HttpRequestMessage(input is null ? HttpMethod.Get : HttpMethod.Post, origin + path);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             if (input is not null) request.Content = JsonContent.Create(input, options: Json);
             using var response = await host.Client.SendAsync(request, ct);
@@ -245,10 +251,11 @@ internal static class B01E3W2CashEvidence
             return new((int)response.StatusCode, value);
         }
         async Task Deny(App03DevHost host, string tenant, string token, string path,
-            int status, string kind, object? input = null)
+            int status, string kind, object? input = null, bool directApi = false)
         {
-            var reply = await Send(host, token, path, input);
-            denials.Add(new { tenant, kind, path, expected = status, actual = reply.Status });
+            var reply = await Send(host, token, path, input, directApi);
+            denials.Add(new { tenant, kind, path, method = input is null ? "GET" : "POST",
+                transport = directApi ? "API_DIRECT" : "VITE_PROXY", expected = status, actual = reply.Status });
             Require(reply.Status == status, "W2 containment failure " + kind + ": " + reply.Status);
         }
         async Task<Subject> Prepare(App03DevHost host, string tenant)
