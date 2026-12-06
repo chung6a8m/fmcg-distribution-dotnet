@@ -145,3 +145,7 @@ See [warehouse qualification and witness authority contract](b01e3-owner-warehou
 
 F234-04 source candidate: see [warehouse qualification evidence gate and predecessor disposition](b01e3-owner-warehouse-qualification.md#f234-04--independent-evidence-gate-and-predecessor-disposition-2026-12-04). Exact 4/4 Chromium and 10/10 SQL snapshots plus Full CI and independent raw review remain mandatory. Draft / NO_MERGE; no ordinary payment or sale admission.
 
+
+### B01E.3-W2 — ordinary PENDING cash proposal (candidate)
+
+Base: W1 exact-main aead98de2ac61ff15be0959719131903a0915d7c. Dedicated [W2 authority and qualification contract](b01e3-w2-cash-proposal-authority.md). The nonce-owned APP-03 successor host can create **PENDING** proposals for the writer's existing immutable W1 C1→D2 binding. This only reuses the original B01E3 cash proposal C1 command/hash and source, with signed Sales authority, explicit counted VND, manual original-outcome lookup/replay and browser Stop/Resume evidence. It adds no ordinary verify/approve route, cashier/finance/stock/AR/ledger effect, B sale or production admission. **Independent pre-sale cash checker grant and assignment remains Owner-unapproved**: no generic Accountant, Cashier, Owner or Commercial Checker implicit entitlement; /session has OwnerBCashChecker=false and checkerAuthority=OWNER_DECISION_REQUIRED. Requires independent exact-HEAD Full CI and raw evidence; do not close B01E.3 until checker authority is explicitly approved and its separate positive journey verified.
