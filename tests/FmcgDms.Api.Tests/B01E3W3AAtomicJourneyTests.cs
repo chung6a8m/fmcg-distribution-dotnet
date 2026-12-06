@@ -1,0 +1,373 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Dapper;
+using FmcgDms.Api.Persistence;
+using FmcgDms.Api.Tenancy;
+using Microsoft.Data.SqlClient;
+using Xunit;
+
+namespace FmcgDms.Api.Tests;
+
+public sealed partial class B01BCommandJourneyTests
+{
+    private sealed class W3AOracle
+    {
+        public decimal Sold { get; set; }
+        public decimal Collected { get; set; }
+        public decimal Applied { get; set; }
+        public decimal Outstanding { get; set; }
+        public decimal Custody { get; set; }
+        public decimal Issued { get; set; }
+        public decimal Early { get; set; }
+        public decimal Late { get; set; }
+        public decimal Counted { get; set; }
+        public decimal Pending { get; set; }
+        public decimal Fund { get; set; }
+    }
+
+    private sealed class W3ACommittedRow
+    {
+        public string ProducerId { get; set; } = "";
+        public string CommandId { get; set; } = "";
+        public string ActorId { get; set; } = "";
+        public string CommandStatus { get; set; } = "";
+        public string OutcomeCode { get; set; } = "";
+        public string EvidenceRef { get; set; } = "";
+        public string VerifiedBy { get; set; } = "";
+        public string VerificationStatus { get; set; } = "";
+        public decimal VerifiedAmount { get; set; }
+        public decimal ReceivedAmount { get; set; }
+        public decimal AppliedAmount { get; set; }
+        public decimal PayableAmount { get; set; }
+        public decimal BaseQuantity { get; set; }
+        public decimal CostAmount { get; set; }
+        public Guid TripId { get; set; }
+        public Guid CustomerId { get; set; }
+        public Guid ShipToSnapshotId { get; set; }
+    }
+
+    // W3A source/transaction acceptance uses the ordinary nonce-owned host
+    // configuration and two independent physical tenant DBs. W3B owns the
+    // product UI and fresh-OS-process/browser persistent-session acceptance.
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public async Task W3A_atomic_writer_cash_sale_rollback_race_replay_and_isolation(string tenant)
+    {
+        await using var scratch = new SqlScratchFixture();
+        await scratch.InitializeAsync();
+        string directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), scratch.Nonce)).FullName;
+        string clock = Path.Combine(directory, "clock.utc");
+        string cs = tenant == "tenant-a" ? scratch.TenantAConnectionString : scratch.TenantBConnectionString;
+        string peer = tenant == "tenant-a" ? scratch.TenantBConnectionString : scratch.TenantAConnectionString;
+        var observations = new List<object>();
+        bool complete = false;
+        try
+        {
+            await File.WriteAllTextAsync(clock, ClockStart, ct);
+            foreach (var (id, ownedCs) in new[] {
+                ("tenant-a", scratch.TenantAConnectionString), ("tenant-b", scratch.TenantBConnectionString) })
+            {
+                await using var owned = new SqlConnection(ownedCs);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    CREATE TABLE dbo.LocalDemoOwner(RunId char(32) NOT NULL PRIMARY KEY);
+                    INSERT dbo.LocalDemoOwner VALUES(@Nonce);
+                    """, new { scratch.Nonce }, cancellationToken: ct));
+                ScratchMigrator.MigrateApp03A1(ownedCs, id, scratch.Nonce, field: true, settlement: true,
+                    finance: true, closeReadiness: true, tripClosure: true, successor: true);
+                await owned.ExecuteAsync(new CommandDefinition("""
+                    INSERT dbo.App02ActorRoleGrant(TenantId,ActorId,RoleCode,IsActive,ChangedBy) VALUES
+                        (@Tenant,@WarehouseActor,'warehouse',1,'W3A-fixture'),
+                        (@Tenant,@SalesActor,'sales',1,'W3A-fixture'),
+                        (@Tenant,@CashierActor,'cashier',1,'W3A-fixture');
+                    """, new { Tenant = id, WarehouseActor, SalesActor, CashierActor }, cancellationToken: ct));
+            }
+            var cfg = Configuration(scratch, clock);
+            cfg["App03:B01BVerifier"] = "false";
+            cfg["App03:B01DVerifier"] = "false";
+            cfg[B01OwnerWarehouseAdmission.Key] = scratch.Nonce;
+            cfg["App02D4:Nonce"] = scratch.Nonce;
+            cfg["App02D4:PartnerKey"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            cfg["App02D4:Origin"] = "http://127.0.0.1:51889";
+            var connections = new TenantConnections(cfg, new TestEnvironment());
+            Assert.True(connections.UsesOwnerB01Warehouse);
+            Assert.False(connections.UsesB01DVerifier);
+            var commands = new App01a2CommandService(connections);
+            var c1 = new App02c1Service(connections);
+            var posting = new App01c2BPostingService(connections);
+            var sales = Principal(tenant, SalesActor, "sales");
+            var wh = Principal(tenant, WarehouseActor, "warehouse");
+            var checker = Principal(tenant, Checker, App03CommercialRules.CheckerRole);
+
+            await using var db = new SqlConnection(cs);
+            await db.OpenAsync(ct);
+            string peerBefore = await B01DSaleDigest(peer);
+            var (trip, vehicle) = await PrepareTrip(db, tenant, "W3A-T", new DateTime(2026, 11, 23));
+            Guid sku = Applied(await c1.CreateSku(sales, new(Guid.NewGuid(), "W3A-SKU", "Writer count SKU", "EA"), ct));
+            Guid warehouse = Applied(await c1.SaveWarehouse(wh, new(Guid.NewGuid(), null, null, "W3A-MAIN"), ct));
+            string version = (await c1.Warehouses(wh, ct)).Single(w => w.Id == warehouse).Version;
+            Guid ready = Applied(await c1.PrepareReceipt(wh,
+                new(Guid.NewGuid(), warehouse, version, sku, "EA", "1", true), ct));
+            Assert.Equal("APPLIED", (await c1.PostReceipt(wh,
+                new(Guid.NewGuid(), warehouse, "W3A-EARLY", null, true,
+                    [new(sku, "4", "EARLY", "2026-11-24", "12000")]), ct)).Code);
+            Assert.Equal("APPLIED", (await c1.PostReceipt(wh,
+                new(Guid.NewGuid(), warehouse, "W3A-LATE", null, true,
+                    [new(sku, "6", "LATE", "2026-11-30", "12000")]), ct)).Code);
+            Applied(await c1.PromoteSalesStock(wh,
+                new(Guid.NewGuid(), ready, warehouse, sku, version, "10", "120000", true), ct));
+            Guid customer = Applied(await c1.SaveCustomer(sales,
+                new(Guid.NewGuid(), null, null, "W3A-C", "Writer count customer"), ct));
+            var from = DateTimeOffset.Parse(ClockStart);
+            var initial = new App03CommercialProposalInput(Guid.NewGuid(), customer, 0, from,
+                from.AddDays(7), "EXCLUSIVE", "0", 7, "1000000", [new(sku, "18000", "0")], true);
+            Guid initialId = Applied(await c1.ProposeCommercial(sales, initial, ct));
+            string initialHash = (await c1.CommercialCatalog(checker, ct)).Proposals.Single(x => x.Id == initialId).Hash;
+            Applied(await c1.ApproveCommercial(checker,
+                new(Guid.NewGuid(), initialId, initialHash, true), ct));
+            var second = initial with { CommandId = Guid.NewGuid(), ExpectedVersion = 1,
+                TermsDays = 0, EffectiveUntilUtc = from.AddHours(2),
+                CreditCap = "0", Quotes = [new(sku, "20000", "0")] };
+            Guid secondId = Applied(await c1.ProposeCommercial(sales, second, ct, b: true));
+            string secondHash = (await c1.CommercialCatalog(checker, ct, b: true))
+                .Proposals.Single(x => x.Id == secondId).Hash;
+            Applied(await c1.ApproveCommercial(checker,
+                new(Guid.NewGuid(), secondId, secondHash, true), ct, b: true));
+
+            Guid selection = Applied(await c1.SelectAddress(sales,
+                new(Guid.NewGuid(), customer, null, null, null,
+                    new C1Address("VN", "HN", "DEV", "01 W3A", "W3A Receiver")), ct));
+            Guid shipTo = Applied(await c1.BindB01E3Address(sales,
+                new B01E3AddressInput(Guid.NewGuid(), trip, customer, selection, null), ct));
+            // The original D2 selection may be perfectly valid yet lack W1
+            // provenance for THIS trip. A real other-trip W1 command must not
+            // be usable to sell from the current vehicle.
+            var (otherTrip, _) = await PrepareTrip(db, tenant, "W3A-OTHER", new DateTime(2026, 11, 23));
+            Guid otherSelection = Applied(await c1.SelectAddress(sales,
+                new(Guid.NewGuid(), customer, null, null, null,
+                    new C1Address("VN", "HN", "DEV", "02 W3A", "Other receiver")), ct));
+            Guid otherShipTo = Applied(await c1.BindB01E3Address(sales,
+                new B01E3AddressInput(Guid.NewGuid(), otherTrip, customer, otherSelection, null), ct));
+            Guid quotaSource = Applied(await commands.GrantOwnerB01Quota(wh,
+                new B01OwnerQuotaInput(Guid.NewGuid(), trip, warehouse, sku, 5), ct));
+            Guid right = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT r.Id FROM dbo.StockRight r
+                JOIN dbo.BusinessSourceLine l ON l.TenantId=r.TenantId AND l.Id=r.BusinessSourceLineId
+                WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='B'
+                """, new { Tenant = tenant, Source = quotaSource }, cancellationToken: ct));
+            Assert.Equal("APPLIED", (await commands.OpenB01BVehicle(wh,
+                new(Guid.NewGuid(), trip, right, true), ct, owner: true)).Status);
+            Applied(await commands.LoadB01B(wh,
+                new C3LoadInput(Guid.NewGuid(), trip, [new(right, 5, 4)]), ct, owner: true));
+            Guid manifest = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                SELECT Id FROM dbo.TripManifestLine WHERE TenantId=@Tenant AND StockRightId=@Right
+                """, new { Tenant = tenant, Right = right }, cancellationToken: ct));
+            Guid pending = Guid.NewGuid();
+            Assert.Equal("APPLIED", (await c1.ProposeB01E3Cash(sales,
+                new B01E3CashInput(pending, trip, customer, selection, shipTo,
+                    null, "VND", 40000m, true), ct)).Code);
+
+            B01E3AtomicSaleInput NewSale(decimal qty = 2, decimal money = 40000m) => new(
+                SalesActor, Guid.NewGuid().ToString("N"), "W3A-S-" + Guid.NewGuid().ToString("N"),
+                trip, customer, shipTo, selection, null, manifest, sku, qty, money, "VND", true);
+            var original = NewSale();
+            var off = Configuration(scratch, clock);
+            off["App03:B01BVerifier"] = "false";
+            off["App03:B01DVerifier"] = "false";
+            off["App02D4:Nonce"] = scratch.Nonce;
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                new App01c2BPostingService(new TenantConnections(off, new TestEnvironment()))
+                    .PostB01E3AtomicCashSale(sales, original, ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                posting.PostB01E3AtomicCashSale(wh, original, ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                posting.PostB01E3AtomicCashSale(Principal(tenant == "tenant-a" ? "tenant-b" : "tenant-a",
+                    SalesActor, "sales"), original, ct));
+            Rejected(await posting.PostB01E3AtomicCashSale(sales,
+                NewSale() with { Counted = false }, ct), "B01E3_W3A_CASH_COUNT_INVALID");
+            Rejected(await posting.PostB01E3AtomicCashSale(sales,
+                NewSale() with { Currency = "USD" }, ct), "B01E3_W3A_CASH_COUNT_INVALID");
+            Rejected(await posting.PostB01E3AtomicCashSale(sales,
+                NewSale(money: 39999), ct), "APP03_B_EXACT_CASH_REQUIRED");
+            Rejected(await posting.PostB01E3AtomicCashSale(sales,
+                NewSale() with { ShipToSnapshotId = Guid.NewGuid() }, ct), "D2_SHIPTO_SELECTION_INVALID");
+            Rejected(await posting.PostB01E3AtomicCashSale(sales,
+                NewSale() with { ShipToSnapshotId = otherShipTo, SelectionId = otherSelection }, ct),
+                "B01E3_W3A_ADDRESS_PROVENANCE_INVALID");
+            Assert.Equal(0, await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+                SELECT COUNT(*) FROM dbo.VerifiedCashEvidence
+                WHERE TenantId=@Tenant AND EvidenceRef LIKE 'B01E3-W3A-%'
+                """, new { Tenant = tenant }, cancellationToken: ct)));
+
+            string beforeFault = await B01DSaleDigest(cs);
+            await db.ExecuteAsync(new CommandDefinition("""
+                CREATE TRIGGER dbo.TR_W3A_Rollback ON dbo.F03LotIssue AFTER INSERT AS
+                BEGIN
+                    SET NOCOUNT ON;
+                    THROW 51997,'W3A controlled rollback after count, stock and sale writes.',1;
+                END;
+                """, cancellationToken: ct));
+            try
+            {
+                var error = await Assert.ThrowsAsync<SqlException>(() =>
+                    posting.PostB01E3AtomicCashSale(sales, original, ct));
+                Assert.Equal(51997, error.Number);
+                Assert.Equal(beforeFault, await B01DSaleDigest(cs));
+                Assert.Null(await posting.GetB01E3AtomicCashOutcome(
+                    sales, trip, original.ProducerId, original.CommandId, ct));
+                observations.Add(new { stage = "rollback", error = error.Number, beforeFault,
+                    afterFault = await B01DSaleDigest(cs) });
+            }
+            finally
+            {
+                await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_W3A_Rollback",
+                    cancellationToken: ct));
+            }
+            var first = await posting.PostB01E3AtomicCashSale(sales, original, ct);
+            Guid source = Applied(first);
+            Assert.False(first.Replayed);
+            var resumed = new App01c2BPostingService(new TenantConnections(cfg, new TestEnvironment()));
+            var lookup = await resumed.GetB01E3AtomicCashOutcome(
+                sales, trip, original.ProducerId, original.CommandId, ct);
+            Assert.NotNull(lookup);
+            Assert.Equal(source, lookup.SourceId);
+            Assert.True(lookup.Replayed);
+            var replay = await resumed.PostB01E3AtomicCashSale(sales, original, ct);
+            Assert.True(replay.Replayed);
+            Assert.Equal(source, replay.SourceId);
+            Assert.Equal("CONFLICT", (await resumed.PostB01E3AtomicCashSale(sales,
+                original with { CountedCashAmount = 39999 }, ct)).Status);
+            Assert.Equal("CONFLICT", (await resumed.PostB01E3AtomicCashSale(sales,
+                original with { Counted = false }, ct)).Status);
+
+            await db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='sales'
+                """, new { Tenant = tenant, Actor = SalesActor }, cancellationToken: ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => resumed.GetB01E3AtomicCashOutcome(
+                sales, trip, original.ProducerId, original.CommandId, ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                resumed.PostB01E3AtomicCashSale(sales, original, ct));
+            await db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.App02ActorRoleGrant SET IsActive=1
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='sales'
+                """, new { Tenant = tenant, Actor = SalesActor }, cancellationToken: ct));
+
+            var race = await Task.WhenAll(
+                new App01c2BPostingService(connections).PostB01E3AtomicCashSale(sales, NewSale(), ct),
+                new App01c2BPostingService(connections).PostB01E3AtomicCashSale(sales, NewSale(), ct));
+            Assert.Single(race, x => x.Status == "APPLIED");
+            Assert.Single(race, x => x.Status == "REJECTED" && x.ReasonCode == "B_QUOTA_INSUFFICIENT");
+            Assert.Equal(2, await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+                SELECT COUNT(*) FROM dbo.VerifiedCashEvidence
+                WHERE TenantId=@Tenant AND EvidenceRef LIKE 'B01E3-W3A-%'
+                """, new { Tenant = tenant }, cancellationToken: ct)));
+            var values = await db.QuerySingleAsync<W3AOracle>(new CommandDefinition("""
+                SELECT
+                    (SELECT COALESCE(SUM(BaseQuantity),0) FROM dbo.SaleDelivery
+                        WHERE TenantId=@Tenant AND TripId=@Trip AND RightKind='B') AS Sold,
+                    (SELECT COALESCE(SUM(ReceivedAmount),0) FROM dbo.CashReceipt
+                        WHERE TenantId=@Tenant AND TripId=@Trip) AS Collected,
+                    (SELECT COALESCE(SUM(AppliedAmount),0) FROM dbo.ReceiptAllocation a
+                        JOIN dbo.CashReceipt r ON r.TenantId=a.TenantId AND r.Id=a.CashReceiptId
+                        WHERE r.TenantId=@Tenant AND r.TripId=@Trip) AS Applied,
+                    (SELECT COALESCE(SUM(OutstandingAmount),0) FROM dbo.ReceivableOpenItem a
+                        JOIN dbo.SaleDelivery d ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId
+                        WHERE d.TenantId=@Tenant AND d.TripId=@Trip) AS Outstanding,
+                    (SELECT COALESCE(SUM(AmountDelta),0) FROM dbo.LedgerEffect e
+                        JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                        JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId
+                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.EffectKey='CASH-CUSTODY') AS Custody,
+                    (SELECT COALESCE(SUM(BaseQuantity),0) FROM dbo.DeliveryStockIssue i
+                        JOIN dbo.SaleDelivery d ON d.TenantId=i.TenantId AND d.Id=i.SaleDeliveryId
+                        WHERE d.TenantId=@Tenant AND d.TripId=@Trip) AS Issued,
+                    (SELECT COALESCE(SUM(i.Quantity),0) FROM dbo.F03LotIssue i
+                        JOIN dbo.F03Lot l ON l.TenantId=i.TenantId AND l.Id=i.LotId
+                        JOIN dbo.SaleDelivery d ON d.TenantId=i.TenantId AND d.Id=i.DeliveryId
+                        WHERE d.TenantId=@Tenant AND d.TripId=@Trip AND l.Code='EARLY') AS Early,
+                    (SELECT COALESCE(SUM(i.Quantity),0) FROM dbo.F03LotIssue i
+                        JOIN dbo.F03Lot l ON l.TenantId=i.TenantId AND l.Id=i.LotId
+                        JOIN dbo.SaleDelivery d ON d.TenantId=i.TenantId AND d.Id=i.DeliveryId
+                        WHERE d.TenantId=@Tenant AND d.TripId=@Trip AND l.Code='LATE') AS Late,
+                    (SELECT COUNT(*) FROM dbo.VerifiedCashEvidence WHERE TenantId=@Tenant
+                        AND EvidenceRef LIKE 'B01E3-W3A-%' AND VerificationStatus='VERIFIED'
+                        AND VerifiedBy=@Actor AND VerifiedAtUtc IS NOT NULL) AS Counted,
+                    (SELECT COUNT(*) FROM dbo.VerifiedCashEvidence WHERE TenantId=@Tenant
+                        AND EvidenceRef=@Pending AND VerificationStatus='PENDING'
+                        AND VerifiedBy IS NULL AND VerifiedAtUtc IS NULL) AS Pending,
+                    (SELECT COALESCE(SUM(AmountDelta),0) FROM dbo.LedgerEffect e
+                        JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                        JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId
+                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.EffectKey='CASH-FUND') AS Fund
+                """, new { Tenant = tenant, Trip = trip, Actor = SalesActor,
+                    Pending = App02c1Service.B01E3CashRef(pending) }, cancellationToken: ct));
+            Assert.Equal(4m, values.Sold);
+            Assert.Equal(80000m, values.Collected);
+            Assert.Equal(80000m, values.Applied);
+            Assert.Equal(0m, values.Outstanding);
+            Assert.Equal(80000m, values.Custody);
+            Assert.Equal(4m, values.Issued);
+            Assert.Equal(4m, values.Early);
+            Assert.Equal(0m, values.Late);
+            Assert.Equal(2m, values.Counted);
+            Assert.Equal(1m, values.Pending);
+            Assert.Equal(0m, values.Fund);
+            var stock = await db.QuerySingleAsync<(decimal Quantity,decimal Value)>(new CommandDefinition("""
+                SELECT OnHandBaseQuantity AS Quantity,OnHandCostAmount AS Value
+                FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant AND StockLocationId=@Vehicle AND SkuId=@Sku
+                """, new { Tenant = tenant, Vehicle = vehicle, Sku = sku }, cancellationToken: ct));
+            Assert.Equal(0m, stock.Quantity);
+            Assert.Equal(0m, stock.Value);
+            string peerAfter = await B01DSaleDigest(peer);
+            Assert.Equal(peerBefore, peerAfter);
+            var rows = (await db.QueryAsync<W3ACommittedRow>(new CommandDefinition("""
+                SELECT c.ProducerId,c.CommandId,c.ActorId,c.Status AS CommandStatus,c.OutcomeCode,
+                    e.EvidenceRef,e.VerifiedBy,e.VerificationStatus,e.VerifiedAmount,
+                    r.ReceivedAmount,r.AppliedAmount,d.PayableAmount,d.BaseQuantity,d.CostAmount,
+                    d.TripId,d.CustomerId,d.ShipToSnapshotId
+                FROM dbo.SaleDelivery d
+                JOIN dbo.BusinessSource s ON s.TenantId=d.TenantId AND s.Id=d.BusinessSourceId
+                JOIN dbo.BusinessCommand c ON c.TenantId=s.TenantId AND c.Id=s.BusinessCommandId
+                JOIN dbo.CashReceipt r ON r.TenantId=d.TenantId AND r.SaleDeliveryId=d.Id
+                JOIN dbo.VerifiedCashEvidence e ON e.TenantId=r.TenantId
+                    AND e.EvidenceRef=r.VerificationEvidenceRef
+                WHERE d.TenantId=@Tenant AND d.TripId=@Trip AND d.RightKind='B'
+                ORDER BY c.CommandId
+                """, new { Tenant = tenant, Trip = trip }, cancellationToken: ct))).ToArray();
+            Assert.Equal(2, rows.Length);
+            Assert.All(rows, row =>
+            {
+                Assert.Equal("APPLIED", row.CommandStatus);
+                Assert.Equal("VERIFIED", row.VerificationStatus);
+                Assert.Equal(SalesActor, row.VerifiedBy);
+                Assert.Equal(40000m, row.VerifiedAmount);
+                Assert.Equal(40000m, row.ReceivedAmount);
+                Assert.Equal(40000m, row.AppliedAmount);
+                Assert.Equal(40000m, row.PayableAmount);
+                Assert.Equal(2m, row.BaseQuantity);
+                Assert.Equal(24000m, row.CostAmount);
+                Assert.Equal(App01c2BPostingService.W3AReference(tenant, row.ProducerId, row.CommandId),
+                    row.EvidenceRef);
+            });
+            observations.Add(new { stage = "posted-atomic", tenant, trip, right, source, values,
+                stock = new { stock.Quantity, stock.Value },
+                peerBefore, peerAfter, rows, replay = replay.Replayed,
+                race = race.Select(x => new { x.Status, x.OutcomeCode, x.ReasonCode }).ToArray() });
+            complete = true;
+        }
+        finally
+        {
+            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3a-" + tenant,
+                new { schema = "B01E3_W3A_ATOMIC_CASH_SQL_V1", sourceHeadSha = FailureDiagnostics.Sha(
+                    Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
+                    Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
+                    workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
+                    runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+                    attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                    fixtureNonce = scratch.Nonce, tenant, complete, observations },
+                CancellationToken.None);
+            if (File.Exists(clock)) File.Delete(clock);
+            if (Directory.Exists(directory)) Directory.Delete(directory);
+        }
+    }
+}

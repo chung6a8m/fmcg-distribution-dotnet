@@ -150,7 +150,13 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
         {
             fields.Add(("SelectionId", d2.SelectionId.ToString("N")));
             fields.Add(("OutletId", d2.OutletId?.ToString("N") ?? ""));
-            if (d2.B01D) fields.Add(("Profile", "B01D_LOT_VND_V1"));
+            if (d2.AtomicCash is { } counted)
+            {
+                fields.Add(("Profile", "B01E3_W3A_ATOMIC_CASH_V1"));
+                fields.Add(("CashCurrency", counted.Currency ?? ""));
+                fields.Add(("CashCounted", counted.Counted ? "true" : "false"));
+            }
+            else if (d2.B01D) fields.Add(("Profile", "B01D_LOT_VND_V1"));
         }
         await using SqlConnection db = d2 is null
             ? await connections.OpenSyntheticScratchAsync(principal, ct)
@@ -277,6 +283,15 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
             || request.ShipToSnapshotId == Guid.Empty || request.TripManifestLineId == Guid.Empty
             || request.SkuId == Guid.Empty)
             return BusinessCommandOutcome.Rejected("INVALID_REFERENCE");
+        // An atomic writer count is never an externally supplied, independently
+        // VERIFIED witness. Other posting lanes must not consume this namespace.
+        if (IsW3AReference(request.VerificationEvidenceRef) != (d2?.AtomicCash is not null))
+            return BusinessCommandOutcome.Rejected("B01E3_W3A_EVIDENCE_SCOPE_INVALID");
+        if (d2?.AtomicCash is { } writerCount &&
+            (!d2.Field || !d2.B01D || !ValidW3ACashCount(
+                request.ReceivedCashAmount, writerCount.Currency, writerCount.Counted)
+             || request.PendingBankEvidenceRef is not null || request.CustomerCreditReservationId is not null))
+            return BusinessCommandOutcome.Rejected("B01E3_W3A_CASH_COUNT_INVALID");
         if (request.PendingBankEvidenceRef is not null
             && (!ValidKey(request.PendingBankEvidenceRef, 128) || request.ReceivedCashAmount != 0
                 || !string.IsNullOrEmpty(request.VerificationEvidenceRef) || request.CustomerCreditReservationId is not null))
@@ -398,6 +413,15 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
 
         if (d2 is not null && !await MatchesD2Selection(db, tx, tenant, request, d2, ct))
             return BusinessCommandOutcome.Rejected("D2_SHIPTO_SELECTION_INVALID");
+
+        // Ordinary W3A must consume a genuine, actor-owned W1 address binding
+        // for this exact trip. The legacy D2 snapshot match alone does not
+        // prove the immutable W1 command's actor, trip or request hash.
+        if (d2?.AtomicCash is not null &&
+            !await App02c1Service.HasB01E3W3AAddressProof(
+                db, tx, tenant, actor, request.TripId, request.CustomerId,
+                request.ShipToSnapshotId, d2.SelectionId, d2.OutletId, ct))
+            return BusinessCommandOutcome.Rejected("B01E3_W3A_ADDRESS_PROVENANCE_INVALID");
 
         var right = await db.QuerySingleOrDefaultAsync<ManifestRight>(Sql($"""
             SELECT l.Id AS ManifestLineId,l.LoadSourceLineId,l.StockRightId,
@@ -524,10 +548,38 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
 
         DateTime? d2Now = d2 is null ? null : await db.ExecuteScalarAsync<DateTime>(
             Sql($"SELECT {App02c6Clock.SqlUtcNow}", null, tx, ct));
+        if (d2?.AtomicCash is not null)
+        {
+            // Create the existing receipt-FK witness only after ALL stock, FEFO,
+            // price, scope and exact-cash preflight has passed. The witness,
+            // sale, delivery, receipt, ledger and command share one SQL tx.
+            int existingEvidence = await db.ExecuteScalarAsync<int>(Sql("""
+                SELECT COUNT(*) FROM dbo.VerifiedCashEvidence WITH (UPDLOCK,HOLDLOCK)
+                WHERE TenantId=@Tenant AND EvidenceRef=@Evidence;
+                """, new { Tenant = tenant, Evidence = request.VerificationEvidenceRef }, tx, ct));
+            if (existingEvidence != 0)
+                return BusinessCommandOutcome.Rejected("B01E3_W3A_EVIDENCE_ALREADY_EXISTS");
+            if (d2Now is null)
+                throw new InvalidOperationException("W3A requires the server-controlled business clock.");
+            int inserted = await db.ExecuteAsync(Sql("""
+                INSERT dbo.VerifiedCashEvidence(TenantId,EvidenceRef,TripId,CustomerId,
+                    ShipToSnapshotId,PaymentMethod,VerificationStatus,VerifiedAmount,VerifiedBy,VerifiedAtUtc)
+                VALUES(@Tenant,@Evidence,@Trip,@Customer,@ShipTo,'CASH','VERIFIED',@Amount,@Actor,@At);
+                """, new { Tenant = tenant, Evidence = request.VerificationEvidenceRef,
+                    Trip = request.TripId, Customer = request.CustomerId,
+                    ShipTo = request.ShipToSnapshotId, Amount = request.ReceivedCashAmount,
+                    Actor = actor, At = d2Now.Value }, tx, ct));
+            if (inserted != 1)
+                throw new InvalidOperationException("W3A writer count was not recorded exactly once.");
+        }
         var (payment, rejection) = await ResolvePaymentAsync(db, tx, tenant, actor, request, payable,
-            d2Now, ct);
+            d2Now, d2?.AtomicCash is not null, ct);
         if (payment is null)
+        {
+            if (d2?.AtomicCash is not null)
+                throw new InvalidOperationException("W3A atomic writer count failed receipt reconciliation: " + rejection);
             return BusinessCommandOutcome.Rejected(rejection!);
+        }
         // Operational witness references are not interchangeable with the older
         // fixture witness namespace. Check original address, maker and checker
         // commands in this same posting transaction before applying any effects.

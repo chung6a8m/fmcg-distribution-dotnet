@@ -14,7 +14,8 @@ public sealed partial class App01c2BPostingService
 
     private static async Task<(LocalPayment? Payment, string? Rejection)> ResolvePaymentAsync(
         SqlConnection db, SqlTransaction tx, string tenant, string actor,
-        PostBSaleDeliveryReceiptCommand request, decimal payable, DateTime? now, CancellationToken ct)
+        PostBSaleDeliveryReceiptCommand request, decimal payable, DateTime? now,
+        bool atomicWriterCount, CancellationToken ct)
     {
         var scope = new
         {
@@ -53,7 +54,9 @@ public sealed partial class App01c2BPostingService
             || witness.VerifiedAtUtc is null
             || witness.VerifiedAtUtc.Value > (now ?? DateTime.UtcNow)
             || string.IsNullOrWhiteSpace(witness.VerifiedBy)
-            || string.Equals(witness.VerifiedBy?.Trim(), actor, StringComparison.OrdinalIgnoreCase))
+            || (atomicWriterCount
+                ? !string.Equals(witness.VerifiedBy, actor, StringComparison.Ordinal)
+                : string.Equals(witness.VerifiedBy?.Trim(), actor, StringComparison.OrdinalIgnoreCase)))
             return (null, "CASH_EVIDENCE_NOT_VERIFIED");
         bool evidenceUsed = await db.ExecuteScalarAsync<bool>(Sql("""
             SELECT CAST(CASE WHEN EXISTS (
