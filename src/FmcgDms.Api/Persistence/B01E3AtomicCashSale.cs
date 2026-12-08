@@ -20,6 +20,8 @@ internal sealed record B01E3AtomicSaleInput(
 public sealed partial class App01c2BPostingService
 {
     private const string W3AEvidencePrefix = "B01E3-W3A-";
+    private const string W3APostedCode = "B01E3_W3A_POSTED";
+    private const string W3ARejectedCode = "B01E3_W3A_REJECTED";
 
     private sealed record B01E3WriterCount(string Currency, bool Counted);
 
@@ -63,7 +65,9 @@ public sealed partial class App01c2BPostingService
     internal Task<BusinessCommandOutcome?> GetB01E3AtomicCashOutcome(
         ClaimsPrincipal user, Guid tripId, string producerId, string commandId, CancellationToken ct)
     {
-        if (!connections.UsesOwnerB01Warehouse)
+        if (!connections.UsesOwnerB01Warehouse || !connections.UsesB01CCommercial
+            || !connections.UsesApp05Successor || !connections.UsesApp02d2
+            || !connections.UsesApp02d3)
             throw new UnauthorizedAccessException("W3A outcome lookup is disabled.");
         return ReadD2(user, tripId, async (db, tx, tenant, actor) =>
         {
@@ -76,14 +80,16 @@ public sealed partial class App01c2BPostingService
                 JOIN dbo.D2SaleCommandScope d WITH(HOLDLOCK) ON d.TenantId=c.TenantId AND d.CommandRowId=c.Id
                 LEFT JOIN dbo.BusinessSource s WITH(HOLDLOCK) ON s.TenantId=c.TenantId AND s.BusinessCommandId=c.Id
                 WHERE c.TenantId=@Tenant AND c.ActorId COLLATE Latin1_General_100_BIN2=@Actor
-                    AND c.ProducerId=@Producer AND c.CommandId=@Command AND d.TripId=@Trip
-                    AND c.Status IN ('APPLIED','REJECTED')
+                    AND c.ProducerId COLLATE Latin1_General_100_BIN2=@Producer
+                    AND c.CommandId COLLATE Latin1_General_100_BIN2=@Command AND d.TripId=@Trip
+                    AND ((c.Status='APPLIED' AND c.OutcomeCode=@Posted)
+                        OR (c.Status='REJECTED' AND c.OutcomeCode=@Rejected))
                     AND c.PayloadHashVersion=@Version
                 """, new { Tenant = tenant, Actor = actor, Producer = producerId, Command = commandId,
-                    Trip = tripId, Version = CommandPayloadHash.Version }, tx, ct));
-            // The W3A namespace is not stored separately on REJECTED commands;
-            // return actor-owned exact command outcomes, as in D2's canonical
-            // lookup contract. Never infer a sale solely from lookup existence.
+                    Trip = tripId, Version = CommandPayloadHash.Version,
+                    Posted = W3APostedCode, Rejected = W3ARejectedCode }, tx, ct));
+            // Never return a legacy D2/field/B01D outcome as a W3A cash sale,
+            // even for the same current writer and trip.
             return row is null ? null : new BusinessCommandOutcome(row.Status, row.OutcomeCode,
                 row.ReasonCode, true, row.SourceId);
         }, ct);

@@ -239,6 +239,13 @@ public sealed partial class App01c2BPostingService(TenantConnections connections
 
             if (result.Status is not ("APPLIED" or "REJECTED"))
                 throw new InvalidOperationException("Command cannot persist an incomplete outcome.");
+            // Persist a W3A-specific outcome code for BOTH terminal statuses.
+            // A payload hash alone cannot prove the original command's profile
+            // during a read-only ID lookup, especially for rejected sales.
+            if (d2?.AtomicCash is not null)
+                result = new BusinessCommandOutcome(result.Status,
+                    result.Status == "APPLIED" ? W3APostedCode : W3ARejectedCode,
+                    result.ReasonCode, result.Replayed, result.SourceId);
             if (await db.ExecuteAsync(Sql($"""
                 UPDATE dbo.BusinessCommand SET
                     Status=@Status,OutcomeCode=@Outcome,ReasonCode=@Reason,

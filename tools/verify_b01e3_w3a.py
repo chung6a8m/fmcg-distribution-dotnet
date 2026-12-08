@@ -47,7 +47,11 @@ def verify(receipt, source, checkout, run, attempt):
             and before == after, "rollback did not restore all business SQL tables")
     posted = o["posted-atomic"]
     require(posted.get("tenant") == tenant and posted.get("replay") is True, "replay scope")
-    require(isinstance(posted.get("source"), str), "original source")
+    require(isinstance(posted.get("source"), str)
+            and posted.get("lookupSource") == posted["source"]
+            and posted.get("lookupCode") == "B01E3_W3A_POSTED"
+            and posted.get("rejectedLookupCode") == "B01E3_W3A_REJECTED"
+            and posted.get("legacyLookupMissing") is True, "original outcome profile/source")
     peer_before, peer_after = posted.get("peerBefore"), posted.get("peerAfter")
     require(isinstance(peer_before, str) and re.fullmatch("[A-F0-9]{64}", peer_before)
             and peer_before == peer_after, "peer SQL drift")
@@ -62,7 +66,10 @@ def verify(receipt, source, checkout, run, attempt):
     race = posted.get("race")
     require(isinstance(race, list) and len(race) == 2
             and Counter(x.get("status") for x in race) == Counter(("APPLIED", "REJECTED"))
+            and any(x.get("status") == "APPLIED"
+                    and x.get("outcomeCode") == "B01E3_W3A_POSTED" for x in race)
             and any(x.get("status") == "REJECTED"
+                    and x.get("outcomeCode") == "B01E3_W3A_REJECTED"
                     and x.get("reasonCode") == "B_QUOTA_INSUFFICIENT" for x in race),
             "two-command concurrent quota gate")
     rows = posted.get("rows")
@@ -72,7 +79,7 @@ def verify(receipt, source, checkout, run, attempt):
     for row in rows:
         require(row.get("actorId") == row.get("verifiedBy") == "b01b-sales"
                 and row.get("commandStatus") == "APPLIED"
-                and row.get("outcomeCode") == "B_SALE_DELIVERY_POSTED"
+                and row.get("outcomeCode") == "B01E3_W3A_POSTED"
                 and row.get("verificationStatus") == "VERIFIED", "writer count provenance")
         require(row.get("tripId") == posted.get("trip")
                 and isinstance(row.get("customerId"), str)
@@ -92,6 +99,11 @@ def verify(receipt, source, checkout, run, attempt):
         command_ids.add(command)
         refs.add(ref)
     require(len(command_ids) == len(refs) == 2, "duplicate command/evidence ref")
+    require(len({row.get("sourceId") for row in rows}) == 2
+            and any(row.get("commandId") == posted.get("originalCommandId")
+                    and row.get("sourceId") == posted["source"] for row in rows)
+            and all(isinstance(row.get("sourceId"), str) for row in rows),
+            "original command/source linkage")
     return 11 + len(rows) * 6
 
 

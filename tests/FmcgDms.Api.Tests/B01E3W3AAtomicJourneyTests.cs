@@ -27,6 +27,7 @@ public sealed partial class B01BCommandJourneyTests
 
     private sealed class W3ACommittedRow
     {
+        public Guid SourceId { get; set; }
         public string ProducerId { get; set; } = "";
         public string CommandId { get; set; } = "";
         public string ActorId { get; set; } = "";
@@ -183,14 +184,40 @@ public sealed partial class B01BCommandJourneyTests
             await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
                 posting.PostB01E3AtomicCashSale(Principal(tenant == "tenant-a" ? "tenant-b" : "tenant-a",
                     SalesActor, "sales"), original, ct));
-            Rejected(await posting.PostB01E3AtomicCashSale(sales,
-                NewSale() with { Counted = false }, ct), "B01E3_W3A_CASH_COUNT_INVALID");
+            var badCount = NewSale() with { Counted = false };
+            var badCountOutcome = await posting.PostB01E3AtomicCashSale(sales, badCount, ct);
+            Rejected(badCountOutcome, "B01E3_W3A_CASH_COUNT_INVALID");
+            Assert.Equal("B01E3_W3A_REJECTED", badCountOutcome.OutcomeCode);
+            var rejectedLookup = await posting.GetB01E3AtomicCashOutcome(
+                sales, trip, badCount.ProducerId, badCount.CommandId, ct);
+            Assert.NotNull(rejectedLookup);
+            Rejected(rejectedLookup, "B01E3_W3A_CASH_COUNT_INVALID");
+            Assert.Equal("B01E3_W3A_REJECTED", rejectedLookup.OutcomeCode);
+            Assert.Null(rejectedLookup.SourceId);
+            Assert.True(rejectedLookup.Replayed);
+
+            // A legacy posting lane cannot consume the reserved writer-count
+            // reference; its persisted same-actor/trip rejection is NOT W3A.
+            var legacy = NewSale();
+            var legacyResult = await posting.PostD2Sale(sales, new D2SaleInput(
+                legacy.ProducerId, legacy.CommandId, legacy.SourceNumber,
+                trip, customer, shipTo, selection, null, manifest, sku,
+                legacy.BaseQuantity, legacy.CountedCashAmount,
+                App01c2BPostingService.W3AReference(tenant, legacy.ProducerId, legacy.CommandId)), ct);
+            Rejected(legacyResult, "B01E3_W3A_EVIDENCE_SCOPE_INVALID");
+            var legacyLookup = await posting.GetB01E3AtomicCashOutcome(
+                sales, trip, legacy.ProducerId, legacy.CommandId, ct);
+            Assert.Null(legacyLookup);
             Rejected(await posting.PostB01E3AtomicCashSale(sales,
                 NewSale() with { Currency = "USD" }, ct), "B01E3_W3A_CASH_COUNT_INVALID");
             Rejected(await posting.PostB01E3AtomicCashSale(sales,
                 NewSale(money: 39999), ct), "APP03_B_EXACT_CASH_REQUIRED");
             Rejected(await posting.PostB01E3AtomicCashSale(sales,
-                NewSale() with { ShipToSnapshotId = Guid.NewGuid() }, ct), "D2_SHIPTO_SELECTION_INVALID");
+                NewSale() with { ShipToSnapshotId = Guid.NewGuid() }, ct), "CUSTOMER_SHIPTO_OR_SKU_NOT_ELIGIBLE");
+            // Keep a separate negative for the later D2 selection guard:
+            // the existing ShipTo passes customer eligibility, but the selection does not match.
+            Rejected(await posting.PostB01E3AtomicCashSale(sales,
+                NewSale() with { SelectionId = Guid.NewGuid() }, ct), "D2_SHIPTO_SELECTION_INVALID");
             Rejected(await posting.PostB01E3AtomicCashSale(sales,
                 NewSale() with { ShipToSnapshotId = otherShipTo, SelectionId = otherSelection }, ct),
                 "B01E3_W3A_ADDRESS_PROVENANCE_INVALID");
@@ -226,15 +253,20 @@ public sealed partial class B01BCommandJourneyTests
             var first = await posting.PostB01E3AtomicCashSale(sales, original, ct);
             Guid source = Applied(first);
             Assert.False(first.Replayed);
+            Assert.Equal("B01E3_W3A_POSTED", first.OutcomeCode);
             var resumed = new App01c2BPostingService(new TenantConnections(cfg, new TestEnvironment()));
             var lookup = await resumed.GetB01E3AtomicCashOutcome(
                 sales, trip, original.ProducerId, original.CommandId, ct);
             Assert.NotNull(lookup);
             Assert.Equal(source, lookup.SourceId);
+            Assert.Equal("B01E3_W3A_POSTED", lookup.OutcomeCode);
             Assert.True(lookup.Replayed);
+            Assert.Null(await resumed.GetB01E3AtomicCashOutcome(
+                sales, otherTrip, original.ProducerId, original.CommandId, ct));
             var replay = await resumed.PostB01E3AtomicCashSale(sales, original, ct);
             Assert.True(replay.Replayed);
             Assert.Equal(source, replay.SourceId);
+            Assert.Equal("B01E3_W3A_POSTED", replay.OutcomeCode);
             Assert.Equal("CONFLICT", (await resumed.PostB01E3AtomicCashSale(sales,
                 original with { CountedCashAmount = 39999 }, ct)).Status);
             Assert.Equal("CONFLICT", (await resumed.PostB01E3AtomicCashSale(sales,
@@ -321,7 +353,7 @@ public sealed partial class B01BCommandJourneyTests
             string peerAfter = await B01DSaleDigest(peer);
             Assert.Equal(peerBefore, peerAfter);
             var rows = (await db.QueryAsync<W3ACommittedRow>(new CommandDefinition("""
-                SELECT c.ProducerId,c.CommandId,c.ActorId,c.Status AS CommandStatus,c.OutcomeCode,
+                SELECT s.Id AS SourceId,c.ProducerId,c.CommandId,c.ActorId,c.Status AS CommandStatus,c.OutcomeCode,
                     e.EvidenceRef,e.VerifiedBy,e.VerificationStatus,e.VerifiedAmount,
                     r.ReceivedAmount,r.AppliedAmount,d.PayableAmount,d.BaseQuantity,d.CostAmount,
                     d.TripId,d.CustomerId,d.ShipToSnapshotId
@@ -338,6 +370,7 @@ public sealed partial class B01BCommandJourneyTests
             Assert.All(rows, row =>
             {
                 Assert.Equal("APPLIED", row.CommandStatus);
+                Assert.Equal("B01E3_W3A_POSTED", row.OutcomeCode);
                 Assert.Equal("VERIFIED", row.VerificationStatus);
                 Assert.Equal(SalesActor, row.VerifiedBy);
                 Assert.Equal(40000m, row.VerifiedAmount);
@@ -349,7 +382,11 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Equal(App01c2BPostingService.W3AReference(tenant, row.ProducerId, row.CommandId),
                     row.EvidenceRef);
             });
+            Assert.Equal(source, rows.Single(row => row.CommandId == original.CommandId).SourceId);
             observations.Add(new { stage = "posted-atomic", tenant, trip, right, source, values,
+                originalCommandId = original.CommandId,
+                lookupSource = lookup.SourceId, lookupCode = lookup.OutcomeCode,
+                rejectedLookupCode = rejectedLookup.OutcomeCode, legacyLookupMissing = legacyLookup is null,
                 stock = new { stock.Quantity, stock.Value },
                 peerBefore, peerAfter, rows, replay = replay.Replayed,
                 race = race.Select(x => new { x.Status, x.OutcomeCode, x.ReasonCode }).ToArray() });

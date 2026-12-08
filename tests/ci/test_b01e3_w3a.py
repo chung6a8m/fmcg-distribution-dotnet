@@ -20,7 +20,8 @@ def fixture(tenant="tenant-a"):
         actor = "b01b-sales"
         key = hashlib.sha256((tenant + "\0" + actor + "\0" + n).encode()).hexdigest().upper()
         rows.append(dict(producerId=actor, commandId=n, actorId=actor,
-                         commandStatus="APPLIED", outcomeCode="B_SALE_DELIVERY_POSTED",
+                         sourceId="source-" + n,
+                         commandStatus="APPLIED", outcomeCode="B01E3_W3A_POSTED",
                          evidenceRef="B01E3-W3A-" + key, verifiedBy=actor,
                          verificationStatus="VERIFIED", verifiedAmount=40000,
                          receivedAmount=40000, appliedAmount=40000,
@@ -34,12 +35,15 @@ def fixture(tenant="tenant-a"):
                     dict(stage="rollback", error=51997,
                          beforeFault="A"*64, afterFault="A"*64),
                     dict(stage="posted-atomic", tenant=tenant,
-                         trip=TRIP, right="right", source="source", replay=True,
+                         trip=TRIP, right="right", source="source-cmd1", replay=True,
+                         originalCommandId="cmd1", lookupSource="source-cmd1",
+                         lookupCode="B01E3_W3A_POSTED",
+                         rejectedLookupCode="B01E3_W3A_REJECTED", legacyLookupMissing=True,
                          peerBefore="B"*64, peerAfter="B"*64,
                          values=dict(w3a.EXPECTED), stock=dict(quantity=0, value=0),
                          rows=rows, race=[
-                             dict(status="APPLIED", outcomeCode="B_SALE_DELIVERY_POSTED", reasonCode=None),
-                             dict(status="REJECTED", outcomeCode="REJECTED", reasonCode="B_QUOTA_INSUFFICIENT"),
+                             dict(status="APPLIED", outcomeCode="B01E3_W3A_POSTED", reasonCode=None),
+                             dict(status="REJECTED", outcomeCode="B01E3_W3A_REJECTED", reasonCode="B_QUOTA_INSUFFICIENT"),
                          ]),
                 ])
 
@@ -60,6 +64,13 @@ class W3AReceiptMutationTests(unittest.TestCase):
             "rollback_drift": lambda r: r["observations"][0].update(afterFault="C"*64),
             "peer_drift": lambda r: r["observations"][1].update(peerAfter="C"*64),
             "lost_replay": lambda r: r["observations"][1].update(replay=False),
+            "legacy_lookup_visible": lambda r: r["observations"][1].update(legacyLookupMissing=False),
+            "legacy_lookup_code": lambda r: r["observations"][1].update(lookupCode="B_SALE_DELIVERY_POSTED"),
+            "legacy_rejection_code": lambda r: r["observations"][1].update(rejectedLookupCode="REJECTED"),
+            "lookup_wrong_source": lambda r: r["observations"][1].update(lookupSource="source-cmd2"),
+            "original_wrong_source": lambda r: r["observations"][1].update(originalCommandId="cmd2"),
+            "row_legacy_code": lambda r: r["observations"][1]["rows"][0].update(outcomeCode="B_SALE_DELIVERY_POSTED"),
+            "race_legacy_code": lambda r: r["observations"][1]["race"][1].update(outcomeCode="REJECTED"),
             "missing_ledger": lambda r: r["observations"][1]["values"].update(custody=0),
             "ar_drift": lambda r: r["observations"][1]["values"].update(outstanding=40000),
             "fefo_wrong_lot": lambda r: r["observations"][1]["values"].update(late=1),

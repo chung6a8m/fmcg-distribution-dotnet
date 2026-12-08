@@ -84,7 +84,12 @@ rejected, and the server derives unit price and cash-evidence identity.
 
 `GET /api/synthetic/app03/b-cash/sales/{tripId}/{producerId}/{commandId}`
 reads the durable, assigned actor/trip-scoped original BusinessCommand outcome,
-including rejected commands, without posting or changing any source.
+including rejected commands, without posting or changing any source. The
+W3A-specific terminal outcome codes are `B01E3_W3A_POSTED` and
+`B01E3_W3A_REJECTED` (canonical status and rejection reason remain unchanged).
+Both are persisted in the original transaction and exact actor, producer,
+command, trip and W3A profile are required on lookup; a legacy B sale
+outcome is never returned as a W3A result. No schema change is needed.
 
 ## Acceptance matrix — synthetic Windows LocalDB
 
@@ -107,7 +112,7 @@ including rejected commands, without posting or changing any source.
   counted rows 2 and original W2 PENDING 1. Per sale: 2 EA / VND 40,000,
   COGS VND 24,000. Peer DB digest unchanged.
 - Required `APP-00A core_sql` tests plus `tools/verify_b01e3_w3a.py`
-  and 20 negative mutants. The Python gate re-derives the server-reference hash,
+  and 27 negative mutants. The Python gate re-derives the server-reference hash,
   literal SQL values, two original source rows and source/run/attempt provenance;
   it fails closed for missing or duplicate tenant receipts.
 - Full required CI at **final source HEAD**, independent inspection of raw
@@ -129,3 +134,24 @@ integrated acceptance.
 This PR does not enable normal owner production sale/write admission,
 credit, bank transfer, overpayment, refunds, partial cash acceptance, implicit
 verified proposals, offline business writes or any real-money Pilot/Go-Live.
+
+## Independent review findings (2026-12-08)
+
+- F237-01: on source `8eb16226`, APP-00A run `47659553182` attempt 2,
+  both W3A SQL theories failed at the non-existent ShipTo negative case
+  (854/856 .NET PASS, raw artifact `15998225756`). The existing eligibility
+  guard correctly rejected before D2 selection validation. Keep that guard;
+  assert its actual reason and exercise the D2 selection guard separately
+  using an existing ShipTo and invalid selection. Retain the real other-trip W1 negative.
+- F237-02: ID-only W3A lookup previously selected any terminal D2 sale scope
+  for the same writer/trip. Persist and require explicit W3A terminal outcome
+  codes, including rejections; bind exact case-sensitive identities. Regress
+  legacy rejection and reserved evidence namespace, W3A rejected lookup,
+  wrong-trip lookup, posted replay and original SQL source linkage.
+- F237-03: raw verifier previously accepted any string original source and
+  did not prove lookup-to-row provenance. Require source linkage and W3A
+  outcome-profile evidence with additional negative mutations.
+
+Prior attempts and incomplete receipts remain historical failures. These
+changes are source fixes only until final-HEAD hosted Full CI and independent
+raw review succeed. W3B–W3D and production gates remain outside W3A.
