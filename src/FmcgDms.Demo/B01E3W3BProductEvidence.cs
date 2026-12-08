@@ -30,7 +30,8 @@ internal static class B01E3W3BProductEvidence
         Guid Right = default, Guid Manifest = default);
     private sealed record BrowserReceipt(string RunId, string Tenant, string Phase, Guid Trip,
         Guid Customer, Guid Selection, Guid Snapshot, Guid Sku, Guid Manifest, string CommandId, Guid SourceId,
-        string RequestJson, int Posts, int Lookups, JsonElement Outcome, JsonElement Lookup, string Status);
+        string RequestJson, int Posts, int Lookups, JsonElement Outcome, JsonElement Lookup,
+        string ReplayJson, JsonElement Replay, JsonElement Guards, int RevokedStatus, string Status);
     private sealed record DatabaseIdentity(string Name, int DatabaseId, DateTime CreatedAt,
         string Owner, string Nonce, string BoundTenant);
     private sealed record Reply(int Status, JsonElement Body);
@@ -96,6 +97,8 @@ internal static class B01E3W3BProductEvidence
         var databases = new List<DatabaseIdentity[]>();
         var replays = new List<object>();
         var peerComparisons = new List<object>();
+        var preparation = new List<object>();
+        var revocations = new List<object>();
         var baseline = Array.Empty<DevF01Evidence.TableState>();
         var after = Array.Empty<DevF01Evidence.TableState>();
         bool completed = false, removed = false, noEffects = false;
@@ -116,7 +119,7 @@ internal static class B01E3W3BProductEvidence
                 var peer = subjects.Single(x => x.Tenant != subject.Tenant);
                 await Deny(live, subject.Tenant, Sales(live, subject.Tenant),
                     Api + "/trips/" + peer.Trip + "/sale-workspace", 403, "peer-trip");
-                await Deny(live, subject.Tenant, Warehouse(live, subject.Tenant),
+                await Deny(live, subject.Tenant, WarehouseOnly(live, subject.Tenant),
                     Api + "/trips/" + subject.Trip + "/sale-workspace", 403, "warehouse-not-sales");
                 var peerBefore = (await DevF01Evidence.Capture(run, ProtectedTables)).Where(x => x.Tenant == peer.Tenant).ToArray();
                 sql.Add(await CheckSql(subject, "before"));
@@ -209,6 +212,7 @@ internal static class B01E3W3BProductEvidence
                 runId = run.Id, status = completed && removed && noEffects ? "COMPLETE" : "INCOMPLETE_OR_FAILED",
                 failureType = originalFailure?.GetType().Name,
                 subjects, browsers, sql, denials, processes, stops, databases, replays, peerComparisons,
+                preparation, revocations,
                 tableStatesBefore = baseline, tableStatesAfter = after, noEffects, removed
             }, Json));
 
@@ -227,7 +231,8 @@ internal static class B01E3W3BProductEvidence
                 await Deny(h, old.Tenant, old.Token, "/api/synthetic/app03/session", 401, "old-host-token",
                     credentialRole: old.Role);
             previousTokens = [("tenant-a", "sales", h.SourceToken), ("tenant-b", "sales", h.PeerToken),
-                ("tenant-a", "warehouse", h.ReceiverToken)];
+                ("tenant-a", "warehouse", h.ReceiverToken),
+                ("tenant-b", "warehouse", WarehouseOnly(h, "tenant-b"))];
             var rows = new List<DatabaseIdentity>();
             foreach (string tenant in DemoRun.Tenants)
             {
@@ -374,26 +379,51 @@ internal static class B01E3W3BProductEvidence
                 new B01E3AddressInput(Guid.NewGuid(), s.Trip, s.Customer, s.Selection, null));
             Guid pending = await Applied(h, s.Tenant, sales, "/b-cash/proposals",
                 new B01E3CashInput(Guid.NewGuid(), s.Trip, s.Customer, s.Selection, snapshot, null, "VND", 40000m, true));
-            var grant = await Send(h, wh, WarehouseApi + "/quota",
-                new B01OwnerQuotaInput(Guid.NewGuid(), s.Trip, s.Warehouse, s.Sku, 5));
-            Require(grant.Status == 200 && grant.Body.GetProperty("status").GetString() == "APPLIED", "W3B grant failed.");
-            Guid quotaSource = grant.Body.GetProperty("sourceId").GetGuid();
             await run.Verify(s.Tenant, app03Session: true);
             await using var db = new SqlConnection(run.Connection(s.Tenant));
+            var identity = await Send(h, wh, App03 + "/session");
+            Require(identity.Status == 200, "W3B warehouse session unavailable: " + s.Tenant);
+            string warehouseActor = identity.Body.GetProperty("actorId").GetString()!;
+            var assigned = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+                SELECT COUNT(*) FROM dbo.C3TripWriter
+                WHERE TenantId=@Tenant AND TripId=@Trip AND ActorId COLLATE Latin1_General_100_BIN2=@Actor
+                """, new { s.Tenant, s.Trip, Actor = warehouseActor }, cancellationToken: ct));
+            preparation.Add(new { s.Tenant, kind = "warehouse-writer", s.Trip, warehouseActor, assigned });
+            Require(assigned == 1, "W3B warehouse actor is not assigned: " + s.Tenant);
+            var grantId = Guid.NewGuid();
+            var grant = await Send(h, wh, WarehouseApi + "/quota",
+                new B01OwnerQuotaInput(grantId, s.Trip, s.Warehouse, s.Sku, 5));
+            RecordPreparation("grant", grantId, grant);
+            Require(grant.Status == 200 && grant.Body.GetProperty("status").GetString() == "APPLIED", "W3B grant failed: " + s.Tenant + " HTTP " + grant.Status);
+            Guid quotaSource = grant.Body.GetProperty("sourceId").GetGuid();
             Guid right = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
                 SELECT r.Id FROM dbo.StockRight r
                 JOIN dbo.BusinessSourceLine l ON l.TenantId=r.TenantId AND l.Id=r.BusinessSourceLineId
                 WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='B'
                 """, new { s.Tenant, Source = quotaSource }, cancellationToken: ct));
+            var openId = Guid.NewGuid();
             var opening = await Send(h, wh, WarehouseApi + "/open",
-                new B01BOpenVehicleInput(Guid.NewGuid(), s.Trip, right, true));
-            Require(opening.Status == 200 && opening.Body.GetProperty("status").GetString() == "APPLIED", "W3B opening failed.");
-            var load = await Send(h, wh, WarehouseApi + "/load", new C3LoadInput(Guid.NewGuid(), s.Trip, [new(right, 5, 4)]));
-            Require(load.Status == 200 && load.Body.GetProperty("status").GetString() == "APPLIED", "W3B load failed.");
+                new B01BOpenVehicleInput(openId, s.Trip, right, true));
+            RecordPreparation("open", openId, opening);
+            Require(opening.Status == 200 && opening.Body.GetProperty("status").GetString() == "APPLIED", "W3B opening failed: " + s.Tenant + " HTTP " + opening.Status);
+            var loadId = Guid.NewGuid();
+            var load = await Send(h, wh, WarehouseApi + "/load", new C3LoadInput(loadId, s.Trip, [new(right, 5, 4)]));
+            RecordPreparation("load", loadId, load);
+            Require(load.Status == 200 && load.Body.GetProperty("status").GetString() == "APPLIED", "W3B load failed: " + s.Tenant + " HTTP " + load.Status);
             Guid manifest = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
                 SELECT Id FROM dbo.TripManifestLine WHERE TenantId=@Tenant AND StockRightId=@Right
                 """, new { s.Tenant, Right = right }, cancellationToken: ct));
             return s with { Snapshot = snapshot, Pending = pending, Right = right, Manifest = manifest };
+
+            void RecordPreparation(string kind, Guid commandId, Reply reply)
+            {
+                string? ReadCode(string key) => reply.Body.ValueKind == JsonValueKind.Object
+                    && reply.Body.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString() : null;
+                preparation.Add(new { s.Tenant, kind, s.Trip, s.Warehouse, s.Sku, commandId,
+                    httpStatus = reply.Status, status = ReadCode("status"), outcomeCode = ReadCode("outcomeCode"),
+                    reasonCode = ReadCode("reasonCode"), sourceId = ReadCode("sourceId") });
+            }
         }
 
         async Task<BrowserReceipt> Browser(App03DevHost host, Subject subject, string phase)
@@ -418,15 +448,45 @@ internal static class B01E3W3BProductEvidence
             processInfo.Environment["B01W3B_SKU"] = subject.Sku.ToString();
             processInfo.Environment["B01W3B_MANIFEST"] = subject.Manifest.ToString();
             processInfo.Environment["B01W3B_TOKEN"] = Sales(host, subject.Tenant);
+            processInfo.Environment["B01W3B_ACTOR"] = subject.Actor;
             using var process = Process.Start(processInfo) ?? throw new InvalidOperationException("W3B Chromium unavailable.");
+            int disabled = 0;
             try
             {
+                if (phase == "resume")
+                {
+                    // Real current-role revocation in the owned scratch only, while
+                    // the original browser request is held before forwarding.
+                    string ready = Path.Combine(folder, "revoke-ready-" + subject.Tenant);
+                    while (!process.HasExited && !File.Exists(ready))
+                        await Task.Delay(50, ct);
+                    Require(File.Exists(ready), "W3B live revocation was not requested.");
+                    await run.Verify(subject.Tenant, app03Session: true);
+                    await using var authDb = new SqlConnection(run.Connection(subject.Tenant));
+                    disabled = await authDb.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                        WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='sales' AND IsActive=1
+                        """, new { subject.Tenant, subject.Actor }, cancellationToken: ct));
+                    Require(disabled == 1, "W3B live Sales revocation did not change one grant.");
+                    await File.WriteAllTextAsync(Path.Combine(folder, "revoke-done-" + subject.Tenant), "REVOKED", ct);
+                }
                 await process.WaitForExitAsync(ct);
                 Require(process.ExitCode == 0, "W3B Chromium failed " + phase + "/" + subject.Tenant);
             }
             finally
             {
                 if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+                if (disabled == 1)
+                {
+                    using var restore = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    await using var authDb = new SqlConnection(run.Connection(subject.Tenant));
+                    int restored = await authDb.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App02ActorRoleGrant SET IsActive=1
+                        WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='sales' AND IsActive=0
+                        """, new { subject.Tenant, subject.Actor }, cancellationToken: restore.Token));
+                    revocations.Add(new { subject.Tenant, subject.Actor, disabled, restored });
+                    Require(restored == 1, "W3B live Sales grant was not restored.");
+                }
             }
             var browser = JsonSerializer.Deserialize<BrowserReceipt>(await File.ReadAllTextAsync(
                 Path.Combine(folder, phase + "-" + subject.Tenant + ".json"), ct), Json)
@@ -436,7 +496,8 @@ internal static class B01E3W3BProductEvidence
                 && browser.Customer == subject.Customer && browser.Selection == subject.Selection
                 && browser.Sku == subject.Sku && browser.Manifest == subject.Manifest && browser.Snapshot == subject.Snapshot
                 && !string.IsNullOrWhiteSpace(browser.CommandId) && browser.SourceId != Guid.Empty
-                && browser.Posts == (phase == "sell" ? 1 : 0) && browser.Lookups == 1,
+                && browser.Posts == (phase == "sell" ? 2 : 0) && browser.Lookups == (phase == "sell" ? 1 : 2)
+                && browser.RevokedStatus == (phase == "sell" ? 0 : 403),
                 "W3B browser identity or request inventory mismatch.");
             return browser;
         }
@@ -525,9 +586,14 @@ internal static class B01E3W3BProductEvidence
     }
     private static string Sales(App03DevHost h, string tenant) =>
         tenant == "tenant-a" ? h.SourceToken : h.PeerToken;
+    // App03DayBootstrap assigns tenant-b C3TripWriter to the peer Sales
+    // actor, whose existing credential carries both roles. Do not broaden
+    // assignments or substitute that credential in warehouse-only denials.
     private static string Warehouse(App03DevHost h, string tenant) =>
+        tenant == "tenant-a" ? h.ReceiverToken : h.PeerToken;
+    private static string WarehouseOnly(App03DevHost h, string tenant) =>
         tenant == "tenant-a" ? h.ReceiverToken :
-            h.PeerReceiverToken ?? throw new InvalidOperationException("Tenant-b warehouse credential missing.");
+            h.PeerReceiverToken ?? throw new InvalidOperationException("Tenant-b warehouse-only credential missing.");
     private static void Require(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);

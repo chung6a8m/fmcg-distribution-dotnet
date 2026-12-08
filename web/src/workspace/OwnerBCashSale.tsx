@@ -79,6 +79,8 @@ export function OwnerBCashSale({ token, identity, offline, requestedTrip, onTrip
     setCatalog(data)
   }
   async function reload(preferred: string | null) {
+    // A failed refresh must not leave an earlier counted quote actionable.
+    setCatalog(null); setBindings([]); setSnapshot(''); setManifest(''); setCounted(false)
     const rows = await read<Trip[]>('/trips')
     setTrips(rows)
     if (preferred && !rows.some(t => t.tripId === preferred)) {
@@ -161,10 +163,16 @@ export function OwnerBCashSale({ token, identity, offline, requestedTrip, onTrip
     const original = decodeCashSale(JSON.stringify(command), identity.actorId)
     if (!original) return
     void work(async () => {
-      await navigator.locks.request(key, async () => {
+      // Do not queue a stale confirmed sale behind a different tab's sale.
+      await navigator.locks.request(key, { ifAvailable: true }, async lock => {
         const current = stored()
         setJournal(current)
-        if (current.invalid || current.pending || !navigator.onLine) return
+        if (!lock) {
+          setCounted(false)
+          setNotice('Một cửa sổ khác đang xử lý lệnh bán B. Kiểm tra lại dữ liệu và xác nhận tiền trước khi gửi.')
+          return
+        }
+        if (current.invalid || current.pending || !navigator.onLine) { setCounted(false); return }
         localStorage.setItem(key, original.body)
         if (localStorage.getItem(key) !== original.body) throw new Error('Cannot persist original')
         setJournal(stored()); setCounted(false); setResult(null)
@@ -175,6 +183,7 @@ export function OwnerBCashSale({ token, identity, offline, requestedTrip, onTrip
   function lookupOriginal(commandId: string) {
     void work(async () => {
       if (!trip || !originalKey(commandId)) return
+      setResult(null)
       const response = await requestSalesApi(api, token,
         path({ tripId: trip, producerId: identity.actorId, commandId }))
       if (response.status === 404) { setNotice('Không thấy lệnh W3A trong phạm vi này.'); return }

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from xml.etree import ElementTree
 
 def check(condition, label):
     if not condition:
@@ -23,6 +24,23 @@ def states(rows, tenants):
     check(all(len(x["sha256"]) == 64 and x["rows"] >= 0 for x in result.values()), "table digests")
     return result
 
+def verify_browser_files(d, folder):
+    expected = {(t, p) for t in ("tenant-a", "tenant-b") for p in ("sell", "resume")}
+    rows = keyed(d["browsers"], lambda b: (b["tenant"], b["phase"]), expected)
+    names = {p + "-" + t for t, p in expected}
+    check({p.stem for p in folder.glob("sell-*.json")} | {p.stem for p in folder.glob("resume-*.json")} == names,
+          "standalone Chromium receipt inventory")
+    check({p.parent.name for p in folder.glob("*/junit.xml")} == names, "JUnit inventory")
+    for t, p in expected:
+        name = p + "-" + t
+        raw = json.loads((folder / (name + ".json")).read_text(encoding="utf-8-sig"))
+        check(raw == rows[t, p], "standalone receipt mismatch " + name)
+        tree = ElementTree.parse(folder / name / "junit.xml")
+        cases = tree.findall(".//testcase")
+        check(len(cases) == 1 and "W3B actual cash sale" in cases[0].get("name", "")
+              and not any(cases[0].find(tag) is not None for tag in ("failure", "error", "skipped")),
+              "real Chromium JUnit case " + name)
+
 def verify(d):
     tenants = {"tenant-a", "tenant-b"}
     check(d["schema"] == "B01E3_W3B_PRODUCT_V1" and d["status"] == "COMPLETE" and d["removed"], "completion")
@@ -37,6 +55,8 @@ def verify(d):
     check(len(d["processes"]) == len(d["stops"]) == len(d["databases"]) == 3, "process stages")
     check([p["action"] for p in d["processes"]] == ["Start","Resume","Resume"]
           and [p["qualified"] for p in d["processes"]] == [False,True,True], "ordinary profile stages")
+    check(len({p[k] for p in d["processes"] for k in ("apiPid", "vitePid")}) == 6
+          and all(p[k] > 0 for p in d["processes"] for k in ("apiPid", "vitePid")), "fresh process identities")
     for proc, stop in zip(d["processes"], d["stops"]):
         check(proc["apiPid"] == stop["apiPid"] and proc["vitePid"] == stop["vitePid"] and
               stop["apiExited"] and stop["viteExited"], "stop exits")
@@ -49,7 +69,20 @@ def verify(d):
         "issued":2,"early":2,"late":0,"counted":1,"pending":1,"fund":0,"fundEffects":0,
         "cashierAcceptances":0,"quotaConsumed":2,"ledgerQuotaConsumed":2,"ledgerCogs":24000}
     before = {k: 1 if k == "pending" else 0 for k in amounts}
+    preparation = keyed(d["preparation"], lambda x:(x["tenant"], x["kind"]),
+                        {(t,k) for t in tenants for k in ("warehouse-writer","grant","open","load")})
+    revocations = keyed(d["revocations"], lambda x:x["tenant"], tenants)
     for t, s in subjects.items():
+        writer = preparation[t,"warehouse-writer"]
+        check(writer["assigned"] == 1 and writer["trip"] == s["trip"] and
+              (writer["warehouseActor"] == s["actor"]) == (t == "tenant-b"), "assigned warehouse writer " + t)
+        for kind, code in (("grant","B_QUOTA_GRANTED"),("open","B_VEHICLE_OPENED"),("load","MANIFEST_LOADED")):
+            prep = preparation[t,kind]
+            check(prep["httpStatus"] == 200 and prep["status"] == "APPLIED" and prep["outcomeCode"] == code
+                  and prep["reasonCode"] is None and all(prep[k] == s[k] for k in ("trip","warehouse","sku")),
+                  "warehouse preparation " + t + " " + kind)
+        check(revocations[t]["actor"] == s["actor"] and revocations[t]["disabled"] == revocations[t]["restored"] == 1,
+              "actual live grant revocation and restore " + t)
         original = browsers[t,"sell"]
         resumed = browsers[t,"resume"]
         body = json.loads(original["requestJson"])
@@ -58,8 +91,15 @@ def verify(d):
               "shipToSnapshotId":s["snapshot"],"selectionId":s["selection"],"outletId":None,
               "tripManifestLineId":s["manifest"],"skuId":s["sku"],"baseQuantity":2,
               "countedCashAmount":40000,"currency":"VND","counted":True}, "original input "+t)
-        for b, posts in [(original,1),(resumed,0)]:
-            check(b["status"] == "PASS" and b["runId"] == d["runId"] and b["posts"] == posts and b["lookups"] == 1
+        check(original["guards"] == {"malformed":True,"offline":True,"countReset":True,"explicitReplay":True,"liveRevoked":False}
+              and resumed["guards"] == {"malformed":False,"offline":False,"countReset":False,"explicitReplay":False,"liveRevoked":True}
+              and original["revokedStatus"] == 0 and resumed["revokedStatus"] == 403, "browser guard coverage " + t)
+        check(original["replayJson"] == original["requestJson"] and original["replay"]["sourceId"] == original["sourceId"]
+              and original["replay"]["status"] == "APPLIED" and original["replay"]["outcomeCode"] == "B01E3_W3A_POSTED"
+              and original["replay"]["replayed"] is True and resumed["replayJson"] == "" and resumed["replay"] is None,
+              "explicit exact-body browser replay " + t)
+        for b, posts, lookups in [(original,2,1),(resumed,0,2)]:
+            check(b["status"] == "PASS" and b["runId"] == d["runId"] and b["posts"] == posts and b["lookups"] == lookups
                   and all(b[k] == s[k] for k in ("trip","customer","selection","snapshot","sku","manifest"))
                   and all(b[k] == original[k] for k in ("sourceId","commandId","requestJson")), "browser scope "+t)
             for k, replayed in [("outcome",False),("lookup",True)]:
@@ -67,7 +107,8 @@ def verify(d):
                 check(o["sourceId"] == b["sourceId"] and o["status"] == "APPLIED" and
                       o["outcomeCode"] == "B01E3_W3A_POSTED" and o["replayed"] is replayed, "browser result "+t)
         check(sql[t,"before"]["values"] == before and sql[t,"before"]["stock"] == {"quantity":4,"value":48000}
-              and sql[t,"before"]["rows"] == [], "pre-sale SQL "+t)
+              and sql[t,"before"]["rows"] == [] and sql[t,"before"]["trip"] == s["trip"]
+              and sql[t,"before"]["right"] == s["right"], "pre-sale SQL "+t)
         for phase in ("posted","resumed"):
             a=sql[t,phase]
             check(a["values"] == amounts and a["stock"] == {"quantity":2,"value":24000} and len(a["rows"]) == 1
@@ -96,10 +137,16 @@ def verify(d):
     denials=keyed(other,lambda x:(x["tenant"],x["kind"]),denial_keys)
     check(all(x["actual"]==x["expected"]==(404 if x["kind"]=="default-off" else 403) for x in denials.values()),"containment")
     old=[x for x in d["denials"] if x["kind"]=="old-host-token"]
-    check(len(old)==6 and all(x["actual"]==401 for x in old),"old credentials")
+    keyed(old, lambda x:(x["tenant"],x["stage"],x["credentialRole"]),
+          {(t,stage,role) for t in tenants for stage in (2,3) for role in ("sales","warehouse")})
+    check(all(x["actual"]==x["expected"]==401 and x["method"]=="GET"
+              and x["path"]=="/api/synthetic/app03/session" and x["transport"]=="VITE_PROXY" for x in old),
+          "old credentials")
     print("W3B: 4/4 Chromium receipts, 6/6 independent SQL checkpoints, two physical tenant databases, original replay and persistent session verified.")
 
 if __name__ == "__main__":
     files=list(Path("TestResults/b01e3-w3b").glob("*/w3b-review.json"))
     check(len(files)==1, "exactly one complete run receipt")
-    verify(json.loads(files[0].read_text(encoding="utf-8-sig")))
+    report = json.loads(files[0].read_text(encoding="utf-8-sig"))
+    verify_browser_files(report, files[0].parent)
+    verify(report)

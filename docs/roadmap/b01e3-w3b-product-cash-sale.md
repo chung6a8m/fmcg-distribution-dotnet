@@ -53,3 +53,10 @@ W3C discrepancy CASE and W3D mixed integrated journey remain separate.
 ### Integrated candidate added
 
 `VerifyB01E3W3BProduct` now runs against the ordinary owned DEV host: default-off Start, approved price and receipt preparation, qualified Resume with W1/PENDING W2/quota/open/load, real browser sale with lost ACK and original journal lookup, same-body replay and conflict, then Stop/Resume with fresh Chromium and source-history lookup. The independent Python gate checks browser inventory, literal stock/cash/AR/custody/COGS, source linkage, original cash reference, DB ownership and unchanged peer/restart table digests. Source candidate only; CI and independent raw review are still mandatory before merge. No hosted execution is claimed yet.
+
+
+### Independent review follow-up (PR #240)
+
+Initial Full CI run 48049590955 attempt 1, source aeac2b53059592ce7f7f20de6bbdc785f35e4c13, failed before W3B Chromium at tenant-b quota grant. The scratch day bootstrap assigns its C3 writer to the existing dual-role peer actor, not the peer warehouse-only Receiver. Use the assigned credential for preparation; keep the separate warehouse-only credential for Sales denials, verify C3 writer assignment and retain structured HTTP/outcome preparation receipts. No role or assignment is widened.
+
+Require explicit same-body browser replay after real lost ACK, another lost replay ACK followed by GET, malformed journal retention, offline/count-reset guards, and current Sales revocation of a real held lookup on owned scratch with restoration. Require the four standalone Chromium receipts and four JUnit results to match the aggregate, unique old-host credential/stage coverage, and distinct process identities. Failed quote reload clears the previous confirmation; concurrent-tab writes must not queue stale confirmations. These are source fixes only, pending final-HEAD Full CI and independent raw verification.

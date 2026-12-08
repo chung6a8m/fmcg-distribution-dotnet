@@ -1222,6 +1222,8 @@ jobs:
         env:
           APP03_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          python -B -m unittest discover -s tests/ci -p test_b01e3_w3b.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/verify_b01e3_w3b.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload browser test evidence
