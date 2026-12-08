@@ -23,6 +23,11 @@ public sealed partial class B01BCommandJourneyTests
         public decimal Counted { get; set; }
         public decimal Pending { get; set; }
         public decimal Fund { get; set; }
+        public decimal FundEffects { get; set; }
+        public decimal CashierAcceptances { get; set; }
+        public decimal QuotaConsumed { get; set; }
+        public decimal LedgerQuotaConsumed { get; set; }
+        public decimal LedgerCogs { get; set; }
     }
 
     private sealed class W3ACommittedRow
@@ -300,17 +305,17 @@ public sealed partial class B01BCommandJourneyTests
                         WHERE TenantId=@Tenant AND TripId=@Trip AND RightKind='B') AS Sold,
                     (SELECT COALESCE(SUM(ReceivedAmount),0) FROM dbo.CashReceipt
                         WHERE TenantId=@Tenant AND TripId=@Trip) AS Collected,
-                    (SELECT COALESCE(SUM(AppliedAmount),0) FROM dbo.ReceiptAllocation a
+                    (SELECT COALESCE(SUM(a.AppliedAmount),0) FROM dbo.ReceiptAllocation a
                         JOIN dbo.CashReceipt r ON r.TenantId=a.TenantId AND r.Id=a.CashReceiptId
                         WHERE r.TenantId=@Tenant AND r.TripId=@Trip) AS Applied,
-                    (SELECT COALESCE(SUM(OutstandingAmount),0) FROM dbo.ReceivableOpenItem a
+                    (SELECT COALESCE(SUM(a.OutstandingAmount),0) FROM dbo.ReceivableOpenItem a
                         JOIN dbo.SaleDelivery d ON d.TenantId=a.TenantId AND d.Id=a.SaleDeliveryId
                         WHERE d.TenantId=@Tenant AND d.TripId=@Trip) AS Outstanding,
                     (SELECT COALESCE(SUM(AmountDelta),0) FROM dbo.LedgerEffect e
                         JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
                         JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId
-                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.EffectKey='CASH-CUSTODY') AS Custody,
-                    (SELECT COALESCE(SUM(BaseQuantity),0) FROM dbo.DeliveryStockIssue i
+                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.LedgerKind='CUSTODY') AS Custody,
+                    (SELECT COALESCE(SUM(i.BaseQuantity),0) FROM dbo.DeliveryStockIssue i
                         JOIN dbo.SaleDelivery d ON d.TenantId=i.TenantId AND d.Id=i.SaleDeliveryId
                         WHERE d.TenantId=@Tenant AND d.TripId=@Trip) AS Issued,
                     (SELECT COALESCE(SUM(i.Quantity),0) FROM dbo.F03LotIssue i
@@ -330,8 +335,24 @@ public sealed partial class B01BCommandJourneyTests
                     (SELECT COALESCE(SUM(AmountDelta),0) FROM dbo.LedgerEffect e
                         JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
                         JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId
-                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.EffectKey='CASH-FUND') AS Fund
-                """, new { Tenant = tenant, Trip = trip, Actor = SalesActor,
+                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.LedgerKind='FUND') AS Fund,
+                    (SELECT COUNT(*) FROM dbo.LedgerEffect e
+                        JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                        JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId
+                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.LedgerKind='FUND') AS FundEffects,
+                    (SELECT COUNT(*) FROM dbo.CashHandoverAcceptance
+                        WHERE TenantId=@Tenant AND TripId=@Trip) AS CashierAcceptances,
+                    (SELECT COALESCE(SUM(r.ConsumedBaseQuantity),0) FROM dbo.StockRight r
+                        WHERE r.TenantId=@Tenant AND r.Id=@Right AND r.RightKind='B') AS QuotaConsumed,
+                    (SELECT COALESCE(SUM(-e.QuantityDelta),0) FROM dbo.LedgerEffect e
+                        JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                        JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId
+                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.LedgerKind='RIGHT_B_CONSUMED') AS LedgerQuotaConsumed,
+                    (SELECT COALESCE(SUM(e.AmountDelta),0) FROM dbo.LedgerEffect e
+                        JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                        JOIN dbo.BusinessSource s ON s.TenantId=l.TenantId AND s.Id=l.BusinessSourceId
+                        WHERE s.TenantId=@Tenant AND s.TripId=@Trip AND e.LedgerKind='COGS') AS LedgerCogs
+                """, new { Tenant = tenant, Trip = trip, Actor = SalesActor, Right = right,
                     Pending = App02c1Service.B01E3CashRef(pending) }, cancellationToken: ct));
             Assert.Equal(4m, values.Sold);
             Assert.Equal(80000m, values.Collected);
@@ -344,6 +365,11 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(2m, values.Counted);
             Assert.Equal(1m, values.Pending);
             Assert.Equal(0m, values.Fund);
+            Assert.Equal(0m, values.FundEffects);
+            Assert.Equal(0m, values.CashierAcceptances);
+            Assert.Equal(4m, values.QuotaConsumed);
+            Assert.Equal(4m, values.LedgerQuotaConsumed);
+            Assert.Equal(48000m, values.LedgerCogs);
             var stock = await db.QuerySingleAsync<(decimal Quantity,decimal Value)>(new CommandDefinition("""
                 SELECT OnHandBaseQuantity AS Quantity,OnHandCostAmount AS Value
                 FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant AND StockLocationId=@Vehicle AND SkuId=@Sku

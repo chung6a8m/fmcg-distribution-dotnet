@@ -17,6 +17,8 @@ EXPECTED = {
     "sold": 4, "collected": 80000, "applied": 80000,
     "outstanding": 0, "custody": 80000, "issued": 4,
     "early": 4, "late": 0, "counted": 2, "pending": 1, "fund": 0,
+    "fundEffects": 0, "cashierAcceptances": 0, "quotaConsumed": 4,
+    "ledgerQuotaConsumed": 4, "ledgerCogs": 48000,
 }
 
 
@@ -104,7 +106,7 @@ def verify(receipt, source, checkout, run, attempt):
                     and row.get("sourceId") == posted["source"] for row in rows)
             and all(isinstance(row.get("sourceId"), str) for row in rows),
             "original command/source linkage")
-    return 11 + len(rows) * 6
+    return len(EXPECTED) + len(rows) * 6
 
 
 def main():
@@ -122,8 +124,8 @@ def main():
             "missing/duplicate tenant")
     require(len({r.get("fixtureNonce") for r in receipts}) == 2, "scratch nonce reused")
     cells = sum(verify(r, args.source, checkout, run, attempt) for r in receipts)
-    require(cells == 46, "literal matrix completeness")
-    print("W3A: 2/2 tenant receipts, 46/46 literal SQL cells and source-bound writer cash references.")
+    require(cells == 56, "literal matrix completeness")
+    print("W3A: 2/2 tenant receipts, 56/56 literal SQL cells and source-bound writer cash references.")
 
 
 if __name__ == "__main__":

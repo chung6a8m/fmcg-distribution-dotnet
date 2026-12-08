@@ -110,9 +110,12 @@ outcome is never returned as a W3A result. No schema change is needed.
 - **SQL oracle:** exact sale quantity 4, cash 80,000, cash applied 80,000,
   AR outstanding 0, custody 80,000, fund 0, FEFO EARLY 4 / LATE 0, writer
   counted rows 2 and original W2 PENDING 1. Per sale: 2 EA / VND 40,000,
-  COGS VND 24,000. Peer DB digest unchanged.
+  COGS VND 24,000. In addition, actual quota counter and quota ledger consumption
+  are each 4 EA, COGS ledger total is VND 48,000, net CUSTODY is VND 80,000,
+  and both FUND ledger row count and cashier acceptance count are zero.
+  Peer DB digest unchanged.
 - Required `APP-00A core_sql` tests plus `tools/verify_b01e3_w3a.py`
-  and 27 negative mutants. The Python gate re-derives the server-reference hash,
+  and 32 negative mutants (56/56 literal SQL cells). The Python gate re-derives the server-reference hash,
   literal SQL values, two original source rows and source/run/attempt provenance;
   it fails closed for missing or duplicate tenant receipts.
 - Full required CI at **final source HEAD**, independent inspection of raw
@@ -151,6 +154,22 @@ verified proposals, offline business writes or any real-money Pilot/Go-Live.
 - F237-03: raw verifier previously accepted any string original source and
   did not prove lookup-to-row provenance. Require source linkage and W3A
   outcome-profile evidence with additional negative mutations.
+
+- F237-04: on source `42f3cb0a`, APP-00A run `47954076220` attempt 2,
+  both W3A theories failed at the first aggregate SQL oracle (SQL error:
+  ambiguous AppliedAmount and BaseQuantity). Raw artifact `16123826443`
+  contains 854/856 passing TRX tests and two incomplete receipts, each with
+  a successful 51997 rollback digest witness. Qualify allocation, receivable,
+  and delivery-issue columns by their originating table aliases. Keep all
+  literal expectations and original assertions.
+- F237-05: the oracle filtered fund by nonexistent-for-acceptance effect key
+  CASH-FUND, whereas AP-06 writes FUND-IN with LedgerKind=FUND; the prior
+  custody sum also only counted incoming effects. Use ledger kinds FUND and
+  CUSTODY to measure net balances. Assert zero fund rows and zero
+  CashHandoverAcceptance rows (even offsetting entries cannot hide acceptance).
+  Independently check consumed quota counter, quota ledger quantity and COGS
+  ledger total. Five additional literal cells per tenant, five negative
+  mutants, no changes to runtime or existing gates.
 
 Prior attempts and incomplete receipts remain historical failures. These
 changes are source fixes only until final-HEAD hosted Full CI and independent

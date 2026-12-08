@@ -52,7 +52,7 @@ class W3AReceiptMutationTests(unittest.TestCase):
     def test_valid_both_tenants(self):
         for tenant in w3a.TENANTS:
             with self.subTest(tenant=tenant):
-                self.assertEqual(23, w3a.verify(fixture(tenant),
+                self.assertEqual(28, w3a.verify(fixture(tenant),
                                                   SOURCE, CHECKOUT, RUN, ATTEMPT))
 
     def test_mutants_fail_closed(self):
@@ -75,6 +75,11 @@ class W3AReceiptMutationTests(unittest.TestCase):
             "ar_drift": lambda r: r["observations"][1]["values"].update(outstanding=40000),
             "fefo_wrong_lot": lambda r: r["observations"][1]["values"].update(late=1),
             "cashier_premature": lambda r: r["observations"][1]["values"].update(fund=80000),
+            "offsetting_fund_effects": lambda r: r["observations"][1]["values"].update(fundEffects=2),
+            "cashier_acceptance_without_fund": lambda r: r["observations"][1]["values"].update(cashierAcceptances=1),
+            "quota_counter_drift": lambda r: r["observations"][1]["values"].update(quotaConsumed=3),
+            "quota_ledger_drift": lambda r: r["observations"][1]["values"].update(ledgerQuotaConsumed=3),
+            "cogs_ledger_drift": lambda r: r["observations"][1]["values"].update(ledgerCogs=24000),
             "cash_count_missing": lambda r: r["observations"][1]["values"].update(counted=1),
             "pending_auto_verified": lambda r: r["observations"][1]["values"].update(pending=0),
             "wrong_cash_ref": lambda r: r["observations"][1]["rows"][0].update(evidenceRef="B01E3-W3A-"+"0"*64),
