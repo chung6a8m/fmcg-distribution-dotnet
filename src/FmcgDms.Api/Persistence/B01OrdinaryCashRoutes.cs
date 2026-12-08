@@ -45,6 +45,10 @@ internal static class B01OrdinaryCashRoutes
 
         // W3A is a new atomic sale+writer-count command, NOT a W2 PENDING
         // approval and NOT an independent pre-sale cash checker.
+        routes.MapGet("/trips/{tripId:guid}/sale-workspace", (Guid tripId, Guid? customerId,
+            Guid? snapshotId, Guid? selectionId, Guid? outletId, ClaimsPrincipal user,
+            App01c2BPostingService service, CancellationToken ct) =>
+            service.GetW3BSaleWorkspace(user, tripId, customerId, snapshotId, selectionId, outletId, ct));
         routes.MapPost("/sales", async (B01E3AtomicSaleInput input, ClaimsPrincipal user,
             App01c2BPostingService service, CancellationToken ct) =>
         {

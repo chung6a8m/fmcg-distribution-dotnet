@@ -18,6 +18,7 @@ const BStock = lazy(() => import('../sales/BStockWorkspace').then(m => ({ defaul
 const OwnerBLotWarehouse = lazy(() => import('./OwnerBLotWarehouse').then(m => ({ default: m.OwnerBLotWarehouse })))
 const OwnerBAddress = lazy(() => import('./OwnerBAddressBinding').then(m => ({ default: m.OwnerBAddressBinding })))
 const OwnerBCash = lazy(() => import('./OwnerBCashProposal').then(m => ({ default: m.OwnerBCashProposal })))
+const OwnerBCashSale = lazy(() => import('./OwnerBCashSale').then(m => ({ default: m.OwnerBCashSale })))
 const BSale = lazy(() => import('../sales/BSaleWorkspace').then(m => ({ default: m.BSaleWorkspace })))
 const Ar = lazy(() => import('../sales/ArReport').then(m => ({ default: m.ScopedArReport })))
 const Returns = lazy(() => import('../sales/ReturnWorkspace').then(m => ({ default: m.ReturnWorkspace })))
@@ -75,6 +76,7 @@ const routes = [
   { id: 'b-lot-warehouse', label: 'Kho B theo lô — kiểm chứng DEV', group: 'Kho', show: (a: Access) => a.ownerBLotWarehouse === true && a.warehouse },
   { id: 'b-address', label: 'Gắn địa chỉ B — kiểm chứng DEV', group: 'Hiện trường', show: (a: Access) => a.ownerBAddressBinding === true && a.sales },
   { id: 'b-cash', label: 'Đề xuất tiền mặt B — kiểm chứng DEV', group: 'Hiện trường', show: (a: Access) => a.ownerBCashProposal === true && a.sales },
+  { id: 'b-cash-sale', label: 'Bán B tiền mặt', group: 'Hiện trường', show: (a: Access) => a.ownerBCashProposal === true && a.sales },
   { id: 'field', label: 'Chuyến và công việc', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
   { id: 'delivery', label: 'Giao hàng A', group: 'Hiện trường', show: (a: Access) => a.sales },
   { id: 'b-sale', label: 'Bán và giao hàng B', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
@@ -417,7 +419,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
         <strong>{group}</strong>
         {allowed.filter(route => groupOf(route) === group).map(route => <a
           key={route.id} className="button button-secondary" href={'/work/' + route.id
-            + (trip && ['delivery', 'load', 'b-sale', 'b-stock', 'settlement', 'trip-close'].includes(route.id) ? '?trip=' + trip : '')}
+            + (trip && ['delivery', 'load', 'b-sale', 'b-cash-sale', 'b-stock', 'settlement', 'trip-close'].includes(route.id) ? '?trip=' + trip : '')}
           aria-current={route.id === current?.id ? 'page' : undefined}>{route.label}</a>)}
       </div>)}
     </nav>
@@ -465,11 +467,12 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
           startTrip={loadOrder ? (guid.test(requestedTrip) ? requestedTrip : '') : trip} startOrder={loadOrder}
           onOrderChange={id => remember('order', id)} />}
         {current?.id === 'delivery' && <Delivery workspaceToken={token} startTrip={trip} startSource={linkedId} onTripChange={saveTrip} />}
-        {current?.id === 'field' && <FieldTrips token={token} settlement={!!access.handoffRoles?.length} />}
+        {current?.id === 'field' && <FieldTrips token={token} settlement={!!access.handoffRoles?.length} atomicCash={access.ownerBCashProposal === true} />}
         {current?.id === 'b-stock' && <BStock workspaceToken={token} startTrip={trip} onTripChange={saveTrip} />}
         {current?.id === 'b-lot-warehouse' && access.ownerBLotWarehouse === true && <OwnerBLotWarehouse key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'b-address' && access.ownerBAddressBinding === true && <OwnerBAddress key={token} token={token} identity={access} offline={offline} />}
         {current?.id === 'b-cash' && access.ownerBCashProposal === true && <OwnerBCash key={token} token={token} identity={access} offline={offline} />}
+        {current?.id === 'b-cash-sale' && access.ownerBCashProposal === true && <OwnerBCashSale key={token} token={token} identity={access} offline={offline} requestedTrip={query.get('trip')} onTripChange={saveTrip} />}
         {current?.id === 'b-sale' && <BSale workspaceToken={token} startTrip={trip} requestedTrip={query.get('trip')}
           onTripChange={saveTrip} />}
         {current?.id === 'visits' && <Visit token={token} identity={access} startCustomer={customer} onCustomerChange={saveCustomer} />}
@@ -492,7 +495,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
   </div>
 }
 
-function FieldTrips({ token, settlement }: { token: string; settlement: boolean }) {
+function FieldTrips({ token, settlement, atomicCash }: { token: string; settlement: boolean; atomicCash: boolean }) {
   const [trips, setTrips] = useState<{ id: string; code: string; b?: { canSell: boolean } }[] | null>(null)
   const [error, setError] = useState(false)
   const [attempt, setAttempt] = useState(0)
@@ -522,7 +525,7 @@ function FieldTrips({ token, settlement }: { token: string; settlement: boolean 
             <div><h3>{trip.code}</h3>
               <div className="button-row">
                 <a className="button button-secondary" href={'/work/delivery?trip=' + trip.id}>Giao A</a>
-                {trip.b && <a className="button button-secondary" href={'/work/b-sale?trip=' + trip.id}>
+                {trip.b && <a className="button button-secondary" href={(atomicCash ? '/work/b-cash-sale?trip=' : '/work/b-sale?trip=') + trip.id}>
                   {trip.b.canSell ? 'Bán B' : 'Lịch sử B'}
                 </a>}
                 {settlement && <a className="button button-secondary" href={'/work/settlement?trip=' + trip.id}>Đối soát chuyến</a>}
