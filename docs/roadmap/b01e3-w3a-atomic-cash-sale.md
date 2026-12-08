@@ -1,6 +1,18 @@
 # B01E.3-W3A — Atomic B cash sale and writer-count witness
 
-Status: **SOURCE_CANDIDATE / FINAL_HEAD_FULL_CI_AND_INDEPENDENT_RAW_REVIEW_PENDING**.
+Status: **CLOSED / MAIN_FULL_CI_RAW_VERIFIED** (synthetic DEV only).
+
+Post-merge closeout 2026-12-08: PR #237 merged at `b96060d37dc66aaff23d0c34878b5ab66df2ed4f`.
+[Main APP-00A run 47999622731 attempt 1](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/47999622731/attempts/1):
+10/10 workflows, 6/6 APP-00A jobs, FULL push classification, 856/856 TRX
+(no skips). [Core SQL ZIP 16140748138](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/47999622731/artifacts/16140748138)
+and [classification ZIP 16140397159](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/47999622731/artifacts/16140397159)
+CRC/SHA-256 verified, 222 entries. Independently compared 56/56 SQL cells,
+4/4 server-derived cash references, two distinct scratch nonces, original
+source/command linkage, 51997 rollback and peer digest equality, one applied
+and one quota rejection per tenant. Prior failed attempts remain historical
+failures. No physical, Product UI, W3C/W3D or production acceptance is implied.
+Next: [W3B product sale and persistent session](b01e3-w3b-product-cash-sale.md).
 Base: `main` `000d1c3532054bb03b6b01eeb16a7fa12aef7106`.
 Scope: synthetic DEV only, ordinary **nonce-owned** APP-03 successor IntegrationTest profile;
 this is a distinct implementation PR. **Owner W2.01–W2.03 approved 2026-12-06**,

@@ -177,6 +177,23 @@ public sealed partial class B01BCommandJourneyTests
                 SalesActor, Guid.NewGuid().ToString("N"), "W3A-S-" + Guid.NewGuid().ToString("N"),
                 trip, customer, shipTo, selection, null, manifest, sku, qty, money, "VND", true);
             var original = NewSale();
+            // W3B read path uses the same assigned actor, W1 proof, B01C price
+            // and FEFO prefix; it does not advertise isolated legacy sales.
+            var product = await posting.GetW3BSaleWorkspace(sales, trip, customer, shipTo, selection, null, ct);
+            Assert.Equal(scratch.Nonce, product.SessionId);
+            Assert.Equal(tenant, product.TenantId);
+            Assert.Equal(SalesActor, product.ActorId);
+            Assert.Equal(shipTo, product.SnapshotId);
+            var productLine = Assert.Single(product.Lines);
+            Assert.Equal(manifest, productLine.TripManifestLineId);
+            Assert.Equal(4m, productLine.AvailableQuantity);
+            Assert.Equal(20000m, productLine.UnitPrice);
+            Assert.True(productLine.LotTracked);
+            Assert.Empty(product.RecentSales);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                posting.GetW3BSaleWorkspace(sales, trip, customer, otherShipTo, otherSelection, null, ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                posting.GetW3BSaleWorkspace(wh, trip, customer, shipTo, selection, null, ct));
             var off = Configuration(scratch, clock);
             off["App03:B01BVerifier"] = "false";
             off["App03:B01DVerifier"] = "false";
@@ -266,6 +283,13 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(source, lookup.SourceId);
             Assert.Equal("B01E3_W3A_POSTED", lookup.OutcomeCode);
             Assert.True(lookup.Replayed);
+            var resumedProduct = await resumed.GetW3BSaleWorkspace(sales, trip, customer, shipTo, selection, null, ct);
+            Assert.Equal(2m, Assert.Single(resumedProduct.Lines).AvailableQuantity);
+            var recoveredSale = Assert.Single(resumedProduct.RecentSales);
+            Assert.Equal(source, recoveredSale.SourceId);
+            Assert.Equal(original.CommandId, recoveredSale.CommandId);
+            Assert.Equal(2m, recoveredSale.Quantity);
+            Assert.Equal(40000m, recoveredSale.Payable);
             Assert.Null(await resumed.GetB01E3AtomicCashOutcome(
                 sales, otherTrip, original.ProducerId, original.CommandId, ct));
             var replay = await resumed.PostB01E3AtomicCashSale(sales, original, ct);
