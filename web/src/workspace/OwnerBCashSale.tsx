@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button } from '../ui/controls'
 import { requestSalesApi, type Identity } from '../sales/customer-api'
-import { decodeCashSale, guid, readSaleJournal, terminalCashOutcome, whole,
+import { decodeCashSale, readSaleJournal, terminalCashOutcome, whole,
   type CashOutcome, type CashSale, type PendingCashSale, type SaleJournal } from './owner-b-cash-sale'
 
 const api = '/api/synthetic/app03/b-cash'
@@ -13,6 +13,7 @@ type Line = { tripManifestLineId: string; skuId: string; skuLabel: string;
   availableQuantity: number; unitPrice: number; lotTracked: boolean }
 type Source = { sourceId: string; commandId: string; quantity: number; payable: number }
 type Catalog = Identity & { tripId: string; snapshotId: string | null; lines: Line[]; recentSales: Source[] }
+const originalKey = (value: string) => value.length > 0 && value.length <= 128 && !/[\\/\s?#]/.test(value)
 const money = (n: number) => n.toLocaleString('vi-VN') + ' VND'
 
 export function OwnerBCashSale({ token, identity, offline, requestedTrip, onTripChange }: {
@@ -173,7 +174,7 @@ export function OwnerBCashSale({ token, identity, offline, requestedTrip, onTrip
   }
   function lookupOriginal(commandId: string) {
     void work(async () => {
-      if (!trip || !guid.test(commandId)) return
+      if (!trip || !originalKey(commandId)) return
       const response = await requestSalesApi(api, token,
         path({ tripId: trip, producerId: identity.actorId, commandId }))
       if (response.status === 404) { setNotice('Không thấy lệnh W3A trong phạm vi này.'); return }
@@ -246,7 +247,7 @@ export function OwnerBCashSale({ token, identity, offline, requestedTrip, onTrip
         <div className="field"><label htmlFor="w3b-lookup">Mã yêu cầu gốc</label>
           <input id="w3b-lookup" value={lookupId} onChange={e => setLookupId(e.currentTarget.value)} />
         </div>
-        <Button disabled={busy || !guid.test(lookupId)} onClick={() => lookupOriginal(lookupId)}>Tra cứu theo mã</Button>
+        <Button disabled={busy || !originalKey(lookupId)} onClick={() => lookupOriginal(lookupId)}>Tra cứu theo mã</Button>
       </section>}
       {result && <section className="panel panel-content" aria-label="Kết quả lệnh bán B">
         <p>Mã yêu cầu {result.commandId} · {result.outcome.outcomeCode}</p>

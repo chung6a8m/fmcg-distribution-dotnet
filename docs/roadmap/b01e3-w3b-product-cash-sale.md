@@ -49,3 +49,7 @@ inventory verification to APP-00A; no weakening of existing CI gates.
 
 The integrated browser/SQL runner and verifier remain mandatory before merge.
 W3C discrepancy CASE and W3D mixed integrated journey remain separate.
+
+### Integrated candidate added
+
+`VerifyB01E3W3BProduct` now runs against the ordinary owned DEV host: default-off Start, approved price and receipt preparation, qualified Resume with W1/PENDING W2/quota/open/load, real browser sale with lost ACK and original journal lookup, same-body replay and conflict, then Stop/Resume with fresh Chromium and source-history lookup. The independent Python gate checks browser inventory, literal stock/cash/AR/custody/COGS, source linkage, original cash reference, DB ownership and unchanged peer/restart table digests. Source candidate only; CI and independent raw review are still mandatory before merge. No hosted execution is claimed yet.
