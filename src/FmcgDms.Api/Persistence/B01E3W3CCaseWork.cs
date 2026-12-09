@@ -199,7 +199,7 @@ internal static class B01E3W3CCaseWork
         string state=!pending?"ACCEPTED":latest?.Kind switch
         {
             Report=>"INVESTIGATED",Propose=>"RECOUNT_PROPOSED",
-            Approve=>recounts.Any(x=>x.ApprovalId==latest.ActionId)?"RECOUNT_MISMATCH":"RECOUNT_APPROVED_NOT_RECEIVED",
+            Approve=>recounts.Any(x=>x.ApprovalId==latest!.ActionId)?"RECOUNT_MISMATCH":"RECOUNT_APPROVED_NOT_RECEIVED",
             _=>"OPEN"
         };
         return new(row,history,recounts,state,pending && assigned,canPropose,canApprove);

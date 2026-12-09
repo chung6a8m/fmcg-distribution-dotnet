@@ -136,6 +136,12 @@ internal sealed class App03DevSession
             await B01E3W2CashEvidence.Run(root, source);
             return;
         }
+        if (operation == "VerifyB01E3W3CProduct")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W3C requires Windows LocalDB.");
+            await B01E3W3BProductEvidence.Run(root,source,w3c:true);
+            return;
+        }
         if (operation == "VerifyB01E3W3BProduct")
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W3B requires Windows LocalDB.");

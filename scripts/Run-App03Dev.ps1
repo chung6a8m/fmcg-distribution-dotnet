@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct')]
+    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct')]
     [string] $Action = 'Start',
     [ValidatePattern('^[a-f0-9]{32}$')]
     [string] $RunId,
@@ -115,7 +115,7 @@ try {
     if ($Action -eq 'VerifyFinance') { $sessionArgs[1] = 'VerifyFinance' }
     if ($Action -eq 'VerifyCloseReadiness') { $sessionArgs[1] = 'VerifyCloseReadiness' }
     if ($Action -eq 'VerifyCloseReadinessUpgrade') { $sessionArgs[1] = 'VerifyCloseReadinessUpgrade' }
-    if ($Action -in 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct') { $sessionArgs[1] = $Action }
+    if ($Action -in 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct') { $sessionArgs[1] = $Action }
     if ($ASuccessor) { $sessionArgs += 'ASuccessor' }
     elseif ($TripClosure) { $sessionArgs += 'TripClosure' }
     elseif ($CloseReadiness) { $sessionArgs += 'CloseReadiness' }

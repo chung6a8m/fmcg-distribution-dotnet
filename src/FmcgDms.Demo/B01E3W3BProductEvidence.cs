@@ -78,12 +78,15 @@ internal static class B01E3W3BProductEvidence
     }
 
 
-    internal static async Task Run(string root, string source)
+    internal static async Task Run(string root, string source, bool w3c = false)
     {
         var run = new DemoRun(Guid.NewGuid().ToString("N"));
-        string folder = Directory.CreateDirectory(Path.Combine(root, "TestResults", "b01e3-w3b", run.Id)).FullName;
+        string folder = Directory.CreateDirectory(w3c
+            ? Path.Combine(root, "TestResults", "b01e3-w3c", run.Id, "w3b-preparation")
+            : Path.Combine(root, "TestResults", "b01e3-w3b", run.Id)).FullName;
+        var w3cEvidence = w3c ? new B01E3W3CProductEvidence(root, run, Directory.GetParent(folder)!.FullName) : null;
         string script = Path.Combine(root, "scripts", "Run-App03Dev.ps1");
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(7));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(w3c ? 12 : 7));
         var ct = deadline.Token;
         Task? hostTask = null;
         App03DevHost? live = null;
@@ -161,6 +164,10 @@ internal static class B01E3W3BProductEvidence
             after = await DevF01Evidence.Capture(run, ProtectedTables);
             noEffects = baseline.SequenceEqual(after);
             Require(noEffects, "Stop/Resume or fresh browser mutated business tables.");
+            if (w3cEvidence is not null)
+                live = await w3cEvidence.Execute(live,
+                    subjects.Select(x => new B01E3W3CProductEvidence.Subject(x.Tenant,x.Actor,x.Trip)).ToArray(),
+                    async host => { await Stop(host); live=null; live=await Open("Resume",true); return live; },ct);
             await Stop(live); live = null;
             completed = true;
         }
@@ -191,7 +198,12 @@ internal static class B01E3W3BProductEvidence
                 if (!removed) throw new InvalidOperationException("W3B owned DB cleanup failed.");
             }
             catch (Exception ex) { cleanupError ??= ex; }
-            try { await WriteReport("w3b-review.json"); }
+            try
+            {
+                await WriteReport("w3b-review.json");
+                if(w3cEvidence is not null)
+                    await w3cEvidence.WriteReport(source,completed,removed,processes,stops,databases);
+            }
             catch (Exception ex) { cleanupError ??= ex; }
             if (cleanupError is not null)
             {

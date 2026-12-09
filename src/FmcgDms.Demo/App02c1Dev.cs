@@ -413,6 +413,15 @@ internal static class App02c1Dev
                     closeCredentials["BACKUP_ASSIGNEE"] = Sign("tenant-a", "trip_assignee", App05CloseBootstrap.BackupAssignee);
                 if (closeCredentials is not null && persistent?.UsesSuccessor == true)
                     closeCredentials["CLOSURE_CHECKER"] = Sign("tenant-a", "tenant_ops", App05CloseBootstrap.ClosureChecker);
+                // Explicit scratch-only verification credentials; no role grants or assignment are
+                // provisioned by the ordinary launcher. The W3C runner owns its fixture scope.
+                if (closeCredentials is not null && persistent?.OwnerB01WarehouseQualification == true)
+                {
+                    closeCredentials["W3C_MAKER"] = Sign("tenant-a","cashier_supervisor",B01E3W3CProductEvidence.Maker);
+                    closeCredentials["PEER_W3C_MAKER"] = Sign("tenant-b","cashier_supervisor",B01E3W3CProductEvidence.Maker);
+                    closeCredentials["W3C_CHECKER"] = Sign("tenant-a","case_checker",B01E3W3CProductEvidence.Checker);
+                    closeCredentials["PEER_W3C_CHECKER"] = Sign("tenant-b","case_checker",B01E3W3CProductEvidence.Checker);
+                }
                 await observe(new App03DevHost(client, webUrl, tokenA, api.Id, viteProcess.Id, tokenB,
                     Sign("tenant-a", "finance", DevF05Evidence.Finance),
                     Token(key, "tenant-a", roles, validitySeconds: -60),

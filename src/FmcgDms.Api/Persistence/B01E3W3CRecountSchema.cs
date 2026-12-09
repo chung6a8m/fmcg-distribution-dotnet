@@ -62,7 +62,7 @@ public sealed class B01E3W3CRecountSchema : Migration
                         JOIN dbo.B01E3CashDiscrepancyAction r ON r.TenantId=p.TenantId AND r.CaseId=p.CaseId
                             AND r.ActionId=p.ParentId AND r.Kind='REPORT' AND r.ActorId=c.Assignee
                         JOIN dbo.CashHandoverOffer o ON o.TenantId=c.TenantId AND o.Id=c.OfferId
-                        JOIN dbo.BusinessSource s ON s.TenantId=i.TenantId AND s.Id=i.SourceId AND s.ActorId=i.CountedBy
+                        JOIN dbo.BusinessSource s ON s.TenantId=i.TenantId AND s.Id=i.SourceId AND s.ActorId COLLATE Latin1_General_100_BIN2=i.CountedBy
                         WHERE c.TenantId=i.TenantId AND c.CaseId=i.CaseId AND c.TripId=i.TripId
                             AND c.OfferId=i.OfferId AND c.OfferedAmount=i.OfferedAmount
                             AND i.EvidenceRef<>c.EvidenceRef
@@ -107,9 +107,9 @@ public sealed class B01E3W3CRecountSchema : Migration
                         WHERE r.TenantId=i.TenantId AND r.CaseId=c.CaseId AND r.SourceId=i.Id
                             AND r.TripId=i.TripId AND r.OfferId=i.OfferId
                             AND r.SourceKind=N'CASH_HANDOVER_ACCEPT' AND r.CountedAmount=i.AcceptedAmount
-                            AND r.OfferedAmount=i.AcceptedAmount AND r.CountedBy=i.AcceptedBy
+                            AND r.OfferedAmount=i.AcceptedAmount AND r.CountedBy=i.AcceptedBy COLLATE Latin1_General_100_BIN2
                             AND r.VerifiedCountRef=i.EvidenceRef AND e.VerificationStatus='VERIFIED'
-                            AND e.TripId=i.TripId AND e.CountedAmount=i.AcceptedAmount AND e.CountedBy=i.AcceptedBy
+                            AND e.TripId=i.TripId AND e.CountedAmount=i.AcceptedAmount AND e.CountedBy COLLATE Latin1_General_100_BIN2=i.AcceptedBy COLLATE Latin1_General_100_BIN2
                             AND NOT EXISTS(SELECT 1 FROM dbo.B01E3CashDiscrepancyAction newer
                                 WHERE newer.TenantId=a.TenantId AND newer.CaseId=a.CaseId AND newer.EventNo>a.EventNo)))
                     THROW 52093,'W3C unresolved discrepancy requires approved exact physical recount.',1;
