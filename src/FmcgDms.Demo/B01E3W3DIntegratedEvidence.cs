@@ -66,8 +66,8 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
                     """, new { s.Tenant, s.Trip, SourceId = sourceId }, cancellationToken: ct));
                 Require(sourceRows == 1, "unload source binding");
                 observations.Add(new { s.Tenant, stage = "unload-source", sourceId, sourceRows });
-                Require(after == before with { MainQty = 8, MainCost = 96000, VehicleQty = 0,
-                    VehicleCost = 0, Released = 3, TripStatus = "RECONCILING" }, "exact unload SQL");
+                Require(after == (before with { MainQty = 8, MainCost = 96000, VehicleQty = 0,
+                    VehicleCost = 0, Released = 3, TripStatus = "RECONCILING" }), "exact unload SQL");
             }
             else
             {
