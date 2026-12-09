@@ -194,8 +194,15 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
             && readiness.Body.GetProperty("work").EnumerateArray().Any(w =>
                 w.GetProperty("sourceKind").GetString() == "D4_RECONCILIATION"
                 && w.GetProperty("sourceId").GetGuid() == sourceLineId), "posting cannot substitute reconciliation");
+        var businessAfterReadiness = await Capture(ct);
+        var peerAfterReadiness = await CapturePeerFinance(ct);
+        var financeAfterReadiness = await ReadFinance(db, s, deliveryId, sourceLineId, ct);
+        Require(businessAfter.SequenceEqual(businessAfterReadiness) && peerAfter.SequenceEqual(peerAfterReadiness)
+            && JsonElement.DeepEquals(JsonSerializer.SerializeToElement(after, Json),
+                JsonSerializer.SerializeToElement(financeAfterReadiness, Json)), "finance readiness read changed state");
         return new { subject = s, deliveryId, sourceLineId, before, after, browser, businessBefore,
-            businessAfter, peerBefore, peerAfter, readiness };
+            businessAfter, peerBefore, peerAfter, readiness, businessAfterReadiness,
+            peerAfterReadiness, financeAfterReadiness };
     }
 
     private static async Task<FinanceSnapshot> ReadFinance(SqlConnection db, Subject s, Guid deliveryId,

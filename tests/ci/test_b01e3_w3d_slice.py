@@ -1,0 +1,104 @@
+"""Synthetic verifier fixtures only; never application execution evidence."""
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from uuid import UUID
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from verify_b01e3_w3d_slice import TABLES, TENANTS, verify_finance
+
+
+def uid(n):
+    return str(UUID(int=n))
+
+
+class FinanceRawGateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.browser_dir = self.root / "w3d-finance" / "tenant-a"
+        self.browser_dir.mkdir(parents=True)
+        self.subject = dict(tenant="tenant-a", trip=uid(1), saleSource=uid(2))
+        delivery, line, receipt, posting = map(uid, (3, 4, 5, 6))
+        amounts = dict(Quantity=2, Gross=40000, Ar=0, Cost=24000)
+        source = dict(DeliveryId=delivery, SourceLineId=line, TripId=self.subject["trip"],
+                      BusinessSourceId=self.subject["saleSource"], **amounts)
+        receive = dict(Id=receipt, DeliveryId=delivery, SourceLineId=line, **amounts)
+        post = dict(Id=posting, ReceiptId=receipt, SourceLineId=line, Kind="BASE",
+                    Mapping="DELIVERY", **amounts)
+        before = dict(source=[source], receipts=[], postings=[], reportLines=[], journal=[])
+        journal = [dict(TransportId=uid(n), Operation=op.upper(), Outcome="COMMITTED",
+                        SourceLineId=line) for n, op in ((7, "receive"), (8, "post"))]
+        after = dict(source=[source], receipts=[receive], postings=[post], reportLines=[], journal=journal)
+        calls = [
+            dict(operation=op, httpStatus=200, request=dict(transportId=uid(n)),
+                 response=dict(id=row, sourceLineId=line, status=status))
+            for op, n, row, status in (("receive", 7, receipt, "RECEIVED"), ("post", 8, posting, "POSTED"))
+        ]
+        browser = dict(status="PASS", tenant="tenant-a", runId="a"*32, trip=self.subject["trip"],
+                       delivery=delivery, sourceLine=line, calls=calls)
+        business = [dict(tenant=t, table=k, rows=1, sha256="a"*64) for t in sorted(TENANTS)
+                    for k in sorted(TABLES)]
+        peer = [dict(tenant="tenant-b", table=k, rows=0, sha256="b"*64) for k in (
+            "d4accounting.Receipt", "d4accounting.Posting", "d4accounting.Journal",
+            "d4app.AccountingReport", "d4app.AccountingReportLine", "d4app.AccountingCase",
+            "d4app.AccountingCorrection")]
+        readiness = dict(status=200, body=dict(canClose=False, tripId=self.subject["trip"],
+                         work=[dict(sourceKind="D4_RECONCILIATION", sourceId=line)]))
+        self.d = dict(runId=browser["runId"], journeys=[dict(subject=self.subject)], finance=dict(
+            subject=self.subject, deliveryId=delivery, sourceLineId=line,
+            before=before, after=after, browser=browser, businessBefore=business,
+            businessAfter=copy.deepcopy(business), businessAfterReadiness=copy.deepcopy(business),
+            peerBefore=peer, peerAfter=copy.deepcopy(peer), peerAfterReadiness=copy.deepcopy(peer),
+            financeAfterReadiness=copy.deepcopy(after), readiness=readiness))
+        (self.browser_dir / "browser.json").write_text(json.dumps(browser), encoding="utf-8")
+        (self.browser_dir / "junit.xml").write_text(
+            '<testsuite><testcase name="post the original exact-cash B delivery"/></testsuite>',
+            encoding="utf-8")
+
+    def verify(self):
+        verify_finance(self.d, self.root)
+
+    def test_complete_verifier_fixture(self):
+        self.verify()
+
+    def test_posted_is_not_closed(self):
+        self.d["finance"]["readiness"]["body"]["canClose"] = True
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_wrong_amount(self):
+        self.d["finance"]["after"]["postings"][0]["Gross"] = 1
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_wrong_original_sale(self):
+        self.d["finance"]["before"]["source"][0]["BusinessSourceId"] = uid(99)
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_wrong_transport(self):
+        self.d["finance"]["after"]["journal"][0]["TransportId"] = uid(99)
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_peer_finance_mutation(self):
+        self.d["finance"]["peerAfter"][0]["rows"] = 1
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_readiness_mutation(self):
+        self.d["finance"]["businessAfterReadiness"][0]["rows"] = 2
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_browser_skip(self):
+        (self.browser_dir / "junit.xml").write_text(
+            '<testsuite><testcase name="post the original exact-cash B delivery"><skipped/></testcase></testsuite>',
+            encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.verify()

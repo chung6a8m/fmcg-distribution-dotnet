@@ -7,6 +7,7 @@ from uuid import UUID
 from xml.etree import ElementTree
 
 import verify_b01e3_w3c as w3c
+import verify_b01e3_w3b as w3b
 
 
 def check(ok, label):
@@ -142,7 +143,8 @@ def verify_finance(d, root):
           UUID(browser["delivery"]) == delivery and UUID(browser["sourceLine"]) == line,
           "standalone browser scope")
     cases = ElementTree.parse(browser_dir / "junit.xml").findall(".//testcase")
-    check(len(cases) == 1 and not any(c.find(k) is not None for c in cases
+    check(len(cases) == 1 and "post the original exact-cash B delivery" in cases[0].get("name", "")
+          and not any(c.find(k) is not None for c in cases
           for k in ("failure", "error", "skipped")), "actual Chromium test")
     calls = browser["calls"]
     check([c["operation"] for c in calls] == ["receive", "post"], "browser command inventory")
@@ -154,7 +156,9 @@ def verify_finance(d, root):
               journal["Operation"].lower() == call["operation"] and
               journal["Outcome"] == "COMMITTED" and UUID(journal["SourceLineId"]) == line,
               "browser command, SQL journal and acknowledgement")
-    check(index(f["businessBefore"]) == index(f["businessAfter"]), "D4 does not post application ledgers")
+    check(index(f["businessBefore"]) == index(f["businessAfter"]) ==
+          index(f["businessAfterReadiness"]), "D4 does not post application ledgers")
+    check(after == f["financeAfterReadiness"], "finance readiness is read-only")
     peer_tables = {"d4accounting.Receipt", "d4accounting.Posting", "d4accounting.Journal",
                    "d4app.AccountingReport", "d4app.AccountingReportLine", "d4app.AccountingCase",
                    "d4app.AccountingCorrection"}
@@ -162,12 +166,32 @@ def verify_finance(d, root):
         check(len(rows) == len(peer_tables) and {r["table"] for r in rows} == peer_tables and
               all(r["tenant"] == "tenant-b" and type(r["rows"]) is int and r["rows"] >= 0 and
                   re.fullmatch("[a-fA-F0-9]{64}", r["sha256"]) for r in rows), "peer D4 inventory")
-    check(f["peerBefore"] == f["peerAfter"], "peer D4 unchanged")
+    check(f["peerBefore"] == f["peerAfter"] == f["peerAfterReadiness"], "peer D4 unchanged")
     readiness = f["readiness"]
     check(readiness["status"] == 200 and readiness["body"]["canClose"] is False and
           UUID(readiness["body"]["tripId"]) == UUID(journey["subject"]["trip"]) and
           any(w["sourceKind"] == "D4_RECONCILIATION" and UUID(w["sourceId"]) == line
               for w in readiness["body"]["work"]), "posting does not reconcile or close")
+
+
+def verify_w3b_lineage(d, root):
+    folder = root / "w3b-preparation"
+    original = json.loads((folder / "w3b-review.json").read_text(encoding="utf-8-sig"))
+    check(original["schema"] == "B01E3_W3B_PRODUCT_V1" and
+          original["status"] == "COMPLETE" and original["removed"] is True, "W3B prerequisite")
+    check(all(original[k] == d[k] for k in ("source", "sourceHeadSha", "workflowRunId",
+          "workflowAttempt", "runId")), "W3B same-session provenance")
+    w3b.verify_browser_files(original, folder)
+    sales = [b for b in original["browsers"] if b["phase"] == "sell"]
+    check(len(sales) == 2 and {b["tenant"] for b in sales} == TENANTS, "W3B sales inventory")
+    for j in d["journeys"]:
+        s = j["subject"]
+        sale = next(b for b in sales if b["tenant"] == s["tenant"])
+        check(UUID(sale["trip"]) == UUID(s["trip"]) and
+              UUID(sale["sku"]) == UUID(s["sku"]) and
+              UUID(sale["sourceId"]) == UUID(s["saleSource"]) and
+              sale["outcome"]["outcomeCode"] == "B01E3_W3A_POSTED" and
+              sale["outcome"]["status"] == "APPLIED", "W3B original sale lineage")
 
 
 def main(root=Path("TestResults/b01e3-w3d")):
@@ -181,6 +205,7 @@ def main(root=Path("TestResults/b01e3-w3d")):
                    ("workflowRunId", "GITHUB_RUN_ID"), ("workflowAttempt", "GITHUB_RUN_ATTEMPT")):
         check(d[k] == os.environ[env], "exact provenance " + k)
     verify(d, json.loads((p.parent / "w3c-review.json").read_text(encoding="utf-8")))
+    verify_w3b_lineage(d, p.parent)
     verify_finance(d, p.parent)
     print("W3D handoff/finance slice only: exact return/release, mismatch fence, replay, original D4 browser receipt/post and peer SQL checked; reconciliation, closure and full integrated acceptance NOT_VERIFIED.")
 

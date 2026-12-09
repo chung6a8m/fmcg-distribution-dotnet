@@ -1245,7 +1245,9 @@ jobs:
         shell: pwsh
         env:
           APP03_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python -B tools/verify_b01e3_w3d_slice.py
+        run: |
+          python -B -m unittest discover -s tests/ci -p test_b01e3_w3d_slice.py
+          python -B tools/verify_b01e3_w3d_slice.py
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@v7
