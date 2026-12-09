@@ -26,7 +26,8 @@ public sealed class App05AFulfillmentTests
             ("APP-05.3-v1", 202611260002L),
             ("APP-05.3-v1", 202611260003L),
             ("APP-05.3-v1", 202611260004L),
-            ("APP-05.3-v1", 202612090001L)
+            ("APP-05.3-v1", 202612090001L),
+            ("APP-05.3-v1", 202612090002L)
         ];
         Assert.Equal(receiptSidecars, closure[^receiptSidecars.Length..]);
         Assert.Equal(closure[..^receiptSidecars.Length].Concat(successorSteps).Concat(receiptSidecars).ToArray(), successor);

@@ -23,6 +23,7 @@ const BSale = lazy(() => import('../sales/BSaleWorkspace').then(m => ({ default:
 const Ar = lazy(() => import('../sales/ArReport').then(m => ({ default: m.ScopedArReport })))
 const Returns = lazy(() => import('../sales/ReturnWorkspace').then(m => ({ default: m.ReturnWorkspace })))
 
+const W3CCaseWork = lazy(() => import('./W3CCaseWork').then(m => ({ default: m.W3CCaseWork })))
 const App05Work = lazy(() => import('./App05WorkWorkspace').then(m => ({ default: m.App05WorkWorkspace })))
 const TripClose = lazy(() => import('../sales/TripCloseWorkspace').then(m => ({ default: m.TripCloseWorkspace })))
 const Settlement = lazy(() => import('../sales/MixedTripWorkspace').then(m => ({ default: m.MixedTripWorkspace })))
@@ -53,6 +54,7 @@ type Access = Identity & {
   refundRole?: 'finance' | 'cashier' | 'case_checker' | null
   accountingRoles?: string[]
   owner?: boolean
+  cashDiscrepancyWork?: boolean
   tripClose?: boolean
   tripClosure?: boolean
   aSuccessor?: boolean
@@ -82,6 +84,7 @@ const routes = [
   { id: 'b-sale', label: 'Bán và giao hàng B', group: 'Hiện trường', show: (a: Access) => !!a.fieldB && a.sales },
   { id: 'visits', label: 'Viếng thăm', group: 'Hiện trường', show: (a: Access) => a.sales },
   { id: 'app05-work', label: 'Việc ngày sau và lịch sử lệnh', group: 'Vận hành', show: (a: Access) => a.tripClosure === true || a.aSuccessorReserve === true || a.app05DeliveryRecovery === true },
+  { id: 'cash-discrepancy-work', label: 'Xử lý chênh lệch nộp tiền', group: 'Vận hành', show: (a: Access) => a.cashDiscrepancyWork === true },
   { id: 'trip-close', label: 'Chuẩn bị đóng chuyến', group: 'Vận hành', show: (a: Access) => a.tripClose === true },
   { id: 'settlement', label: 'Đối soát chuyến và nộp tiền', group: '', show: (a: Access) => !!a.handoffRoles?.length },
   { id: 'advances', label: 'Tạm ứng và hoàn ứng', group: '', show: (a: Access) => !!a.advanceRole },
@@ -319,7 +322,7 @@ function Workspace() {
       authorized.access.warehouse, authorized.access.returnRole, authorized.access.fieldB,
       authorized.access.handoffRoles, authorized.access.advanceRole, authorized.access.giftRole,
       authorized.access.accountingRoles, authorized.access.adjustmentRole, authorized.access.refundRole, authorized.access.owner,
-      authorized.access.tripClose, authorized.access.tripClosure, authorized.access.aSuccessor, authorized.access.aSuccessorReserve, authorized.access.app05DeliveryRecovery, authorized.access.commercialMaker, authorized.access.commercialChecker, authorized.access.commercialB,
+      authorized.access.cashDiscrepancyWork, authorized.access.tripClose, authorized.access.tripClosure, authorized.access.aSuccessor, authorized.access.aSuccessorReserve, authorized.access.app05DeliveryRecovery, authorized.access.commercialMaker, authorized.access.commercialChecker, authorized.access.commercialB,
       authorized.access.ownerBLotWarehouse, authorized.access.ownerBAddressBinding,
       authorized.access.ownerBCashProposal, authorized.access.ownerBCashChecker])} {...authorized} offline={offline} />}
     <footer><a className="page-link" href="/dev">Công cụ DEV và UI Lab</a></footer>
@@ -437,6 +440,7 @@ function WorkArea({ access, token, offline }: Session & { offline: boolean }) {
             finance: !!access.accountingRoles?.length, returns: access.returnRole !== null,
             costs: !!access.adjustmentRole, refunds: !!access.refundRole,
           }} />}
+        {current?.id === 'cash-discrepancy-work' && <W3CCaseWork token={token} identity={access} offline={offline} />}
         {current?.id === 'trip-close' && <TripClose token={token} identity={access} offline={offline}
           tripId={trip} onTripChange={saveTrip} tripClosure={access.tripClosure === true} aSuccessor={access.aSuccessor === true} access={{
             orders: access.sales || access.warehouse, settlement: !!access.handoffRoles?.length,

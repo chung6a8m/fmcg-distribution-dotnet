@@ -188,6 +188,82 @@ public sealed partial class B01BCommandJourneyTests
                 count = winning.CountedAmount, rawCase, financialBefore = before, financialAfter = after,
                 peerBefore, peerAfter, immutableSqlError = immutable.Number,
                 race = outcomes.Select(x => new { x.Status, x.OutcomeCode, x.ReasonCode }).ToArray() });
+            // Separate append-only work evidence; retain the original CASE receipt and
+            // its unchanged financial snapshot. No approval here is a cash acceptance.
+            const string makerActor = "w3c-supervisor";
+            const string checkerActor = "w3c-checker";
+            await db.ExecuteAsync(new CommandDefinition("""
+                INSERT dbo.App02ActorRoleGrant(TenantId,ActorId,RoleCode,IsActive,ChangedBy)
+                VALUES(@Tenant,@Maker,'cashier_supervisor',1,'W3C-work-fixture'),
+                    (@Tenant,@Checker,'case_checker',1,'W3C-work-fixture');
+                INSERT dbo.App05TripOperator(TenantId,TripId,ActorId,IsActive)
+                VALUES(@Tenant,@Trip,@Maker,1),(@Tenant,@Trip,@Checker,1);
+                """,new { Tenant=tenant,Trip=trip,Maker=makerActor,Checker=checkerActor },cancellationToken:ct));
+            var worker = Principal(tenant,assignee,"trip_assignee");
+            var maker = Principal(tenant,makerActor,"cashier_supervisor");
+            var checker = Principal(tenant,checkerActor,"case_checker");
+            var assigned = Assert.Single(await B01E3W3CCaseWork.List(connections,worker,ct));
+            Assert.Equal(caseId,assigned.Original.CaseId);
+            Assert.True(assigned.CanReport);
+            Assert.False(assigned.CanApprove);
+            var work = new W3CCaseWorkInput(Guid.NewGuid(),trip,caseId,B01E3W3CCaseWork.Report,null,
+                "Independent investigation evidence", "W3C-investigation");
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(connections,cashier,work,ct));
+            var reported = await B01E3W3CCaseWork.Record(connections,worker,work,ct);
+            Assert.Equal("APPLIED",reported.Status);
+            Assert.NotNull(reported.ActionId);
+            Assert.True((await B01E3W3CCaseWork.Record(connections,worker,work,ct)).Replayed);
+            Assert.Equal("CONFLICT",(await B01E3W3CCaseWork.Record(connections,worker,
+                work with { Reason="Changed original" },ct)).Status);
+            Assert.Equal(reported.ActionId,(await B01E3W3CCaseWork.Lookup(connections,worker,trip,caseId,work.CommandId,ct))?.ActionId);
+            var proposal = new W3CCaseWorkInput(Guid.NewGuid(),trip,caseId,B01E3W3CCaseWork.Propose,reported.ActionId,
+                "Request a fresh exact recount, no posting", "W3C-recount-proposal");
+            var proposed = await B01E3W3CCaseWork.Record(connections,maker,proposal,ct);
+            W3CCaseWorkResult? approved = null;
+            if (offeredAmount==decimal.Truncate(offeredAmount))
+            {
+                Assert.Equal("APPLIED",proposed.Status);
+                var approval = new W3CCaseWorkInput(Guid.NewGuid(),trip,caseId,B01E3W3CCaseWork.Approve,proposed.ActionId,
+                    "Independent approval of recount only", "W3C-recount-approval");
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(connections,maker,approval,ct));
+                await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                    WHERE TenantId=@Tenant AND ActorId=@Maker AND RoleCode='cashier_supervisor'
+                    """,new { Tenant=tenant,Maker=makerActor },cancellationToken:ct));
+                try
+                {
+                    Assert.Equal("REJECTED",(await B01E3W3CCaseWork.Record(connections,checker,approval,ct)).Status);
+                }
+                finally
+                {
+                    await db.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App02ActorRoleGrant SET IsActive=1
+                        WHERE TenantId=@Tenant AND ActorId=@Maker AND RoleCode='cashier_supervisor'
+                        """,new { Tenant=tenant,Maker=makerActor },cancellationToken:ct));
+                }
+                approved = await B01E3W3CCaseWork.Record(connections,checker,approval,ct);
+                Assert.Equal("APPLIED",approved.Status);
+                Assert.True((await B01E3W3CCaseWork.Record(connections,checker,approval,ct)).Replayed);
+                Assert.Equal("RECOUNT_APPROVED_NOT_RECEIVED",Assert.Single(
+                    await B01E3W3CCaseWork.List(connections,checker,ct)).State);
+            }
+            else Assert.Equal("REJECTED",proposed.Status);
+            var reopened = await service.D3Report(cashier,trip,ct);
+            Assert.False(reopened.CanAccept);
+            Assert.Equal(caseId,reopened.CashDiscrepancy?.CaseId);
+            Rejected(await service.AcceptApp03CashAsync(cashier,
+                new(CashierActor,Next(),Next(),trip,offer,offeredAmount),ct),"CASH_HANDOVER_DISCREPANCY_OPEN");
+            Assert.Equal(after,await FinancialState());
+            Assert.Equal(peerAfter,await B01DSaleDigest(peer));
+            var actionImmutable=await Assert.ThrowsAsync<SqlException>(()=>db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.B01E3CashDiscrepancyAction SET Reason=N'changed' WHERE TenantId=@Tenant AND CaseId=@Case
+                """,new { Tenant=tenant,Case=caseId },cancellationToken:ct)));
+            Assert.Equal(52095,actionImmutable.Number);
+            var finalWork=Assert.Single(await B01E3W3CCaseWork.List(connections,worker,ct));
+            Assert.Equal(offeredAmount==decimal.Truncate(offeredAmount)?3:1,finalWork.History.Length);
+            observations.Add(new { stage="assigned-investigation-disposition", reported, proposed, approved,
+                finalWork, financialBefore=after, financialAfter=await FinancialState(),
+                peerBefore=peerAfter, peerAfter=await B01DSaleDigest(peer), immutableSqlError=actionImmutable.Number });
             complete = true;
         }
         finally
