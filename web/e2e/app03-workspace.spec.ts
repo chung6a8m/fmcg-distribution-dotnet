@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { captureTripUi, projectRead, tripSelector } from '../e2e-b01e3-w3c/cash-witness'
 
 const app03 = '/api/synthetic/app03'
 const c2 = '/api/synthetic/app02c2'
@@ -449,6 +450,15 @@ for (const scenario of ['discrepancy', 'accept'] as const) {
       await tab.goto('/work/settlement?trip=' + tripA)
       await login(tab, 'cashier')
       await expect(tab.getByRole('button', { name: 'Xác nhận kiểm đếm' })).toBeEnabled()
+      // Exercise the exact production W3C locator against actual React markup
+      // with the dynamic option text (including pending cash amount).
+      const selector = tripSelector(tab)
+      await expect(selector.locator('option[value="' + tripA + '"]')).toHaveCount(1)
+      await expect(selector).toHaveValue(tripA)
+      const dom = await captureTripUi(tab, tripA, offerId)
+      expect(dom).toMatchObject({ regionCount: 1, roleMatches: 1, reportVisible: true,
+        offerVisible: true, countEnabled: true, loading: false,
+        selects: [{ targetCount: 1, selectedValue: tripA, disabled: false }] })
     }
     const other = await context.newPage()
     await prepare(page)
@@ -485,3 +495,20 @@ for (const scenario of ['discrepancy', 'accept'] as const) {
     await other.close()
   })
 }
+
+
+// Explicit, isolated regression for the original F241-06 nested-label markup.
+// Do not require the legacy locator to stay broken in future Playwright releases.
+test('W3C trip locator uses accessible name rather than option label text', async ({ page }) => {
+  await page.setContent('<section aria-label="Chuyến được phân công"><label><span>Chuyến</span><select>' +
+    '<option value="">Chọn chuyến</option><option value="' + tripA + '" selected>Chuyến A · Chờ nhận 40.000 VND</option>' +
+    '</select></label></section>')
+  await expect(tripSelector(page)).toHaveCount(1)
+  await expect(tripSelector(page).locator('option[value="' + tripA + '"]')).toHaveCount(1)
+  await expect(tripSelector(page)).toHaveValue(tripA)
+  const raw = { tripId: tripA, pendingOfferId: pendingId, pendingOfferAmount: 40000, secret: 'must-not-be-copied' }
+  expect(projectRead('queue', [raw], tripA)).toEqual({ rowCount: 1, matches: [{
+    tripId: tripA, pendingOfferId: pendingId, pendingOfferAmount: 40000,
+  }] })
+  expect(() => projectRead('queue', {}, tripA)).toThrow()
+})

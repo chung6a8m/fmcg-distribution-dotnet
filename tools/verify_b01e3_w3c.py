@@ -20,6 +20,59 @@ def index(rows, key, expected):
     check(len(result) == len(rows) == len(expected) and set(result) == set(expected), "inventory " + str(expected))
     return result
 
+def verify_tab_witness(record, resolve, tenant, run_id, trip, offer, case):
+    # Preserve the original per-tab HTTP requirement, strengthened to actual
+    # allowlisted, completed-response scope. A header-only 200 is insufficient.
+    actors = {"cashier-first": "app03-cashier", "cashier-second": "app03-cashier",
+              "cashier-resume": "app03-cashier", "REPORT": "app05-assignee",
+              "PROPOSE_RECOUNT": "w3c-product-maker", "APPROVE_RECOUNT": "w3c-product-checker"}
+    def captured(raw, tab, endpoint, predicate):
+        return any(x["tab"] == tab and x["endpoint"] == endpoint and x["status"] == 200
+                   and x.get("bodyState") == "captured" and x.get("failure") is None
+                   and isinstance(x.get("body"), dict) and predicate(x["body"]) for x in raw["reads"])
+    def offer_scope(body):
+        return body.get("tripId") == trip and body.get("pendingOfferId") == offer and body.get("pendingOfferAmount") == 40000
+    for raw, tab in [(record, "cashier-first"), (record, "cashier-second"), (resolve, "cashier-resume"),
+                     *[(resolve, k) for k in ("REPORT", "PROPOSE_RECOUNT", "APPROVE_RECOUNT")]]:
+        cashier = tab.startswith("cashier-")
+        check(captured(raw, tab, "session", lambda b: b.get("tenantId") == tenant
+                       and b.get("actorId") == actors[tab] and b.get("sessionId") == run_id
+                       and (b.get("cashier") is True if cashier else b.get("caseWork") is True)),
+              "scoped browser session " + tab)
+        if cashier:
+            check(captured(raw, tab, "queue", lambda b: isinstance(b.get("matches"), list)
+                           and len(b["matches"]) == 1 and offer_scope(b["matches"][0])), "scoped browser queue " + tab)
+            check(captured(raw, tab, "report", lambda b: offer_scope(b)
+                           and (b.get("caseId") == case if tab == "cashier-resume"
+                                else b.get("caseId") is None and b.get("canAccept") is True
+                                and b.get("cashDiscrepancyEnabled") is True and b.get("assigneePresent") is True)),
+                  "scoped browser report " + tab)
+        else:
+            flag = {"REPORT": "canReport", "PROPOSE_RECOUNT": "canPropose", "APPROVE_RECOUNT": "canApprove"}[tab]
+            check(captured(raw, tab, "work", lambda b: isinstance(b.get("matches"), list)
+                           and len([m for m in b["matches"] if m.get("caseId") == case and m.get("tripId") == trip
+                                    and m.get("offerId") == offer and m.get(flag) is True]) == 1),
+                  "scoped browser case work " + tab)
+    for raw, checkpoints in [(record, {("cashier-first", "ready"), ("cashier-second", "ready")}),
+                             (resolve, {("cashier-resume", "resumed"), ("cashier-resume", "approved")})]:
+        dom = index(raw.get("dom", []), lambda x: (x["tab"], x["checkpoint"]), checkpoints)
+        for (_, phase), row in dom.items():
+            check(row.get("passed") is True and "error" not in row and row.get("regionCount") == 1
+                  and row.get("roleMatches") == 1 and row.get("reportVisible") is True and row.get("loading") is False,
+                  "committed trip UI " + phase)
+            selects = row.get("selects", [])
+            check(len(selects) == 1 and selects[0].get("targetCount") == 1 and selects[0].get("selectedValue") == trip
+                  and selects[0].get("optionValues", []).count(trip) == 1, "native selected trip " + phase)
+            if phase == "ready":
+                check(row.get("offerVisible") is True and row.get("countEnabled") is True
+                      and selects[0].get("disabled") is False, "count-ready UI")
+            elif phase == "approved":
+                check(row.get("caseVisible") is True and row.get("recountEnabled") is True
+                      and selects[0].get("disabled") is False, "approved recount UI")
+            else:
+                check(row.get("caseVisible") is True and row.get("recoveryVisible") is True, "resumed original UI")
+
+
 def main():
     files = list(Path("TestResults/b01e3-w3c").glob("*/w3c-review.json"))
     check(len(files) == 1, "one current owned report required")
@@ -83,6 +136,7 @@ def main():
         check(r["posts"]==2 and r["lookups"]==0 and r["secondTab"] and r["requestJson"]==r["replayJson"],"lost ACK and exact second-tab replay")
         check(z["posts"]==0 and z["lookups"]==1 and r["caseId"]==z["caseId"] and r["requestJson"]==z["requestJson"],"Stop/Resume original")
         case=r["caseId"]
+        verify_tab_witness(r, z, t, d["runId"], trip, offer_id, case)
         check(body["offerId"]==offer_id and body["tripId"]==trip and body["expectedOfferedAmount"]==40000 and body["countedAmount"]==(0 if t=="tenant-a" else 41000) and body["counted"] is True and body["assignee"]=="app05-assignee","actual original count")
         for outcome,replayed in ((r["outcome"],False),(r["replay"],True),(z["lookup"],True)):
             check(outcome["status"]=="APPLIED" and outcome["sourceId"]==case and outcome["outcomeCode"]=="CASH_HANDOVER_DISCREPANCY_RECORDED" and outcome["replayed"] is replayed,"original result")
