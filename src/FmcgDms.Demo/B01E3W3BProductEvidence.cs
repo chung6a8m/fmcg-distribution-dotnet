@@ -78,15 +78,17 @@ internal static class B01E3W3BProductEvidence
     }
 
 
-    internal static async Task Run(string root, string source, bool w3c = false)
+    internal static async Task Run(string root, string source, bool w3c = false, bool w3d = false)
     {
+        if (w3d && !w3c) throw new ArgumentException("W3D requires W3C continuity.");
         var run = new DemoRun(Guid.NewGuid().ToString("N"));
         string folder = Directory.CreateDirectory(w3c
-            ? Path.Combine(root, "TestResults", "b01e3-w3c", run.Id, "w3b-preparation")
+            ? Path.Combine(root, "TestResults", w3d ? "b01e3-w3d" : "b01e3-w3c", run.Id, "w3b-preparation")
             : Path.Combine(root, "TestResults", "b01e3-w3b", run.Id)).FullName;
         var w3cEvidence = w3c ? new B01E3W3CProductEvidence(root, run, Directory.GetParent(folder)!.FullName) : null;
+        var w3dEvidence = w3d ? new B01E3W3DIntegratedEvidence(run, Directory.GetParent(folder)!.FullName) : null;
         string script = Path.Combine(root, "scripts", "Run-App03Dev.ps1");
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(w3c ? 12 : 7));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(w3d ? 15 : w3c ? 12 : 7));
         var ct = deadline.Token;
         Task? hostTask = null;
         App03DevHost? live = null;
@@ -168,6 +170,9 @@ internal static class B01E3W3BProductEvidence
                 live = await w3cEvidence.Execute(live,
                     subjects.Select(x => new B01E3W3CProductEvidence.Subject(x.Tenant,x.Actor,x.Trip)).ToArray(),
                     async host => { await Stop(host); live=null; live=await Open("Resume",true); return live; },ct);
+            if (w3dEvidence is not null)
+                await w3dEvidence.Execute(live, subjects.Select(x => new B01E3W3DIntegratedEvidence.Subject(
+                    x.Tenant,x.Trip,x.Warehouse,x.Sku,x.Vehicle,x.Right)).ToArray(),ct);
             await Stop(live); live = null;
             completed = true;
         }
@@ -203,6 +208,8 @@ internal static class B01E3W3BProductEvidence
                 await WriteReport("w3b-review.json");
                 if(w3cEvidence is not null)
                     await w3cEvidence.WriteReport(source,completed,removed,processes,stops,databases);
+                if (w3dEvidence is not null)
+                    await w3dEvidence.WriteReport(source,completed,removed,originalFailure?.GetType().Name);
             }
             catch (Exception ex) { cleanupError ??= ex; }
             if (cleanupError is not null)
