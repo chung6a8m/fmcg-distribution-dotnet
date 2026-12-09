@@ -97,7 +97,8 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
             observations.Add(new { s.Tenant, stage = "readiness", response = readiness });
             Require(readiness.Status == 200 && readiness.Body.GetProperty("tripId").GetGuid() == s.Trip
                 && !readiness.Body.GetProperty("canClose").GetBoolean(), "closure readiness before finance");
-            Require(replayed.SequenceEqual(await Capture(ct)), "readiness mutated business state");
+            var afterReadiness = await Capture(ct);
+            Require(replayed.SequenceEqual(afterReadiness), "readiness mutated business state");
             journeys.Add(new { subject = s, before, after, start, committed, replayed, exact });
         }
         finished = true;
