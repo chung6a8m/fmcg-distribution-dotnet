@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 from uuid import UUID
+from xml.etree import ElementTree
 
 import verify_b01e3_w3c as w3c
 
@@ -38,7 +39,7 @@ def index(rows):
 
 
 def verify(d, parent):
-    check(d["schema"] == "B01E3_W3D_HANDOFF_SLICE_V1" and
+    check(d["schema"] == "B01E3_W3D_HANDOFF_SLICE_V2" and
           d["status"] == "SLICE_COMPLETE" and d["integratedAcceptance"] == "NOT_VERIFIED"
           and d["removed"] is True and d["failureType"] is None, "slice status")
     for k in ("source", "sourceHeadSha", "workflowRunId", "workflowAttempt", "runId"):
@@ -56,7 +57,7 @@ def verify(d, parent):
         t, trip = subject["tenant"], subject["trip"]
         exact = t == "tenant-a"
         check(j["exact"] is exact, "arm")
-        for field in ("trip", "warehouse", "sku", "vehicle", "right"):
+        for field in ("trip", "warehouse", "sku", "vehicle", "right", "saleSource"):
             check(UUID(subject[field]).int != 0, "subject identity")
         resolved = [s for s in parent["sql"] if s["tenant"] == t and s["phase"] == "resolved"]
         check(len(resolved) == 1 and resolved[0]["trip"] == trip, "W3C resolved trip continuity")
@@ -81,7 +82,7 @@ def verify(d, parent):
         check(after == final, "literal post-return facts " + t)
         start, committed, replayed = map(index, (j["start"], j["committed"], j["replayed"]))
         check(all(start[k] == committed[k] for k in start if k[0] != t), "peer unchanged")
-        check(committed == replayed, "replay unchanged")
+        check(committed == replayed == index(j["afterReadiness"]), "replay and readiness unchanged")
         if not exact:
             check(all(start[k] == committed[k] for k in start if k[1] != "BusinessCommand"),
                   "rejection business digests")
@@ -109,6 +110,66 @@ def verify(d, parent):
               and ready["body"]["canClose"] is False, "closure still blocked")
 
 
+def verify_finance(d, root):
+    f = d["finance"]
+    journey = next(j for j in d["journeys"] if j["subject"]["tenant"] == "tenant-a")
+    check(f["subject"] == journey["subject"], "D4 original subject")
+    delivery, line = UUID(f["deliveryId"]), UUID(f["sourceLineId"])
+    before, after = f["before"], f["after"]
+    check(len(before["source"]) == 1 and before["source"] == after["source"],
+          "one immutable original D4 source")
+    s = before["source"][0]
+    check(UUID(s["DeliveryId"]) == delivery and UUID(s["SourceLineId"]) == line and
+          UUID(s["BusinessSourceId"]) == UUID(journey["subject"]["saleSource"]) and
+          UUID(s["TripId"]) == UUID(journey["subject"]["trip"]), "D4 source identity")
+    check(all(before[k] == [] for k in ("receipts", "postings", "reportLines", "journal")),
+          "no seeded finance effects")
+    check(len(after["receipts"]) == len(after["postings"]) == 1 and
+          after["reportLines"] == [] and len(after["journal"]) == 2, "finance inventory")
+    receipt, posting = after["receipts"][0], after["postings"][0]
+    check(UUID(receipt["DeliveryId"]) == delivery and
+          UUID(receipt["SourceLineId"]) == UUID(posting["SourceLineId"]) == line and
+          UUID(posting["ReceiptId"]) == UUID(receipt["Id"]) and
+          posting["Kind"] == "BASE" and posting["Mapping"] == "DELIVERY", "finance SQL keys")
+    expected = dict(Quantity=2, Gross=40000, Ar=0, Cost=24000)
+    for row in (s, receipt, posting):
+        check(all(row[k] == val for k, val in expected.items()), "literal D4 amounts")
+    browser_dir = root / "w3d-finance" / "tenant-a"
+    browser = json.loads((browser_dir / "browser.json").read_text(encoding="utf-8"))
+    check(browser == f["browser"] and browser["status"] == "PASS" and
+          browser["runId"] == d["runId"] and browser["tenant"] == "tenant-a" and
+          UUID(browser["trip"]) == UUID(journey["subject"]["trip"]) and
+          UUID(browser["delivery"]) == delivery and UUID(browser["sourceLine"]) == line,
+          "standalone browser scope")
+    cases = ElementTree.parse(browser_dir / "junit.xml").findall(".//testcase")
+    check(len(cases) == 1 and not any(c.find(k) is not None for c in cases
+          for k in ("failure", "error", "skipped")), "actual Chromium test")
+    calls = browser["calls"]
+    check([c["operation"] for c in calls] == ["receive", "post"], "browser command inventory")
+    for call, status, row, journal in zip(calls, ("RECEIVED", "POSTED"), (receipt, posting), after["journal"]):
+        check(call["httpStatus"] == 200 and call["response"]["status"] == status and
+              UUID(call["response"]["sourceLineId"]) == line and
+              UUID(call["response"]["id"]) == UUID(row["Id"]) and
+              call["request"]["transportId"] == journal["TransportId"] and
+              journal["Operation"].lower() == call["operation"] and
+              journal["Outcome"] == "COMMITTED" and UUID(journal["SourceLineId"]) == line,
+              "browser command, SQL journal and acknowledgement")
+    check(index(f["businessBefore"]) == index(f["businessAfter"]), "D4 does not post application ledgers")
+    peer_tables = {"d4accounting.Receipt", "d4accounting.Posting", "d4accounting.Journal",
+                   "d4app.AccountingReport", "d4app.AccountingReportLine", "d4app.AccountingCase",
+                   "d4app.AccountingCorrection"}
+    for rows in (f["peerBefore"], f["peerAfter"]):
+        check(len(rows) == len(peer_tables) and {r["table"] for r in rows} == peer_tables and
+              all(r["tenant"] == "tenant-b" and type(r["rows"]) is int and r["rows"] >= 0 and
+                  re.fullmatch("[a-fA-F0-9]{64}", r["sha256"]) for r in rows), "peer D4 inventory")
+    check(f["peerBefore"] == f["peerAfter"], "peer D4 unchanged")
+    readiness = f["readiness"]
+    check(readiness["status"] == 200 and readiness["body"]["canClose"] is False and
+          UUID(readiness["body"]["tripId"]) == UUID(journey["subject"]["trip"]) and
+          any(w["sourceKind"] == "D4_RECONCILIATION" and UUID(w["sourceId"]) == line
+              for w in readiness["body"]["work"]), "posting does not reconcile or close")
+
+
 def main(root=Path("TestResults/b01e3-w3d")):
     w3c.main(root)
     files = list(root.glob("*/w3d-slice-review.json"))
@@ -120,7 +181,8 @@ def main(root=Path("TestResults/b01e3-w3d")):
                    ("workflowRunId", "GITHUB_RUN_ID"), ("workflowAttempt", "GITHUB_RUN_ATTEMPT")):
         check(d[k] == os.environ[env], "exact provenance " + k)
     verify(d, json.loads((p.parent / "w3c-review.json").read_text(encoding="utf-8")))
-    print("W3D handoff slice only: exact return/release, unresolved mismatch, replay and peer SQL checked; full integrated acceptance NOT_VERIFIED.")
+    verify_finance(d, p.parent)
+    print("W3D handoff/finance slice only: exact return/release, mismatch fence, replay, original D4 browser receipt/post and peer SQL checked; reconciliation, closure and full integrated acceptance NOT_VERIFIED.")
 
 
 if __name__ == "__main__":

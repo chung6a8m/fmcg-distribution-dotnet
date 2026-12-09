@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Dapper;
@@ -8,9 +11,9 @@ namespace FmcgDms.Demo;
 
 // W3D first slice only: continue W3C's real owned session, never create
 // another sale/offer, reset data, seed a posting or lift the admission fence.
-internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
+internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, string root)
 {
-    internal sealed record Subject(string Tenant, Guid Trip, Guid Warehouse, Guid Sku, Guid Vehicle, Guid Right);
+    internal sealed record Subject(string Tenant, Guid Trip, Guid Warehouse, Guid Sku, Guid Vehicle, Guid Right, Guid SaleSource);
     private sealed record Reply(int Status, JsonElement Body);
     private sealed record Facts(decimal MainQty, decimal MainCost, decimal VehicleQty, decimal VehicleCost,
         decimal Granted, decimal Consumed, decimal Released, decimal NeverLoaded, decimal Returned,
@@ -29,6 +32,7 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
     private readonly List<object> journeys = [];
     private readonly List<object> observations = [];
     private bool finished;
+    private object? finance;
 
     internal async Task Execute(App03DevHost host, Subject[] subjects, CancellationToken ct)
     {
@@ -99,9 +103,147 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
                 && !readiness.Body.GetProperty("canClose").GetBoolean(), "closure readiness before finance");
             var afterReadiness = await Capture(ct);
             Require(replayed.SequenceEqual(afterReadiness), "readiness mutated business state");
-            journeys.Add(new { subject = s, before, after, start, committed, replayed, exact });
+            journeys.Add(new { subject = s, before, after, start, committed, replayed, afterReadiness, exact });
         }
+        finance = await VerifyFinance(host, subjects.Single(s => s.Tenant == "tenant-a"), ct);
         finished = true;
+    }
+
+    // The first downstream browser slice posts only the original exact-cash
+    // B delivery. D4 reconciliation and APP-05 closure require a valid later
+    // cutoff in the same business day; a posted source is not reconciled.
+    private sealed record FinanceSnapshot(JsonElement Source, JsonElement Receipts,
+        JsonElement Postings, JsonElement ReportLines, JsonElement Journal);
+
+    private async Task<object> VerifyFinance(App03DevHost host, Subject s, CancellationToken ct)
+    {
+        await run.Verify(s.Tenant, app03Session: true);
+        await using var db = new SqlConnection(run.Connection(s.Tenant));
+        var beforeSource = await ReadRows(db, """
+            SELECT c.DeliveryId,c.SourceLineId,c.OccurredAt,c.RecordedAt,c.Quantity,c.Gross,c.Ar,c.Cost,c.Hash,
+                d.BusinessSourceId,d.TripId
+            FROM d4app.CommittedSource c JOIN dbo.SaleDelivery d
+                ON d.Id=c.DeliveryId AND d.BusinessSourceLineId=c.SourceLineId
+            WHERE d.TenantId=@Tenant AND d.TripId=@Trip AND d.BusinessSourceId=@SaleSource
+            """, s, ct);
+        Require(beforeSource.GetArrayLength() == 1, "one original D4 source");
+        var line = beforeSource[0];
+        Guid deliveryId = line.GetProperty("DeliveryId").GetGuid();
+        Guid sourceLineId = line.GetProperty("SourceLineId").GetGuid();
+        Require(line.GetProperty("Quantity").GetDecimal() == 2 && line.GetProperty("Gross").GetDecimal() == 40000
+            && line.GetProperty("Ar").GetDecimal() == 0 && line.GetProperty("Cost").GetDecimal() == 24000,
+            "D4 source amounts");
+        var before = await ReadFinance(db, s, deliveryId, sourceLineId, ct);
+        Require(before.Receipts.GetArrayLength() == 0 && before.Postings.GetArrayLength() == 0
+            && before.ReportLines.GetArrayLength() == 0 && before.Journal.GetArrayLength() == 0,
+            "D4 source has no prior finance effects");
+        var businessBefore = await Capture(ct);
+        var peerBefore = await CapturePeerFinance(ct);
+        string browserFolder = Directory.CreateDirectory(Path.Combine(folder, "w3d-finance", s.Tenant)).FullName;
+        var info = new ProcessStartInfo("node") { WorkingDirectory = Path.Combine(root, "web"),
+            UseShellExecute = false, CreateNoWindow = true };
+        foreach (var arg in new[] { "node_modules/@playwright/test/cli.js", "test",
+            "--config", "playwright.b01e3-w3d-finance.config.ts" }) info.ArgumentList.Add(arg);
+        info.Environment["APP02C1_WEB_URL"] = host.WebUrl;
+        info.Environment["APP02C1_RUN_ID"] = run.Id;
+        info.Environment["B01W3D_FINANCE_DIR"] = browserFolder;
+        info.Environment["B01W3D_TRIP"] = s.Trip.ToString("D");
+        info.Environment["B01W3D_DELIVERY"] = deliveryId.ToString("D");
+        info.Environment["B01W3D_SOURCE_LINE"] = sourceLineId.ToString("D");
+        info.Environment["APP03_ACCOUNTANT_TOKEN"] = host.FinanceCredentials!["ACCOUNTANT"];
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("W3D finance Chromium unavailable.");
+        try
+        {
+            await process.WaitForExitAsync(ct);
+            Require(process.ExitCode == 0, "W3D finance Chromium failed");
+        }
+        finally
+        {
+            if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+        }
+        var browser = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(
+            Path.Combine(browserFolder, "browser.json"), ct), Json);
+        Require(browser.GetProperty("status").GetString() == "PASS" && browser.GetProperty("runId").GetString() == run.Id
+            && browser.GetProperty("tenant").GetString() == s.Tenant && browser.GetProperty("trip").GetGuid() == s.Trip
+            && browser.GetProperty("delivery").GetGuid() == deliveryId
+            && browser.GetProperty("sourceLine").GetGuid() == sourceLineId, "finance browser scope");
+        var after = await ReadFinance(db, s, deliveryId, sourceLineId, ct);
+        Require(JsonElement.DeepEquals(before.Source, after.Source)
+            && after.Receipts.GetArrayLength() == 1 && after.Postings.GetArrayLength() == 1
+            && after.ReportLines.GetArrayLength() == 0 && after.Journal.GetArrayLength() == 2,
+            "one receipt, one base posting, no reconciliation");
+        var receipt = after.Receipts[0];
+        var posting = after.Postings[0];
+        Require(receipt.GetProperty("DeliveryId").GetGuid() == deliveryId
+            && receipt.GetProperty("SourceLineId").GetGuid() == sourceLineId
+            && posting.GetProperty("SourceLineId").GetGuid() == sourceLineId
+            && posting.GetProperty("ReceiptId").GetGuid() == receipt.GetProperty("Id").GetGuid()
+            && posting.GetProperty("Kind").GetString() == "BASE"
+            && posting.GetProperty("Mapping").GetString() == "DELIVERY", "finance SQL lineage");
+        foreach (var row in new[] { receipt, posting })
+            Require(row.GetProperty("Quantity").GetDecimal() == 2 && row.GetProperty("Gross").GetDecimal() == 40000
+                && row.GetProperty("Ar").GetDecimal() == 0 && row.GetProperty("Cost").GetDecimal() == 24000,
+                "finance SQL amounts");
+        var businessAfter = await Capture(ct);
+        var peerAfter = await CapturePeerFinance(ct);
+        Require(businessBefore.SequenceEqual(businessAfter) && peerBefore.SequenceEqual(peerAfter),
+            "finance changed application business or peer D4 state");
+        var readiness = await Send(host, host.CloseCredentials!["OPS"],
+            "/api/synthetic/app05/trip-close/trips/" + s.Trip, ct);
+        Require(readiness.Status == 200 && !readiness.Body.GetProperty("canClose").GetBoolean()
+            && readiness.Body.GetProperty("work").EnumerateArray().Any(w =>
+                w.GetProperty("sourceKind").GetString() == "D4_RECONCILIATION"
+                && w.GetProperty("sourceId").GetGuid() == sourceLineId), "posting cannot substitute reconciliation");
+        return new { subject = s, deliveryId, sourceLineId, before, after, browser, businessBefore,
+            businessAfter, peerBefore, peerAfter, readiness };
+    }
+
+    private static async Task<FinanceSnapshot> ReadFinance(SqlConnection db, Subject s, Guid deliveryId,
+        Guid sourceLineId, CancellationToken ct)
+    {
+        var args = new { s.Tenant, s.Trip, s.SaleSource, DeliveryId = deliveryId, SourceLineId = sourceLineId };
+        return new(
+            await ReadRows(db, """
+                SELECT c.DeliveryId,c.SourceLineId,c.OccurredAt,c.RecordedAt,c.Quantity,c.Gross,c.Ar,c.Cost,c.Hash,
+                    d.BusinessSourceId,d.TripId
+                FROM d4app.CommittedSource c JOIN dbo.SaleDelivery d
+                    ON d.Id=c.DeliveryId AND d.BusinessSourceLineId=c.SourceLineId
+                WHERE d.TenantId=@Tenant AND d.TripId=@Trip AND d.BusinessSourceId=@SaleSource
+                    AND c.DeliveryId=@DeliveryId AND c.SourceLineId=@SourceLineId
+                """, args, ct),
+            await ReadRows(db, "SELECT * FROM d4accounting.Receipt WHERE SourceLineId=@SourceLineId", args, ct),
+            await ReadRows(db, "SELECT * FROM d4accounting.Posting WHERE SourceLineId=@SourceLineId", args, ct),
+            await ReadRows(db, "SELECT * FROM d4app.AccountingReportLine WHERE SourceLineId=@SourceLineId", args, ct),
+            await ReadRows(db, "SELECT * FROM d4accounting.Journal WHERE SourceLineId=@SourceLineId ORDER BY Id", args, ct));
+    }
+
+    private async Task<DevF01Evidence.TableState[]> CapturePeerFinance(CancellationToken ct)
+    {
+        const string tenant = "tenant-b";
+        await run.Verify(tenant, app03Session: true);
+        await using var db = new SqlConnection(run.Connection(tenant));
+        var result = new List<DevF01Evidence.TableState>();
+        foreach (var (schema, table) in new (string, string)[] {
+            ("d4accounting", "Receipt"), ("d4accounting", "Posting"), ("d4accounting", "Journal"),
+            ("d4app", "AccountingReport"), ("d4app", "AccountingReportLine"), ("d4app", "AccountingCase"),
+            ("d4app", "AccountingCorrection") })
+        {
+            var rows = (await db.QueryAsync<string>(new CommandDefinition($"""
+                SELECT (SELECT source.* FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES)
+                FROM [{schema}].[{table}] source
+                """, cancellationToken: ct))).Order(StringComparer.Ordinal).ToArray();
+            result.Add(new(tenant, schema + "." + table, rows.LongLength,
+                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(rows))))));
+        }
+        return result.ToArray();
+    }
+
+    private static async Task<JsonElement> ReadRows(SqlConnection db, string query, object args, CancellationToken ct)
+    {
+        string raw = await db.QuerySingleAsync<string>(new CommandDefinition(
+            "SELECT ISNULL((" + query + " FOR JSON PATH, INCLUDE_NULL_VALUES),N'[]')", args, cancellationToken: ct));
+        using var document = JsonDocument.Parse(raw);
+        return document.RootElement.Clone();
     }
 
     private static IEnumerable<DevF01Evidence.TableState> Peer(DevF01Evidence.TableState[] rows, Subject s) =>
@@ -167,12 +309,12 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
     internal Task WriteReport(string source, bool completed, bool removed, string? failureType) =>
         File.WriteAllTextAsync(Path.Combine(folder, "w3d-slice-review.json"), JsonSerializer.Serialize(new
         {
-            schema = "B01E3_W3D_HANDOFF_SLICE_V1", source,
+            schema = "B01E3_W3D_HANDOFF_SLICE_V2", source,
             sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
             workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
             runId = run.Id, status = finished && completed && removed ? "SLICE_COMPLETE" : "INCOMPLETE_OR_FAILED",
-            integratedAcceptance = "NOT_VERIFIED", removed, failureType, journeys, observations
+            integratedAcceptance = "NOT_VERIFIED", removed, failureType, journeys, observations, finance
         }, Json));
 
     private static void Require(bool condition, string message)
