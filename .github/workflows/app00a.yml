@@ -1236,6 +1236,16 @@ jobs:
         env:
           APP03_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python -B tools/verify_b01e3_w3c.py
+      - name: B01E.3 W3D same-session handoff slice (not full integrated acceptance)
+        shell: pwsh
+        env:
+          APP03_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/Run-App03Dev.ps1 -Action VerifyB01E3W3DIntegrated
+      - name: Fail closed on W3D handoff slice raw browser and SQL
+        shell: pwsh
+        env:
+          APP03_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python -B tools/verify_b01e3_w3d_slice.py
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -1263,6 +1273,7 @@ jobs:
             TestResults/b01e3-w2/
             TestResults/b01e3-w3b/
             TestResults/b01e3-w3c/
+            TestResults/b01e3-w3d/
           if-no-files-found: warn
       - name: Upload test evidence
         if: always()
