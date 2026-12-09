@@ -1,6 +1,8 @@
 # B01E.3-W3B — Product UI & Persistent Session
 
-Status: **PARTIAL_SOURCE_CANDIDATE / INTEGRATED_BROWSER_SQL_GATE_PENDING**.
+Status: **CLOSED / MAIN_FULL_CI_RAW_VERIFIED** (synthetic DEV only).
+
+Post-merge closeout: [PR #240 main raw review](https://github.com/chung6a8m/fmcg-distribution-dotnet/pull/240#issuecomment-7537007811), main `e0e198023bee41bf79d5539ebd078c967d72263b`. [APP-00A 48089307847 attempt 2](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/48089307847/attempts/2), 10/10 workflows, 6/6 jobs. FULL classification 16180793021 and core SQL 16182846252 from attempt 1: 856/856 TRX and 56/56 W3A SQL cells. Main APP-03 16187896874 and browser 16187248544 from attempt 2: 4/4 standalone Chromium/JUnit cases, 6/6 SQL checkpoints, 108/108 numeric cells, 72/72 source-row fields, two recomputed references, 192 digest comparisons, 14 denials, both revocations/restores and both owned DBs preserved across six distinct processes; owned cleanup. Fourteen W3B files match across archives. Six ZIPs including attempt-1 evidence match SHA-256/CRC (2,160 entries). Attempt 1 predecessor warehouse gate failed on repeated Vite PID 2672 (16180949701); attempt 2 passed unchanged. Root cause not established; retain failure. Simultaneous-tab/isolated failed-refresh residual coverage remains. No physical or production acceptance. Next: [W3C cash handover discrepancy](b01e3-w3c-cash-handover-discrepancy.md).
 Base: main `b96060d37dc66aaff23d0c34878b5ab66df2ed4f` (W3A main raw verified).
 Owner W2.01–03 remain binding. Synthetic nonce-owned ordinary successor only.
 

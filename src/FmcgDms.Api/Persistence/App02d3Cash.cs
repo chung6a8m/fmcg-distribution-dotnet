@@ -23,6 +23,9 @@ internal sealed record D3TripReport(Guid TripId, string Label, string TripStatus
     bool CanOffer, bool CanAccept, bool CanUnload)
 {
     public bool CanZeroHandoff { get; init; }
+    public bool CashDiscrepancyEnabled { get; init; }
+    public B01E3CashDiscrepancyView? CashDiscrepancy { get; init; }
+    public string[] CashDiscrepancyAssignees { get; init; } = [];
 }
 
 public sealed partial class App01dCashierUnloadService
@@ -41,7 +44,8 @@ public sealed partial class App01dCashierUnloadService
             [("TripId", request.TripId.ToString("N")),
              ("OfferId", request.OfferId.ToString("N")),
              ("CountEvidenceRef", request.CountEvidenceRef ?? "")],
-            (db, tx, tenant, actor, command, input, token) => AcceptCore(db, tx, tenant, actor, command, input, true, token),
+            (db, tx, tenant, actor, command, input, token) => AcceptCore(db, tx, tenant, actor, command, input, true, token,
+                discrepancyFence: connections.UsesApp05Successor),
             ct, d3: true);
 
     internal Task<BusinessCommandOutcome> AcceptApp03CashAsync(ClaimsPrincipal principal,
@@ -52,7 +56,7 @@ public sealed partial class App01dCashierUnloadService
             (db, tx, tenant, actor, command, input, token) => AcceptCore(db, tx, tenant, actor, command,
                 new AcceptCashHandoverCommand(input.ProducerId, input.CommandId, input.SourceNumber,
                     input.TripId, input.OfferId, "APP03-COUNT-" + command.ToString("N")),
-                true, token, input.CountedAmount), ct, d3: true);
+                true, token, input.CountedAmount, discrepancyFence: connections.UsesApp05Successor), ct, d3: true);
 
     private Task<SqlConnection> OpenD3(ClaimsPrincipal user, CancellationToken ct)
     {
@@ -210,6 +214,21 @@ public sealed partial class App01dCashierUnloadService
                 ) o
                 WHERE t.TenantId=@Tenant AND t.Id=@Trip;
                 """, new { Tenant = tenant, Trip = tripId, Actor = actor, Roles = roles }, tx, ct));
+            if (connections.UsesApp05Successor && report.PendingOfferId is Guid pending)
+            {
+                bool cashier = roles.Contains("cashier", StringComparer.Ordinal) && report.CanAccept;
+                bool openCase = await HasW3CDiscrepancy(db, tx, tenant, pending, ct);
+                if (connections.UsesOwnerB01Warehouse && cashier)
+                {
+                    report = report with
+                    {
+                        CashDiscrepancyEnabled = true,
+                        CashDiscrepancy = openCase ? await ReadW3CDiscrepancy(db, tx, tenant, tripId, pending, ct) : null,
+                        CashDiscrepancyAssignees = await W3CAssignees(db, tx, tenant, tripId, ct)
+                    };
+                }
+                if (openCase) report = report with { CanAccept = false };
+            }
             if (!connections.UsesApp03Settlement) return report;
             var stock = await db.QueryAsync<D3TripStock>(Sql("""
                 SELECT SUM(e.QuantityDelta) AS TripQuantity,b.OnHandBaseQuantity AS VehicleQuantity,

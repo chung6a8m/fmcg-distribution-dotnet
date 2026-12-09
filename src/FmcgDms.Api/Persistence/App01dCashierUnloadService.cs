@@ -388,7 +388,7 @@ public sealed partial class App01dCashierUnloadService(TenantConnections connect
 
     private static async Task<BusinessCommandOutcome> AcceptCore(
         SqlConnection db, SqlTransaction tx, string tenant, string actor,
-        Guid commandId, AcceptCashHandoverCommand req, bool d3, CancellationToken ct, decimal? countedAmount = null)
+        Guid commandId, AcceptCashHandoverCommand req, bool d3, CancellationToken ct, decimal? countedAmount = null, bool discrepancyFence = false)
     {
         if (req.OfferId == Guid.Empty || !ValidKey(req.CountEvidenceRef, 128))
             return BusinessCommandOutcome.Rejected("ACCEPT_REFERENCE_INVALID");
@@ -425,6 +425,9 @@ public sealed partial class App01dCashierUnloadService(TenantConnections connect
             WHERE TenantId=@Tenant AND OfferId=@Offer;
             """, new { Tenant = tenant, Offer = req.OfferId }, tx, ct)) != 0)
             return BusinessCommandOutcome.Rejected("OFFER_ALREADY_ACCEPTED");
+
+        if (discrepancyFence && await HasW3CDiscrepancy(db, tx, tenant, req.OfferId, ct))
+            return BusinessCommandOutcome.Rejected("CASH_HANDOVER_DISCREPANCY_OPEN");
 
         if (countedAmount is decimal counted && counted != offer.OfferedAmount)
             return BusinessCommandOutcome.Rejected("CASHIER_COUNT_NOT_VERIFIED");
