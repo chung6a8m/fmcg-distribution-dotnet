@@ -155,7 +155,7 @@ else if (app02d1)
     App02d2Routes.MapChannelBlocked(app);
 
 if (app02d3)
-    App02d3Routes.Map(app, app03Settlement);
+    App02d3Routes.Map(app, app03Settlement, tenantCatalog.UsesOwnerB01Warehouse);
 if (app02d4)
     app.Services.GetRequiredService<App02d4Runtime>().Map(app);
 

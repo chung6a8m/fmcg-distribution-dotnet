@@ -44,9 +44,10 @@ internal static class App03WorkspaceRoutes
             var ownerAccess = finance && user.HasClaim("synthetic_role", "owner")
                 ? WhenGranted(() => App03OwnerReport.Session(connections, user, ct)) : Task.FromResult<string?>(null);
             var closeReadinessAccess = App05CloseReadiness.Session(connections, user, ct);
+            var cashDiscrepancyWorkAccess = B01E3W3CCaseWork.CanAccess(connections,user,ct);
             var commercialAccess = connections.UsesApp03BusinessDay && user.HasClaim("synthetic_role", App03CommercialRules.CheckerRole)
                 ? WhenGranted(() => advancesService.CommercialCheckerSession(user, ct)) : Task.FromResult<string?>(null);
-            await Task.WhenAll(commercialAccess, closeReadinessAccess, orderAccess, returnAccess, handoffAccess, advanceAccess, giftAccess, adjustmentAccess, refundAccess, accountingAccess, ownerAccess);
+            await Task.WhenAll(commercialAccess, closeReadinessAccess, cashDiscrepancyWorkAccess, orderAccess, returnAccess, handoffAccess, advanceAccess, giftAccess, adjustmentAccess, refundAccess, accountingAccess, ownerAccess);
             var orders = await orderAccess;
             var returns = await returnAccess;
             var handoff = await handoffAccess;
@@ -58,7 +59,7 @@ internal static class App03WorkspaceRoutes
             var owner = await ownerAccess;
             var commercialChecker = await commercialAccess;
             if (orders is null && returns is null && handoff is null && advance is null && gifts is null
-                && adjustment is null && refund is null && accounting is null && owner is null && commercialChecker is null && !await closeReadinessAccess)
+                && adjustment is null && refund is null && accounting is null && owner is null && commercialChecker is null && !await closeReadinessAccess && !await cashDiscrepancyWorkAccess)
                 return Results.Forbid();
 
             return Results.Ok(new
@@ -87,6 +88,7 @@ internal static class App03WorkspaceRoutes
                 RefundRole = refund?.Role,
                 AccountingRoles = accounting ?? [],
                 Owner = owner is not null,
+                CashDiscrepancyWork = await cashDiscrepancyWorkAccess,
                 TripClose = await closeReadinessAccess,
                 TripClosure = connections.UsesApp05TripClosure && await closeReadinessAccess,
                 ASuccessor = connections.UsesApp05Successor && await closeReadinessAccess,

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { captureTripUi, projectRead, tripSelector } from '../e2e-b01e3-w3c/cash-witness'
 
 const app03 = '/api/synthetic/app03'
 const c2 = '/api/synthetic/app02c2'
@@ -400,4 +401,114 @@ test('APP-03 Finance joins the shared session and keeps settlement cases in thei
   await expect(page.getByLabel('Mã truy cập DEV')).toHaveCount(0)
   await nav(page, 'Trả hàng').click()
   await expect(page).toHaveURL(/\/work\/returns/)
+})
+
+
+// Mocked browser regression; integrated W3C SQL/lost-ACK acceptance is a separate gate.
+for (const scenario of ['discrepancy', 'accept'] as const) {
+  test('W3C shares the original ' + scenario + ' with an already-open cashier tab', async ({ page, context }) => {
+    const d3 = '/api/synthetic/app02d3'
+    const offerId = pendingId
+    const offeredAmount = scenario === 'discrepancy' ? 39999.5 : 40000
+    const originalKey = 'app03.w3c.original.v1.' + JSON.stringify(['test-run', 'tenant-a', 'cashier'])
+    let resolved = false
+    const posts: { path: string; body: string }[] = []
+    const lookups: string[] = []
+    async function prepare(tab: Page) {
+      await mockWorkspace(tab)
+      await tab.route('**/health/live', route => route.fulfill({ json: {
+        status: 'live', scope: 'APP-00A', businessWrites: false, workspaceProfile: 'APP-03.6-v1',
+      } }))
+      await tab.route('**' + app03 + '/session', route => route.fulfill({ json: {
+        tenantId: 'tenant-a', actorId: 'cashier', sessionId: 'test-run', sales: false, warehouse: false,
+        handoffRoles: ['cashier'], returnRole: null, expiresAt: Math.floor(Date.now() / 1000) + 120,
+      } }))
+      await tab.route('**' + d3 + '/trips', route => route.fulfill({ json: [{
+        tripId: tripA, label: 'Chuyến A', pendingOfferAmount: resolved ? 0 : offeredAmount,
+      }] }))
+      await tab.route('**' + d3 + '/trips/' + tripA, route => route.fulfill({ json: {
+        tripId: tripA, label: 'Chuyến A', tripStatus: 'PREPARED', custody: 40000, fund: 0,
+        arA: 0, arB: 0, mainQty: 5, mainCost: 20000, tripQty: 1, tripCost: 4000,
+        aHold: 0, bQuota: 1, soldQty: 1, cogs: 4000, customerCredit: 0, totalAllocated: 0,
+        asOfUtc: '2026-11-23T02:00:00Z', pendingOfferId: resolved ? null : offerId,
+        pendingOfferAmount: resolved ? 0 : offeredAmount, canAccept: !resolved,
+        canOffer: false, canUnload: false, cashDiscrepancyEnabled: !resolved,
+        cashDiscrepancyAssignees: ['operator'],
+      } }))
+      for (const path of ['accept', 'discrepancy']) {
+        await tab.route('**' + d3 + '/' + path, route => {
+          posts.push({ path, body: route.request().postData()! })
+          return route.abort()
+        })
+      }
+      await tab.route('**' + d3 + '/trips/' + tripA + '/commands/cashier/*', route => {
+        lookups.push(new URL(route.request().url()).pathname.split('/').at(-1)!)
+        resolved = true
+        return route.fulfill({ json: { status: 'APPLIED', sourceId: orderA,
+          outcomeCode: scenario === 'discrepancy' ? 'CASH_HANDOVER_DISCREPANCY_RECORDED' : 'CASH_HANDOVER_ACCEPTED' } })
+      })
+      await tab.goto('/work/settlement?trip=' + tripA)
+      await login(tab, 'cashier')
+      await expect(tab.getByRole('button', { name: 'Xác nhận kiểm đếm' })).toBeEnabled()
+      // Exercise the exact production W3C locator against actual React markup
+      // with the dynamic option text (including pending cash amount).
+      const selector = tripSelector(tab)
+      await expect(selector.locator('option[value="' + tripA + '"]')).toHaveCount(1)
+      await expect(selector).toHaveValue(tripA)
+      const dom = await captureTripUi(tab, tripA, offerId)
+      expect(dom).toMatchObject({ regionCount: 1, roleMatches: 1, reportVisible: true,
+        offerVisible: true, countEnabled: true, loading: false,
+        selects: [{ targetCount: 1, selectedValue: tripA, disabled: false }] })
+    }
+    const other = await context.newPage()
+    await prepare(page)
+    await prepare(other)
+    await page.getByLabel('Số tiền kiểm đếm (VND)').fill(scenario === 'discrepancy' ? '41000' : '40000')
+    await page.getByLabel('Tôi đã kiểm đếm thực tế').check()
+    if (scenario === 'discrepancy') {
+      await page.getByLabel('Bằng chứng kiểm đếm (khi chênh lệch)').fill('count-proof')
+      await page.getByLabel('Người phụ trách (khi chênh lệch)').selectOption('operator')
+      await page.getByLabel('Hạn xử lý (giờ thiết bị, khi chênh lệch)').fill('2026-11-25T12:00')
+    }
+    await page.getByRole('button', { name: 'Xác nhận kiểm đếm' }).click()
+    const recovery = (tab: Page) => tab.getByRole('region', { name: 'Khôi phục yêu cầu' })
+    await expect(recovery(page)).toBeVisible()
+    await expect(recovery(other)).toBeVisible()
+    await expect(other.getByRole('button', { name: 'Xác nhận kiểm đếm' })).toBeDisabled()
+    await expect.poll(() => posts.length).toBe(1)
+    expect(posts[0].path).toBe(scenario)
+    const body = JSON.parse(posts[0].body)
+    const journal = await other.evaluate(key => JSON.parse(localStorage.getItem(key)!), originalKey)
+    expect(journal).toEqual({ kind: scenario, ...body })
+    if (scenario === 'discrepancy') expect(body.expectedOfferedAmount).toBe(39999.5)
+    await expect(recovery(other)).toContainText(body.commandId)
+    // Wait for the first tab's aborted HTTP request to release its Web Lock.
+    await expect(recovery(page).getByRole('button', { name: 'Tra cứu yêu cầu' })).toBeEnabled()
+    await recovery(other).getByRole('button', { name: 'Tra cứu yêu cầu' }).click()
+    await expect(recovery(other)).toHaveCount(0)
+    await expect(recovery(page)).toHaveCount(0)
+    await expect.poll(() => lookups).toEqual([body.commandId])
+    expect(posts).toHaveLength(1)
+    expect(await page.evaluate(key => localStorage.getItem(key), originalKey)).toBeNull()
+    await expect(page.getByRole('button', { name: 'Xác nhận kiểm đếm' })).toHaveCount(0)
+    await expect(other.getByRole('button', { name: 'Xác nhận kiểm đếm' })).toHaveCount(0)
+    await other.close()
+  })
+}
+
+
+// Explicit, isolated regression for the original F241-06 nested-label markup.
+// Do not require the legacy locator to stay broken in future Playwright releases.
+test('W3C trip locator uses accessible name rather than option label text', async ({ page }) => {
+  await page.setContent('<section aria-label="Chuyến được phân công"><label><span>Chuyến</span><select>' +
+    '<option value="">Chọn chuyến</option><option value="' + tripA + '" selected>Chuyến A · Chờ nhận 40.000 VND</option>' +
+    '</select></label></section>')
+  await expect(tripSelector(page)).toHaveCount(1)
+  await expect(tripSelector(page).locator('option[value="' + tripA + '"]')).toHaveCount(1)
+  await expect(tripSelector(page)).toHaveValue(tripA)
+  const raw = { tripId: tripA, pendingOfferId: pendingId, pendingOfferAmount: 40000, secret: 'must-not-be-copied' }
+  expect(projectRead('queue', [raw], tripA)).toEqual({ rowCount: 1, matches: [{
+    tripId: tripA, pendingOfferId: pendingId, pendingOfferAmount: 40000,
+  }] })
+  expect(() => projectRead('queue', {}, tripA)).toThrow()
 })

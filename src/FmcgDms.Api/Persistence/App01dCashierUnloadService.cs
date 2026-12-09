@@ -388,7 +388,7 @@ public sealed partial class App01dCashierUnloadService(TenantConnections connect
 
     private static async Task<BusinessCommandOutcome> AcceptCore(
         SqlConnection db, SqlTransaction tx, string tenant, string actor,
-        Guid commandId, AcceptCashHandoverCommand req, bool d3, CancellationToken ct, decimal? countedAmount = null)
+        Guid commandId, AcceptCashHandoverCommand req, bool d3, CancellationToken ct, decimal? countedAmount = null, bool discrepancyFence = false, W3CRecountInput? recount = null)
     {
         if (req.OfferId == Guid.Empty || !ValidKey(req.CountEvidenceRef, 128))
             return BusinessCommandOutcome.Rejected("ACCEPT_REFERENCE_INVALID");
@@ -425,6 +425,9 @@ public sealed partial class App01dCashierUnloadService(TenantConnections connect
             WHERE TenantId=@Tenant AND OfferId=@Offer;
             """, new { Tenant = tenant, Offer = req.OfferId }, tx, ct)) != 0)
             return BusinessCommandOutcome.Rejected("OFFER_ALREADY_ACCEPTED");
+
+        if (discrepancyFence && recount is null && await HasW3CDiscrepancy(db, tx, tenant, req.OfferId, ct))
+            return BusinessCommandOutcome.Rejected("CASH_HANDOVER_DISCREPANCY_OPEN");
 
         if (countedAmount is decimal counted && counted != offer.OfferedAmount)
             return BusinessCommandOutcome.Rejected("CASHIER_COUNT_NOT_VERIFIED");
@@ -464,20 +467,43 @@ public sealed partial class App01dCashierUnloadService(TenantConnections connect
                 VALUES(@Tenant,@Evidence,@Trip,@Amount,@Actor,N'VERIFIED',{clock});
                 """, new { Tenant = tenant, Evidence = req.CountEvidenceRef, Trip = req.TripId,
                     Amount = countedAmount.Value, Actor = actor }, tx, ct));
-        await db.ExecuteAsync(Sql($"""
-            INSERT dbo.BusinessSource(Id,TenantId,BusinessCommandId,SourceKind,
-                SourceNumber,ActorId,TripId,OccurredAtUtc)
-            VALUES(@Source,@Tenant,@Command,N'CASH_HANDOVER_ACCEPT',
-                @Number,@Actor,@Trip,{clock});
-            INSERT dbo.BusinessSourceLine(Id,TenantId,BusinessSourceId,LineNumber,Amount)
-            VALUES(@Line,@Tenant,@Source,1,@Amount);
-            INSERT dbo.CashHandoverAcceptance(Id,TenantId,TripId,OfferId,
-                SourceLineId,EvidenceRef,AcceptedBy,AcceptedAmount,AcceptedAtUtc)
-            VALUES(@Source,@Tenant,@Trip,@Offer,@Line,@Evidence,@Actor,@Amount,{clock});
-            """, new { Source = source, Line = line, Tenant = tenant, Command = commandId,
-                Number = req.SourceNumber, Actor = actor, Trip = req.TripId,
-                Offer = req.OfferId, Evidence = req.CountEvidenceRef,
-                Amount = offer.OfferedAmount }, tx, ct));
+        if (recount is null)
+        {
+            await db.ExecuteAsync(Sql($"""
+                INSERT dbo.BusinessSource(Id,TenantId,BusinessCommandId,SourceKind,
+                    SourceNumber,ActorId,TripId,OccurredAtUtc)
+                VALUES(@Source,@Tenant,@Command,N'CASH_HANDOVER_ACCEPT',
+                    @Number,@Actor,@Trip,{clock});
+                INSERT dbo.BusinessSourceLine(Id,TenantId,BusinessSourceId,LineNumber,Amount)
+                VALUES(@Line,@Tenant,@Source,1,@Amount);
+                INSERT dbo.CashHandoverAcceptance(Id,TenantId,TripId,OfferId,
+                    SourceLineId,EvidenceRef,AcceptedBy,AcceptedAmount,AcceptedAtUtc)
+                VALUES(@Source,@Tenant,@Trip,@Offer,@Line,@Evidence,@Actor,@Amount,{clock});
+                """, new { Source = source, Line = line, Tenant = tenant, Command = commandId,
+                    Number = req.SourceNumber, Actor = actor, Trip = req.TripId,
+                    Offer = req.OfferId, Evidence = req.CountEvidenceRef,
+                    Amount = offer.OfferedAmount }, tx, ct));
+        }
+        else
+        {
+            await db.ExecuteAsync(Sql($"""
+                INSERT dbo.BusinessSource(Id,TenantId,BusinessCommandId,SourceKind,
+                    SourceNumber,ActorId,TripId,OccurredAtUtc)
+                VALUES(@Source,@Tenant,@Command,N'CASH_HANDOVER_ACCEPT',
+                    @Number,@Actor,@Trip,{clock});
+                INSERT dbo.BusinessSourceLine(Id,TenantId,BusinessSourceId,LineNumber,Amount)
+                VALUES(@Line,@Tenant,@Source,1,@Amount);
+                """, new { Source = source, Line = line, Tenant = tenant, Command = commandId,
+                    Number = req.SourceNumber, Actor = actor, Trip = req.TripId,
+                    Amount = offer.OfferedAmount }, tx, ct));
+            await InsertRecountProof(db,tx,tenant,actor,source,recount,"CASH_HANDOVER_ACCEPT",req.CountEvidenceRef,ct);
+            await db.ExecuteAsync(Sql($"""
+                INSERT dbo.CashHandoverAcceptance(Id,TenantId,TripId,OfferId,
+                    SourceLineId,EvidenceRef,AcceptedBy,AcceptedAmount,AcceptedAtUtc)
+                VALUES(@Source,@Tenant,@Trip,@Offer,@Line,@Evidence,@Actor,@Amount,{clock});
+                """,new { Source=source,Line=line,Tenant=tenant,Trip=req.TripId,Offer=req.OfferId,
+                    Evidence=req.CountEvidenceRef,Actor=actor,Amount=offer.OfferedAmount },tx,ct));
+        }
         await AddEffect(db, tx, tenant, line, "CUSTODY-OUT", "CUSTODY",
             0m, -offer.OfferedAmount, null, null, ct);
         await AddEffect(db, tx, tenant, line, "FUND-IN", "FUND",

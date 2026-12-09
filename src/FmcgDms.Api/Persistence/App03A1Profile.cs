@@ -142,6 +142,9 @@ public static class App03A1Profile
                     AND OBJECT_ID(N'dbo.App05ARemainderApproval',N'U') IS NOT NULL
                     AND OBJECT_ID(N'dbo.App05ARemainderRelease',N'U') IS NOT NULL
                     AND OBJECT_ID(N'dbo.App05ARemainderReleaseLot',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.B01E3CashDiscrepancy',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.B01E3CashDiscrepancyAction',N'U') IS NOT NULL
+                    AND OBJECT_ID(N'dbo.B01E3CashDiscrepancyRecount',N'U') IS NOT NULL
                     AND COL_LENGTH(N'dbo.SaleDelivery',N'App05BindingId') IS NOT NULL THEN 1 ELSE 0 END);
                 """, cancellationToken: ct)))
                 throw new InvalidOperationException($"{SuccessorName} requires the complete successor schema in both tenant databases.");
@@ -198,6 +201,9 @@ public static class App03A1Profile
             yield return (SuccessorName, App05AHeldExecutionSchema.Version);
             yield return (SuccessorName, App05ARemainderClosureSchema.Version);
             yield return (SuccessorName, App05ARemainderApprovalSchema.Version);
+            yield return (SuccessorName, B01E3W3CCashDiscrepancySchema.Version);
+            yield return (SuccessorName, B01E3W3CCaseWorkSchema.Version);
+            yield return (SuccessorName, B01E3W3CRecountSchema.Version);
         }
         yield return (App03GoodsReceiptSchema.Profile, App03GoodsReceiptSchema.Version);
         yield return (App03ReceiptReadinessSchema.Profile, App03ReceiptReadinessSchema.Version);

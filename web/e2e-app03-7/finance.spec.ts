@@ -133,21 +133,69 @@ async function readQueue(page: Page, role: string) {
   return response.json()
 }
 
-test('accounting preserves report provenance and marks reconciliation stale after posting', async ({ context }) => {
+test('accounting preserves report provenance and marks reconciliation stale after posting', async ({ context }, info) => {
   const reconciler = await open(context, 'RECONCILER', 'finance')
   await reconciliationWindow(reconciler, '2026-11-24T08:59:00+07:00')
   let reportRequest: { requestId: string; from: string; cutoff: string; asOf: string } | undefined
+  const witness = {
+    requestId: null as string | null,
+    postStatus: null as number | null,
+    returnedReportId: null as string | null,
+    handlerFinished: false,
+    ackAborted: false,
+    failurePhase: null as 'original-post' | 'abort' | null,
+    lookupStatuses: [] as number[],
+  }
+  let completeOriginal!: () => void
+  const originalCompleted = new Promise<void>(resolve => { completeOriginal = resolve })
+  reconciler.on('response', response => {
+    if (witness.requestId && response.request().method() === 'GET'
+      && new URL(response.url()).pathname === accounting + '/reports/' + witness.requestId) {
+      witness.lookupStatuses.push(response.status())
+    }
+  })
   await reconciler.route('**' + accounting + '/reconcile', async route => {
-    reportRequest = route.request().postDataJSON()
-    expect((await route.fetch()).ok()).toBeTruthy()
-    await route.abort()
+    try {
+      reportRequest = route.request().postDataJSON()
+      witness.requestId = reportRequest?.requestId ?? null
+      const response = await route.fetch()
+      witness.postStatus = response.status()
+      const body = await response.json() as { report?: { id?: unknown } }
+      witness.returnedReportId = typeof body?.report?.id === 'string' ? body.report.id : null
+    } catch {
+      witness.failurePhase = 'original-post'
+    } finally {
+      try {
+        await route.abort()
+        witness.ackAborted = true
+      } catch {
+        witness.failurePhase ??= 'abort'
+      } finally {
+        witness.handlerFinished = true
+        completeOriginal()
+      }
+    }
   }, { times: 1 })
-  await reconciler.getByRole('button', { name: 'Chạy đối soát' }).click()
-  await expect(reconciler.getByText(/Chưa rõ kết quả đối soát ·/)).toBeVisible()
-  await reconciler.reload()
-  await reconciler.getByRole('button', { name: 'Tra cứu báo cáo gốc' }).click()
-  expect(reportRequest?.requestId).toBeTruthy()
-  await expect(reconciler.getByText(reportRequest!.requestId, { exact: true })).toBeVisible()
+  try {
+    await reconciler.getByRole('button', { name: 'Chạy đối soát' }).click()
+    await expect(reconciler.getByText(/Chưa rõ kết quả đối soát ·/)).toBeVisible()
+    // The journal is rendered before the intercepted request completes. Do not
+    // reload until the original POST and the deliberate loss of its ACK are proven.
+    await originalCompleted
+    expect(witness.failurePhase).toBeNull()
+    expect(reportRequest?.requestId).toBeTruthy()
+    expect(witness.postStatus).toBe(200)
+    expect(witness.returnedReportId).toBe(reportRequest!.requestId)
+    expect(witness.ackAborted).toBe(true)
+    await reconciler.reload()
+    await reconciler.getByRole('button', { name: 'Tra cứu báo cáo gốc' }).click()
+    await expect(reconciler.getByText(reportRequest!.requestId, { exact: true })).toBeVisible()
+    expect(witness.lookupStatuses).toContain(200)
+  } finally {
+    const file = info.outputPath('original-report-witness.json')
+    await writeFile(file, JSON.stringify(witness, null, 2))
+    await info.attach('original-report-witness', { path: file, contentType: 'application/json' })
+  }
   const replay = await reconciler.request.post(accounting + '/reconcile', { headers: auth('RECONCILER'), data: reportRequest })
   expect(replay.status(), await replay.text()).toBe(200)
   expect((await replay.json()).report.id).toBe(reportRequest!.requestId)

@@ -5,29 +5,43 @@ import './customers.css'
 
 const api = '/api/synthetic/app02d3'
 type Role = 'sales' | 'cashier' | 'warehouse'
-type Kind = 'offer' | 'accept' | 'unload'
+type Kind = 'offer' | 'accept' | 'unload' | 'discrepancy' | 'recount'
 type Trip = { tripId: string; label: string; pendingOfferAmount?: number }
 type Session = { identity: Identity & { roles: Role[] }; token: string; trips: Trip[] }
 type SharedSession = Omit<Session, 'trips'>
+type Discrepancy = { caseId: string; offerId: string; offeredAmount: number; countedAmount: number;
+  difference: number; countedBy: string; evidenceRef: string; assignee: string; dueAt: string; recordedAt: string;
+  recountApprovalId?: string | null; latestRecount?: { countedAmount: number; countedBy: string; evidenceRef: string; sourceId: string } | null }
 type Report = Trip & {
   tripStatus: string; custody: number; fund: number; arA: number; arB: number
   mainQty: number; mainCost: number; tripQty: number; tripCost: number; aHold: number; bQuota: number
   soldQty: number; cogs: number; customerCredit: number; advance: number; totalAllocated: number; asOfUtc: string
   pendingOfferId?: string | null; pendingOfferAmount?: number | null
   canOffer: boolean; canAccept: boolean; canUnload: boolean; canZeroHandoff?: boolean
+  cashDiscrepancyEnabled?: boolean; cashDiscrepancy?: Discrepancy | null; cashDiscrepancyAssignees?: string[]
 }
 type Base = { producerId: string; commandId: string; sourceNumber: string; tripId: string }
+type DiscrepancyCommand = Base & { kind: 'discrepancy'; offerId: string; expectedOfferedAmount: number;
+  countedAmount: number; currency: 'VND'; counted: true; evidenceRef: string; assignee: string; dueAt: string }
+type CashCountCommand = Base & { kind: 'accept'; offerId: string; countedAmount: number }
+type RecountCommand = Base & { kind: 'recount'; offerId: string; caseId: string; approvalId: string;
+  expectedOfferedAmount: number; countedAmount: number; currency: 'VND'; counted: true; evidenceRef: string }
+type W3COriginal = DiscrepancyCommand | CashCountCommand | RecountCommand
 type Command =
   | (Base & { kind: 'offer'; offeredAmount: number })
   | (Base & { kind: 'accept'; offerId: string; countEvidenceRef: string })
-  | (Base & { kind: 'accept'; offerId: string; countedAmount: number })
+  | CashCountCommand
   | (Base & { kind: 'unload' })
+  | DiscrepancyCommand
+  | RecountCommand
 type Outcome = { status: string; outcomeCode?: string; reasonCode?: string | null; sourceId?: string | null }
 
 const disposition: Record<Kind, string> = {
   offer: 'Đã gửi đề nghị nộp tiền.',
   accept: 'Đã ghi nhận thủ quỹ nhận tiền.',
   unload: 'Đã trả hàng tồn xe về kho.',
+  discrepancy: 'Đã lập hồ sơ chênh lệch. Chưa ghi nhận nhập quỹ.',
+  recount: 'Đã ghi kết quả kiểm đếm lại.',
 }
 const rejection: Record<string, string> = {
   CASH_HANDOVER_PENDING: 'Đề nghị nộp tiền đang chờ thủ quỹ nhận.',
@@ -35,6 +49,13 @@ const rejection: Record<string, string> = {
   CUSTODY_INSUFFICIENT: 'Số tiền đề nghị vượt số tiền thực giữ.',
   CUSTODY_NOT_SETTLED: 'Còn tiền chưa nộp quỹ.',
   CASHIER_COUNT_NOT_VERIFIED: 'Chứng cứ kiểm đếm chưa khớp đề nghị.',
+  CASH_HANDOVER_DISCREPANCY_OPEN: 'Đề nghị có hồ sơ chênh lệch chưa xử lý. Không được nhập quỹ.',
+  W3C_DISCREPANCY_INPUT_INVALID: 'Kiểm tra số tiền, xác nhận đếm, bằng chứng và hạn xử lý.',
+  W3C_ASSIGNEE_NOT_IN_SCOPE: 'Người phụ trách không còn được phân công.',
+  W3C_OFFER_AMOUNT_CHANGED: 'Đề nghị đã thay đổi. Tải lại số liệu.',
+  W3C_RECOUNT_INPUT_INVALID: 'Kiểm tra số tiền và bằng chứng kiểm đếm lại.',
+  W3C_RECOUNT_APPROVAL_OR_EVIDENCE_INVALID: 'Phê duyệt đã thay đổi, không còn hiệu lực hoặc bằng chứng bị trùng.',
+  W3C_DUE_AT_INVALID: 'Hạn xử lý phải sau thời điểm nghiệp vụ.',
   CASHIER_MUST_BE_INDEPENDENT: 'Cần thủ quỹ độc lập với người gửi đề nghị.',
   OFFER_ALREADY_ACCEPTED: 'Đề nghị đã được nhận.',
   TRIP_ALREADY_UNLOADED: 'Chuyến đã trả hàng tồn xe.',
@@ -61,6 +82,43 @@ function watchOnline(update: () => void) {
 
 function pendingKey(identity: Identity) {
   return 'app02d3.pending.v1.' + JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])
+}
+
+const w3cKey = (identity: Identity) =>
+  'app03.w3c.original.v1.' + JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])
+const wholeVnd = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n)
+  && n >= 0 && n <= 999_999_999_999_999
+// The expected amount is the immutable D3 offer, not a physical count.
+// D3 supports decimal(19,4); never round an existing fractional offer to create a CASE.
+const validOfferedAmount = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n)
+  && n > 0 && n <= 999_999_999_999_999
+function validW3COriginal(c: Command, identity: Identity): c is W3COriginal {
+  if (!c || (c.kind !== 'discrepancy' && c.kind !== 'recount' && !(c.kind === 'accept' && 'countedAmount' in c))) return false
+  if (c.producerId !== identity.actorId || !uuid.test(c.commandId) || !uuid.test(c.sourceNumber)
+    || !uuid.test(c.tripId) || !uuid.test(c.offerId) || !wholeVnd(c.countedAmount)) return false
+  const keys = Object.keys(c).sort().join(',')
+  if (c.kind === 'accept') return c.countedAmount > 0
+    && keys === 'commandId,countedAmount,kind,offerId,producerId,sourceNumber,tripId'
+  if (c.kind === 'recount') return keys === 'approvalId,caseId,commandId,counted,countedAmount,currency,evidenceRef,expectedOfferedAmount,kind,offerId,producerId,sourceNumber,tripId'
+    && uuid.test(c.approvalId) && uuid.test(c.caseId) && wholeVnd(c.expectedOfferedAmount) && c.expectedOfferedAmount > 0
+    && c.currency === 'VND' && c.counted === true && typeof c.evidenceRef === 'string'
+    && c.evidenceRef === c.evidenceRef.trim() && c.evidenceRef.length > 0 && c.evidenceRef.length <= 256
+  return keys === 'assignee,commandId,counted,countedAmount,currency,dueAt,evidenceRef,expectedOfferedAmount,kind,offerId,producerId,sourceNumber,tripId'
+    && validOfferedAmount(c.expectedOfferedAmount)
+    && c.countedAmount !== c.expectedOfferedAmount && c.currency === 'VND' && c.counted === true
+    && typeof c.evidenceRef === 'string' && c.evidenceRef === c.evidenceRef.trim()
+    && c.evidenceRef.length > 0 && c.evidenceRef.length <= 256
+    && typeof c.assignee === 'string' && c.assignee.length > 0 && c.assignee.length <= 128
+    && typeof c.dueAt === 'string' && Number.isFinite(Date.parse(c.dueAt))
+}
+function w3cJournal(identity: Identity): { original: W3COriginal | null; invalid: boolean } {
+  try {
+    const raw = localStorage.getItem(w3cKey(identity))
+    if (raw === null) return { original: null, invalid: false }
+    const command = JSON.parse(raw) as Command
+    return validW3COriginal(command, identity)
+      ? { original: command, invalid: false } : { original: null, invalid: true }
+  } catch { return { original: null, invalid: true } }
 }
 
 function restore(identity: Identity): Command | null {
@@ -111,7 +169,8 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
   const [notice, setNotice] = useState('')
   const active = useRef(false)
   const [reload, setReload] = useState(0)
-  const entryTrip = useRef(pending?.tripId ?? startTrip)
+  const entryTrip = useRef((workspaceSession ? w3cJournal(workspaceSession.identity).original?.tripId : undefined)
+    ?? pending?.tripId ?? startTrip)
   const reportRequest = useRef(0)
   const validatedReport = useRef<{ request: number; data: Report | null } | null>(null)
   const [queueState, setQueueState] = useState<'loading' | 'ready' | 'invalid'>('loading')
@@ -119,7 +178,15 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
   const online = useSyncExternalStore(watchOnline, () => navigator.onLine)
   const blocked = busy || !online
   const selectingBlocked = blocked || (integrated && queueState !== 'ready')
-  const writesBlocked = selectingBlocked || pending !== null
+  const journalIdentity = workspaceSession?.identity ?? session?.identity
+  const journalKey = journalIdentity ? w3cKey(journalIdentity) : null
+  const [, setJournalRevision] = useState(0)
+  const w3cState = journalIdentity ? w3cJournal(journalIdentity) : { original: null, invalid: false }
+  const w3cScoped = report?.cashDiscrepancyEnabled === true || !!w3cState.original
+  const w3cBlocked = (w3cState.invalid && (w3cScoped || (integrated && journalIdentity?.roles.includes('cashier'))))
+    || (w3cScoped && !navigator.locks)
+  const recovery = w3cState.original ?? pending
+  const writesBlocked = selectingBlocked || recovery !== null || !!w3cBlocked
 
   const refreshQueue = useCallback(() => {
     reportRequest.current++
@@ -131,6 +198,19 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
   useEffect(() => {
     if (integrated) return watchOnline(refreshQueue)
   }, [integrated, refreshQueue])
+
+  // localStorage is the shared source of truth for W3C recovery. A tab
+  // that was already open must acquire and release the same recovery UI.
+  useEffect(() => {
+    if (!journalKey) return
+    const changed = (event: StorageEvent) => {
+      if (event.key !== journalKey && event.key !== null) return
+      setJournalRevision(value => value + 1)
+      if (integrated) refreshQueue()
+    }
+    window.addEventListener('storage', changed)
+    return () => window.removeEventListener('storage', changed)
+  }, [journalKey, integrated, refreshQueue])
 
   useEffect(() => {
     if (!workspaceSession || !online) return
@@ -218,18 +298,43 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
       setPending(saved)
       setSource('')
       setNotice(trips.length ? '' : 'Phiên này chưa được phân công chuyến.')
-      await showTrip(next, trips.find(item => item.tripId === saved?.tripId)?.tripId ?? trips[0]?.tripId ?? '')
+      const recoverTrip = w3cJournal(identity).original?.tripId ?? saved?.tripId
+      await showTrip(next, trips.find(item => item.tripId === recoverTrip)?.tripId ?? trips[0]?.tripId ?? '')
     })
   }
 
-  function resolve(command: Command, lookup: boolean, fresh = false) {
+  function resolve(command: Command, lookup: boolean, fresh = false, shared = false) {
     const current = workspaceSession ?? session
     if (!current) return
     const { token, identity } = current
     void work(async () => {
-      if (!lookup) {
-        rememberPending(pendingKey(identity), command)
-        setPending(command)
+      const send = async () => {
+      const stored = w3cJournal(identity)
+      if (shared) {
+        if (stored.invalid || !validW3COriginal(command, identity)
+          || (fresh ? !!stored.original || !!pendingJson(pendingKey(identity))
+            : !stored.original || JSON.stringify(stored.original) !== JSON.stringify(command))) {
+          setJournalRevision(value => value + 1)
+          setNotice('Không thể xác minh yêu cầu kiểm đếm gốc. Giữ nguyên dữ liệu đã lưu.')
+          return
+        }
+        if (fresh && !lookup) {
+          localStorage.setItem(w3cKey(identity), JSON.stringify(command))
+          if (localStorage.getItem(w3cKey(identity)) !== JSON.stringify(command)) throw new Error('W3C journal readback')
+          setJournalRevision(value => value + 1)
+        }
+      } else {
+        // An unresolved shared count must not be bypassed by a legacy action
+        // or a stale tab. The legacy journal is unchanged for other profiles.
+        if (stored.original || (stored.invalid && (report?.cashDiscrepancyEnabled
+          || (integrated && identity.roles.includes('cashier'))))) {
+          setJournalRevision(value => value + 1)
+          setNotice('Tra cứu yêu cầu kiểm đếm đã lưu trước.'); return
+        }
+        if (!lookup) {
+          rememberPending(pendingKey(identity), command)
+          setPending(command)
+        }
       }
       setSource('')
       try {
@@ -250,10 +355,24 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
         }
         if (result.status !== 'REJECTED' && !(result.status === 'APPLIED' && result.sourceId))
           throw new Error('Missing durable command outcome')
-        forgetPending(pendingKey(identity), command.commandId)
-        setPending(null)
+        if (shared) {
+          const expected = command.kind === 'discrepancy' ? 'CASH_HANDOVER_DISCREPANCY_RECORDED'
+            : command.kind === 'recount' && command.countedAmount !== command.expectedOfferedAmount
+              ? 'CASH_HANDOVER_RECOUNT_MISMATCH_RECORDED' : 'CASH_HANDOVER_ACCEPTED'
+          if (result.status === 'APPLIED' && result.outcomeCode !== expected)
+            throw new Error('Unexpected W3C outcome')
+          if (localStorage.getItem(w3cKey(identity)) !== JSON.stringify(command)) throw new Error('W3C original changed')
+          localStorage.removeItem(w3cKey(identity))
+          if (localStorage.getItem(w3cKey(identity)) !== null) throw new Error('W3C journal not cleared')
+          setJournalRevision(value => value + 1)
+        } else {
+          forgetPending(pendingKey(identity), command.commandId)
+          setPending(null)
+        }
         const message = result.status === 'APPLIED'
-          ? result.outcomeCode === 'TRIP_HANDOFF_RECONCILING' ? 'Đã ghi bàn giao chuyến để đối soát.' : disposition[command.kind]
+          ? result.outcomeCode === 'TRIP_HANDOFF_RECONCILING' ? 'Đã ghi bàn giao chuyến để đối soát.'
+            : result.outcomeCode === 'CASH_HANDOVER_RECOUNT_MISMATCH_RECORDED' ? 'Vẫn chênh lệch. Đã lưu bằng chứng mới, chưa nhập quỹ.'
+            : command.kind === 'recount' ? 'Đã kiểm đếm khớp và ghi nhận nhập quỹ.' : disposition[command.kind]
           : rejection[result.reasonCode ?? ''] ?? 'Yêu cầu bị từ chối' + (result.reasonCode ? ' · ' + result.reasonCode : '.')
         if (result.sourceId) setSource(result.sourceId)
         if (integrated) {
@@ -266,16 +385,24 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
           } catch { setNotice(message + ' Hãy tải lại số liệu chuyến.') }
         }
       } catch (error) {
-        if (fresh && error instanceof HttpError && [401, 403].includes(error.status)) {
+        if (!shared && fresh && error instanceof HttpError && [401, 403].includes(error.status)) {
           forgetPending(pendingKey(identity), command.commandId)
           setPending(null)
         }
         setNotice(failure(error, true))
       }
+      }
+      if (shared || report?.cashDiscrepancyEnabled || w3cJournal(identity).original) {
+        if (!navigator.locks) { setNotice('Không thể khóa yêu cầu gốc trên trình duyệt này.'); return }
+        await navigator.locks.request(w3cKey(identity), { ifAvailable: true }, async lock => {
+          if (!lock) { setNotice('Một cửa sổ khác đang xử lý yêu cầu gốc.'); return }
+          await send()
+        })
+      } else await send()
     })
   }
 
-  function submit(event: FormEvent<HTMLFormElement>, kind: Kind) {
+  function submit(event: FormEvent<HTMLFormElement>, kind: Exclude<Kind, 'discrepancy'>) {
     event.preventDefault()
     if (!session || !report || report.tripId !== trip || writesBlocked || active.current || !navigator.onLine ||
         (integrated && (validatedReport.current?.request !== reportRequest.current ||
@@ -293,12 +420,44 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
         return
       }
       resolve({ ...base, kind, offeredAmount }, false, true)
+    } else if (kind === 'recount') {
+      const c = report.cashDiscrepancy
+      const raw = String(form.get('countedAmount') ?? '')
+      const countedAmount = Number(raw)
+      const evidenceRef = String(form.get('evidenceRef') ?? '').trim()
+      if (!c?.recountApprovalId || c.offerId !== report.pendingOfferId || !wholeVnd(c.offeredAmount)
+        || !/^\d+$/.test(raw) || !wholeVnd(countedAmount) || form.get('counted') !== 'on'
+        || !evidenceRef || evidenceRef.length > 256 || evidenceRef === c.evidenceRef) {
+        setNotice('Cần kiểm đếm thực tế và bằng chứng mới.'); return
+      }
+      resolve({ ...base, kind, offerId: c.offerId, caseId: c.caseId, approvalId: c.recountApprovalId,
+        expectedOfferedAmount: c.offeredAmount, countedAmount, currency: 'VND', counted: true, evidenceRef }, false, true, true)
     } else if (kind === 'accept') {
       if (!report.pendingOfferId) return
       if (integrated) {
-        const countedAmount = Number(form.get('countedAmount'))
+        const rawCount = String(form.get('countedAmount') ?? '')
+        const countedAmount = Number(rawCount)
+        if (report.cashDiscrepancyEnabled) {
+          if (!/^\d+$/.test(rawCount) || !wholeVnd(countedAmount) || form.get('counted') !== 'on'
+            || !validOfferedAmount(report.pendingOfferAmount)) {
+            setNotice('Nhập số VND nguyên, không âm và xác nhận đã kiểm đếm.'); return
+          }
+          if (countedAmount !== report.pendingOfferAmount) {
+            const evidenceRef = String(form.get('evidenceRef') ?? '').trim()
+            const assignee = String(form.get('assignee') ?? '')
+            const due = new Date(String(form.get('dueAt') ?? ''))
+            if (!evidenceRef || evidenceRef.length > 256 || !report.cashDiscrepancyAssignees?.includes(assignee)
+              || !Number.isFinite(due.getTime()) || due.getTime() <= Date.parse(report.asOfUtc)) {
+              setNotice('Cần bằng chứng kiểm đếm, người phụ trách và hạn xử lý sau thời điểm nghiệp vụ.'); return
+            }
+            resolve({ ...base, kind: 'discrepancy', offerId: report.pendingOfferId,
+              expectedOfferedAmount: report.pendingOfferAmount, countedAmount, counted: true,
+              currency: 'VND', evidenceRef, assignee, dueAt: due.toISOString() }, false, true, true)
+            return
+          }
+        }
         if (!Number.isFinite(countedAmount) || countedAmount <= 0) return
-        resolve({ ...base, kind, offerId: report.pendingOfferId, countedAmount }, false, true)
+        resolve({ ...base, kind, offerId: report.pendingOfferId, countedAmount }, false, true, report.cashDiscrepancyEnabled === true)
       } else {
         const countEvidenceRef = String(form.get('countEvidenceRef') ?? '').trim()
         if (!countEvidenceRef || countEvidenceRef.length > 128) return
@@ -382,6 +541,28 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
           <Button type="submit" variant="primary">Gửi đề nghị nộp tiền</Button>
         </fieldset>
       </form>}
+    {report?.cashDiscrepancy && <section className="panel panel-content" aria-label="Hồ sơ chênh lệch nộp tiền">
+      <h2>Hồ sơ chênh lệch đang mở</h2>
+      <p>Đề nghị {money(report.cashDiscrepancy.offeredAmount)} · Thực đếm {money(report.cashDiscrepancy.countedAmount)}</p>
+      <p>{report.cashDiscrepancy.difference < 0 ? 'Thiếu' : 'Thừa'} {money(Math.abs(report.cashDiscrepancy.difference))}</p>
+      <p className="c3-source">Mã CASE {report.cashDiscrepancy.caseId} · Đề nghị {report.cashDiscrepancy.offerId}</p>
+      <p>Người kiểm đếm: {report.cashDiscrepancy.countedBy} · Người phụ trách: {report.cashDiscrepancy.assignee}</p>
+      <p>Hạn xử lý: {instant.format(new Date(report.cashDiscrepancy.dueAt))} · Bằng chứng: {report.cashDiscrepancy.evidenceRef}</p>
+      <p role="status">Chưa nhập quỹ; phải xử lý hồ sơ theo quy trình đối soát.</p>
+      {report.cashDiscrepancy.latestRecount && <p>Kiểm đếm lại gần nhất: {money(report.cashDiscrepancy.latestRecount.countedAmount)} · {report.cashDiscrepancy.latestRecount.countedBy} · {report.cashDiscrepancy.latestRecount.evidenceRef}</p>}
+      {integrated && canPost && report.cashDiscrepancy.recountApprovalId &&
+        <form key={report.cashDiscrepancy.recountApprovalId} onSubmit={event => submit(event, 'recount')}>
+          <h3>Kiểm đếm lại theo phê duyệt</h3>
+          <p>Mã duyệt {report.cashDiscrepancy.recountApprovalId}. Chỉ ghi nhập quỹ khi thực đếm khớp chính xác đề nghị.</p>
+          <fieldset className="sales-filter" disabled={writesBlocked}>
+            <Field name="countedAmount" label="Số tiền kiểm đếm lại (VND)" type="number" min="0" step="1" required />
+            <Field name="evidenceRef" label="Bằng chứng kiểm đếm lại" maxLength={256} required />
+            <label><input type="checkbox" name="counted" required /> Tôi đã kiểm đếm lại thực tế</label>
+            <Button type="submit" variant="primary">Xác nhận kiểm đếm lại</Button>
+          </fieldset>
+        </form>}
+    </section>}
+    {w3cBlocked && <p role="alert">Không thể xác minh kho lưu yêu cầu gốc hoặc khóa trình duyệt. Đã chặn ghi nghiệp vụ.</p>}
     {report && canPost && report.canAccept && report.pendingOfferId &&
       <form key={report.tripId + ':' + report.pendingOfferId}
         className="panel panel-content" onSubmit={event => submit(event, 'accept')}>
@@ -389,9 +570,21 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
         <p className="c3-source">Mã đề nghị {report.pendingOfferId}</p>
         <fieldset className="sales-filter" disabled={writesBlocked}>
           {integrated
-            ? <Field name="countedAmount" label="Số tiền kiểm đếm (VND)" type="number" min="0.0001" step="0.0001" required />
+            ? <Field name="countedAmount" label="Số tiền kiểm đếm (VND)" type="number"
+                min={report.cashDiscrepancyEnabled ? "0" : "0.0001"} step={report.cashDiscrepancyEnabled ? "1" : "0.0001"} required />
             : <Field name="countEvidenceRef" label="Chứng cứ kiểm đếm" maxLength={128} required />}
-          <Button type="submit" variant="primary">Xác nhận đã nhận tiền</Button>
+          {report.cashDiscrepancyEnabled && <>
+            <label><input type="checkbox" name="counted" required /> Tôi đã kiểm đếm thực tế</label>
+            <p>Tiền đề nghị: {money(report.pendingOfferAmount ?? 0)}. Nếu không khớp, bắt buộc lập CASE thay vì nhập quỹ.</p>
+            <Field name="evidenceRef" label="Bằng chứng kiểm đếm (khi chênh lệch)" maxLength={256} />
+            <label className="field"><span>Người phụ trách (khi chênh lệch)</span>
+              <select name="assignee" defaultValue=""><option value="">Chọn người phụ trách</option>
+                {report.cashDiscrepancyAssignees?.map(actor => <option key={actor} value={actor}>{actor}</option>)}
+              </select>
+            </label>
+            <Field name="dueAt" label="Hạn xử lý (giờ thiết bị, khi chênh lệch)" type="datetime-local" />
+          </>}
+          <Button type="submit" variant="primary">{report.cashDiscrepancyEnabled ? 'Xác nhận kiểm đếm' : 'Xác nhận đã nhận tiền'}</Button>
         </fieldset>
       </form>}
     {report && canPost && report.canUnload && (carryStock || report.soldQty > 0 || report.canZeroHandoff) &&
@@ -402,12 +595,12 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
           {carryStock ? 'Trả hàng tồn xe' : 'Bàn giao để đối soát'}
         </Button>
       </form>}
-    {pending && <section className="panel panel-content" aria-label="Khôi phục yêu cầu">
+    {recovery && <section className="panel panel-content" aria-label="Khôi phục yêu cầu">
       <h2>Khôi phục yêu cầu</h2>
-      <p className="c3-source">Mã yêu cầu {pending.commandId}</p>
+      <p className="c3-source">Mã yêu cầu {recovery.commandId}</p>
       <div className="button-row">
-        <Button disabled={blocked} onClick={() => resolve(pending, true)}>Tra cứu yêu cầu</Button>
-        <Button disabled={blocked} onClick={() => resolve(pending, false)}>Gửi lại cùng yêu cầu</Button>
+        <Button disabled={blocked} onClick={() => resolve(recovery, true, false, !!w3cState.original)}>Tra cứu yêu cầu</Button>
+        <Button disabled={blocked} onClick={() => resolve(recovery, false, false, !!w3cState.original)}>Gửi lại cùng yêu cầu</Button>
       </div>
     </section>}
     {!online && <p role="status">Cần kết nối để ghi nghiệp vụ.</p>}
