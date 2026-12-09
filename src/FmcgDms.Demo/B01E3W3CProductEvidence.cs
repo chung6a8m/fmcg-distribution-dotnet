@@ -218,10 +218,12 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
             """);
         var recounts=await Read("""
             SELECT r.*,b.CommandId,b.OutcomeCode,a.AcceptedAmount,a.EvidenceRef AS AcceptanceEvidence,
+              v.VerificationStatus,v.CountedAmount AS VerifiedAmount,v.CountedBy AS VerifiedBy,
               (SELECT COUNT(*) FROM dbo.BusinessSourceLine l WHERE l.TenantId=r.TenantId AND l.BusinessSourceId=r.SourceId) AS postingLines
             FROM dbo.B01E3CashDiscrepancyRecount r JOIN dbo.BusinessSource s ON s.TenantId=r.TenantId AND s.Id=r.SourceId
               JOIN dbo.BusinessCommand b ON b.TenantId=s.TenantId AND b.Id=s.BusinessCommandId
               LEFT JOIN dbo.CashHandoverAcceptance a ON a.TenantId=r.TenantId AND a.Id=r.SourceId
+              LEFT JOIN dbo.CashierCountEvidence v ON v.TenantId=r.TenantId AND v.EvidenceRef=r.VerifiedCountRef
             WHERE r.TenantId=@Tenant AND r.TripId=@Trip FOR JSON PATH,INCLUDE_NULL_VALUES
             """);
         var effects=await Read("""

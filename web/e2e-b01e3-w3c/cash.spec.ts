@@ -44,11 +44,17 @@ test('W3C ordinary cashier and independent case-work through persistent DEV', as
     const page=await login(cashier,settlement)
     if (phase==='record') {
       const second=await login(cashier,settlement)
+      for(const tab of [page,second]){
+        const selector=tab.getByLabel('Chuyến',{exact:true})
+        await expect(selector.locator('option[value="'+trip+'"]')).toHaveCount(1)
+        if(await selector.inputValue()!==trip)await selector.selectOption(trip)
+        await expect(selector).toHaveValue(trip!)
+      }
       const initial=page.getByRole('button',{name:'Xác nhận kiểm đếm',exact:true})
       await expect(initial).toBeVisible()
       await expect(second.getByRole('button',{name:'Xác nhận kiểm đếm',exact:true})).toBeVisible()
       await page.getByLabel('Số tiền kiểm đếm (VND)',{exact:true}).fill(tenant==='tenant-a'?'0':'41000')
-      await page.getByText('Tôi đã kiểm đếm thực tế',{exact:true}).click()
+      await page.getByLabel('Tôi đã kiểm đếm thực tế',{exact:true}).check()
       await page.getByLabel('Bằng chứng kiểm đếm (khi chênh lệch)').fill('W3C-PRODUCT-ORIGINAL-'+tenant)
       await page.getByLabel('Người phụ trách (khi chênh lệch)').selectOption('app05-assignee')
       await page.getByLabel('Hạn xử lý (giờ thiết bị, khi chênh lệch)').fill('2027-12-31T12:00')
@@ -127,10 +133,11 @@ test('W3C ordinary cashier and independent case-work through persistent DEV', as
         await worker.close()
       }
       await page.reload()
+      await expect(page.getByLabel('Chuyến',{exact:true})).toHaveValue(trip!)
       await expect(caseRegion(page)).toContainText(parent!)
       await page.getByLabel('Số tiền kiểm đếm lại (VND)').fill(tenant==='tenant-a'?'40000':'39999')
       await page.getByLabel('Bằng chứng kiểm đếm lại').fill('W3C-PRODUCT-RECOUNT-'+tenant)
-      await page.getByText('Tôi đã kiểm đếm lại thực tế',{exact:true}).click()
+      await page.getByLabel('Tôi đã kiểm đếm lại thực tế',{exact:true}).check()
       const posted=page.waitForResponse(r=>r.request().method()==='POST' && new URL(r.url()).pathname===api+'/recount')
       await page.getByRole('button',{name:'Xác nhận kiểm đếm lại',exact:true}).click()
       const r=await posted

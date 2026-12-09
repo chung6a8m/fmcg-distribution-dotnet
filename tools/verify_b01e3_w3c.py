@@ -1,6 +1,7 @@
 """Fail-closed review of real W3C browser receipts and independently read SQL rows."""
 import json
 import os
+from uuid import UUID
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -10,6 +11,9 @@ def check(ok, message):
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+def sql_id(value):
+    return str(UUID(value)) if value is not None else None
 
 def index(rows, key, expected):
     result = {key(row): row for row in rows}
@@ -32,7 +36,8 @@ def main():
     check(len(d["processes"]) == len(d["stops"]) == len(d["databases"]) == 4, "four real host stages")
     check([p["action"] for p in d["processes"]] == ["Start","Resume","Resume","Resume"], "host stage order")
     check([p["qualified"] for p in d["processes"]] == [False,True,True,True], "ordinary profile qualification")
-    check(len({p["apiPid"] for p in d["processes"]}) == len({p["vitePid"] for p in d["processes"]}) == 4, "distinct process PIDs")
+    check(len({p[k] for p in d["processes"] for k in ("apiPid","vitePid")}) == 8 and all(p[k]>0 for p in d["processes"] for k in ("apiPid","vitePid")), "distinct process PIDs")
+    check(all(p["apiPid"]==s["apiPid"] and p["vitePid"]==s["vitePid"] for p,s in zip(d["processes"],d["stops"])), "Stop process linkage")
     check(all(s["apiExited"] and s["viteExited"] for s in d["stops"]), "actual Stop")
     check(all(x == d["databases"][0] for x in d["databases"]), "database identity stable")
     dbs = index(d["databases"][0],lambda x:x["boundTenant"],tenants)
@@ -40,7 +45,11 @@ def main():
     denied = index(d["denials"],lambda x:(x["tenant"],x["role"]),{(t,r) for t in tenants for r in ("CASHIER","ASSIGNEE","MAKER","CHECKER")})
     check(all(x["status"] == 401 for x in denied.values()),"old host tokens rejected")
     peers = index(d["peers"],lambda x:(x["tenant"],x["phase"]),{(t,p) for t in tenants for p in phases})
-    check(all(x["before"] and x["before"] == x["after"] and all(row["tenant"] != x["tenant"] for row in x["before"]) for x in peers.values()),"peer unchanged")
+    tables={"BusinessSource","BusinessSourceLine","BusinessCommand","LedgerEffect","CashReceipt","ReceivableOpenItem","PhysicalStockBalance","CashHandoverOffer","CashHandoverAcceptance","CashierCountEvidence","B01E3CashDiscrepancy","B01E3CashDiscrepancyAction","B01E3CashDiscrepancyRecount"}
+    for (tenant,phase),x in peers.items():
+        check(x["before"] == x["after"],"peer unchanged")
+        check(len(x["before"])==len(tables) and {row["table"] for row in x["before"]}==tables
+              and all(row["tenant"] in tenants-{tenant} and len(row["sha256"])==64 and row["rows"]>=0 for row in x["before"]),"complete peer evidence")
     for t in tenants:
         offer = offers[t]
         offer_id = offer["response"]["sourceId"]
@@ -66,7 +75,7 @@ def main():
         check(b["cases"]==b["actions"]==b["recounts"]==b["effects"]==[], "initial CASE inventory")
         check(len(c["cases"])==1 and c["cases"]==s["cases"]==f["cases"] and c["actions"]==s["actions"]==c["recounts"]==s["recounts"]==c["effects"]==s["effects"]==[],"immutable original across restart")
         original=c["cases"][0]
-        check(original["CaseId"]==case and original["OfferId"]==offer_id and original["CommandId"]==body["commandId"] and original["OfferedAmount"]==40000 and original["CountedAmount"]==body["countedAmount"] and original["EvidenceRef"]==body["evidenceRef"] and original["Assignee"]==body["assignee"] and original["postingLines"]==0, "SQL original lineage")
+        check(sql_id(original["CaseId"])==case and sql_id(original["OfferId"])==offer_id and original["CommandId"]==body["commandId"] and original["OfferedAmount"]==40000 and original["CountedAmount"]==body["countedAmount"] and original["EvidenceRef"]==body["evidenceRef"] and original["Assignee"]==body["assignee"] and original["CountedBy"]=="app03-cashier" and original["CountedBy"]==body["producerId"] and original["postingLines"]==0, "SQL original lineage")
         check(b["financial"]==c["financial"]==s["financial"],"nonposting CASE/replay/resume")
         before=b["financial"]
         check(before["custody"]==40000 and before["fund"]==0 and before["acceptance"]==0 and before["verifiedCounts"]==0 and before["receipts"]==1,"literal opening")
@@ -74,21 +83,21 @@ def main():
         parent=None
         for raw,event,kind,actor in zip(z["actions"],f["actions"],("REPORT","PROPOSE_RECOUNT","APPROVE_RECOUNT"),("app05-assignee","w3c-product-maker","w3c-product-checker")):
             q,o=raw["request"],raw["response"]
-            check(q["kind"]==kind==event["Kind"] and o["status"]=="APPLIED" and o["replayed"] is False and o["actionId"]==event["ActionId"] and q["commandId"]==event["CommandId"] and q["caseId"]==event["CaseId"]==case and q["parentId"]==event["ParentId"]==parent and q["reason"]==event["Reason"] and q["evidenceRef"]==event["EvidenceRef"] and event["ActorId"]==actor,"independent ordered work")
+            check(q["kind"]==kind==event["Kind"] and o["status"]=="APPLIED" and o["replayed"] is False and o["actionId"]==sql_id(event["ActionId"]) and q["commandId"]==sql_id(event["CommandId"]) and q["caseId"]==sql_id(event["CaseId"])==case and q["parentId"]==sql_id(event["ParentId"])==parent and q["reason"]==event["Reason"] and q["evidenceRef"]==event["EvidenceRef"] and event["ActorId"]==actor,"independent ordered work")
             parent=o["actionId"]
         q,o=z["recount"]["request"],z["recount"]["response"]
         count=40000 if t=="tenant-a" else 39999
         proof=f["recounts"][0]
         exact=t=="tenant-a"
         code="CASH_HANDOVER_ACCEPTED" if exact else "CASH_HANDOVER_RECOUNT_MISMATCH_RECORDED"
-        check(q["caseId"]==proof["CaseId"]==case and q["offerId"]==proof["OfferId"]==offer_id and q["approvalId"]==proof["ApprovalId"]==parent and q["commandId"]==proof["CommandId"] and q["countedAmount"]==proof["CountedAmount"]==count and q["expectedOfferedAmount"]==proof["OfferedAmount"]==40000 and q["evidenceRef"]==proof["EvidenceRef"] and q["counted"] is True and o["sourceId"]==proof["SourceId"] and o["outcomeCode"]==proof["OutcomeCode"]==code and o["replayed"] is False,"actual recount and raw lineage")
+        check(q["caseId"]==sql_id(proof["CaseId"])==case and q["offerId"]==sql_id(proof["OfferId"])==offer_id and q["approvalId"]==sql_id(proof["ApprovalId"])==parent and q["commandId"]==proof["CommandId"] and q["countedAmount"]==proof["CountedAmount"]==count and q["expectedOfferedAmount"]==proof["OfferedAmount"]==40000 and q["evidenceRef"]==proof["EvidenceRef"] and q["counted"] is True and q["producerId"]==proof["CountedBy"]=="app03-cashier" and o["sourceId"]==sql_id(proof["SourceId"]) and o["outcomeCode"]==proof["OutcomeCode"]==code and o["replayed"] is False,"actual recount and raw lineage")
         expected=dict(before)
         if exact:
             expected.update(custody=0,fund=40000,ledgerRows=before["ledgerRows"]+2,acceptance=1,verifiedCounts=1)
-            check(proof["AcceptedAmount"]==40000 and proof["AcceptanceEvidence"]==proof["VerifiedCountRef"] and proof["postingLines"]==1,"exact verified count")
+            check(proof["AcceptedAmount"]==40000 and proof["AcceptanceEvidence"]==proof["VerifiedCountRef"] and proof["postingLines"]==1 and proof["VerificationStatus"]=="VERIFIED" and proof["VerifiedAmount"]==40000 and proof["VerifiedBy"]=="app03-cashier","exact verified count")
             check([(x["LedgerKind"],x["AmountDelta"],x["QuantityDelta"]) for x in f["effects"]]==[("CUSTODY",-40000,0),("FUND",40000,0)],"exact two effects")
         else:
-            check(proof["AcceptedAmount"] is None and proof["VerifiedCountRef"] is None and proof["postingLines"]==0 and f["effects"]==[],"mismatch nonposting")
+            check(proof["AcceptedAmount"] is None and proof["VerifiedCountRef"] is None and proof["postingLines"]==0 and proof["VerificationStatus"] is None and f["effects"]==[],"mismatch nonposting")
         check(f["financial"]==expected,"exact final financial and unchanged stock/AR "+t)
     print("W3C: 4 real Chromium receipts, 8 physical SQL snapshots, independent disposition, exact/mismatch recount, original recovery and 8 stale-token denials verified.")
 
