@@ -13,7 +13,9 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
     internal sealed record Subject(string Tenant, Guid Trip, Guid Warehouse, Guid Sku, Guid Vehicle, Guid Right);
     private sealed record Reply(int Status, JsonElement Body);
     private sealed record Facts(decimal MainQty, decimal MainCost, decimal VehicleQty, decimal VehicleCost,
-        decimal Granted, decimal Consumed, decimal Released, int Receipts, int Acceptances,
+        decimal Granted, decimal Consumed, decimal Released, decimal NeverLoaded, decimal Returned,
+        decimal ReturnCost, decimal EarlyReturned, decimal PoolQty, decimal PoolAllocated, int Closures,
+        int Receipts, int Acceptances,
         decimal Custody, decimal Fund, decimal Outstanding, string TripStatus);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private static readonly string[] BusinessTables = [
@@ -22,7 +24,8 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
         "TripManifestLine", "F03Lot", "F03LotHold", "F03LotLoad", "F03LotIssue", "SaleDelivery",
         "DeliveryStockIssue", "ReceivableOpenItem", "CashReceipt", "ReceiptAllocation",
         "CashHandoverOffer", "CashHandoverAcceptance", "CashierCountEvidence", "D2ShipToBinding",
-        "VerifiedCashEvidence", "B01E3CashDiscrepancy", "B01E3CashDiscrepancyAction", "B01E3CashDiscrepancyRecount"];
+        "VerifiedCashEvidence", "B01E3CashDiscrepancy", "B01E3CashDiscrepancyAction", "B01E3CashDiscrepancyRecount",
+        "D3BQuotaRelease", "D3TripUnloadLine", "App03LotUnload", "App05TripClosure"];
     private readonly List<object> journeys = [];
     private readonly List<object> observations = [];
     private bool finished;
@@ -44,7 +47,8 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
                 sourceNumber = "W3D-" + Guid.NewGuid().ToString("N"), tripId = s.Trip };
             var before = await Read(s, ct);
             Require(before is { MainQty: 6, MainCost: 72000, VehicleQty: 2, VehicleCost: 24000,
-                Granted: 5, Consumed: 2, Released: 0, Receipts: 1, Outstanding: 0 }, "pre-return SQL");
+                Granted: 5, Consumed: 2, Released: 0, NeverLoaded: 0, Returned: 0, ReturnCost: 0,
+                EarlyReturned: 0, PoolQty: 6, Closures: 0, Receipts: 1, Outstanding: 0 }, "pre-return SQL");
             Require(before.Acceptances == (exact ? 1 : 0) && before.Custody == (exact ? 0 : 40000)
                 && before.Fund == (exact ? 40000 : 0), "pre-return cash");
             var start = await Capture(ct);
@@ -67,7 +71,8 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
                 Require(sourceRows == 1, "unload source binding");
                 observations.Add(new { s.Tenant, stage = "unload-source", sourceId, sourceRows });
                 Require(after == (before with { MainQty = 8, MainCost = 96000, VehicleQty = 0,
-                    VehicleCost = 0, Released = 3, TripStatus = "RECONCILING" }), "exact unload SQL");
+                    VehicleCost = 0, Released = 3, NeverLoaded = 1, Returned = 2, ReturnCost = 24000,
+                    EarlyReturned = 2, PoolQty = 8, PoolAllocated = 0, TripStatus = "RECONCILING" }), "exact unload SQL");
             }
             else
             {
@@ -117,6 +122,14 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
             SELECT m.OnHandBaseQuantity MainQty,m.OnHandCostAmount MainCost,
                 v.OnHandBaseQuantity VehicleQty,v.OnHandCostAmount VehicleCost,
                 r.GrantedBaseQuantity Granted,r.ConsumedBaseQuantity Consumed,r.ReleasedBaseQuantity Released,
+                (SELECT COALESCE(SUM(NeverLoadedBaseQuantity),0) FROM dbo.D3BQuotaRelease WHERE TenantId=@Tenant AND StockRightId=@Right) NeverLoaded,
+                (SELECT COALESCE(SUM(BaseQuantity),0) FROM dbo.D3TripUnloadLine WHERE TenantId=@Tenant AND StockRightId=@Right) Returned,
+                (SELECT COALESCE(SUM(CostAmount),0) FROM dbo.D3TripUnloadLine WHERE TenantId=@Tenant AND StockRightId=@Right) ReturnCost,
+                (SELECT COALESCE(SUM(u.Quantity),0) FROM dbo.App03LotUnload u JOIN dbo.F03Lot l ON l.TenantId=u.TenantId AND l.Id=u.LotId
+                    JOIN dbo.TripManifestLine ml ON ml.TenantId=u.TenantId AND ml.Id=u.ManifestLineId
+                    WHERE u.TenantId=@Tenant AND ml.StockRightId=@Right AND l.Code='EARLY') EarlyReturned,
+                p.OnHandBaseQuantity PoolQty,p.AllocatedBaseQuantity PoolAllocated,
+                (SELECT COUNT(*) FROM dbo.App05TripClosure WHERE TenantId=@Tenant AND TripId=@Trip) Closures,
                 (SELECT COUNT(*) FROM dbo.CashReceipt WHERE TenantId=@Tenant AND TripId=@Trip) Receipts,
                 (SELECT COUNT(*) FROM dbo.CashHandoverAcceptance WHERE TenantId=@Tenant AND TripId=@Trip) Acceptances,
                 (SELECT COALESCE(SUM(e.AmountDelta),0) FROM dbo.LedgerEffect e
@@ -132,6 +145,7 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder)
                     WHERE d.TenantId=@Tenant AND d.TripId=@Trip) Outstanding,
                 t.Status TripStatus
             FROM dbo.StockRight r JOIN dbo.Trip t ON t.TenantId=r.TenantId AND t.Id=r.TripId
+            JOIN dbo.StockPool p ON p.TenantId=r.TenantId AND p.StockLocationId=@Warehouse AND p.SkuId=@Sku
             JOIN dbo.PhysicalStockBalance m ON m.TenantId=r.TenantId AND m.StockLocationId=@Warehouse AND m.SkuId=@Sku
             JOIN dbo.PhysicalStockBalance v ON v.TenantId=r.TenantId AND v.StockLocationId=@Vehicle AND v.SkuId=@Sku
             WHERE r.TenantId=@Tenant AND r.Id=@Right AND r.TripId=@Trip AND r.SkuId=@Sku
