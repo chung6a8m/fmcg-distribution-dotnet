@@ -26,6 +26,7 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
         "LedgerEffect","CashHandoverAcceptance","CashierCountEvidence","B01E3CashDiscrepancy",
         "B01E3CashDiscrepancyAction","B01E3CashDiscrepancyRecount"];
     private readonly List<object> offers=[];
+    private readonly List<object> cashierReads=[];
     private readonly List<object> sql=[];
     private readonly List<object> peers=[];
     private readonly List<object> denials=[];
@@ -67,6 +68,7 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
                 Guid id=offer.Body.GetProperty("sourceId").GetGuid();
                 offers.Add(new {subject.Tenant,subject.Trip,request=command,response=offer.Body});
                 sql.Add(await Snapshot(subject,"before",ct));
+                await VerifyCashierReadiness(host,subject,id,ct);
                 await Browser(host,subject,"record",id,profiles,ct);
                 sql.Add(await Snapshot(subject,"recorded",ct));
                 var peerAfter=await Peer(subject);
@@ -110,7 +112,7 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
             workflowRunId=Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             workflowAttempt=Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),runId=run.Id,
             status=finished&&completed&&removed?"COMPLETE":"INCOMPLETE_OR_FAILED",
-            removed,offers,sql,peers,denials,browsers,processes,stops,databases
+            removed,offers,sql,peers,denials,browsers,cashierReads,processes,stops,databases
         },Json));
 
     private static Dictionary<string,string> Credentials(App03DevHost host,string tenant)
@@ -147,6 +149,50 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
         JsonElement body=default;
         if(response.IsSuccessStatusCode)body=await response.Content.ReadFromJsonAsync<JsonElement>(Json,ct);
         return new((int)response.StatusCode,body);
+    }
+
+    // Read-only real signed cashier preflight, before Chromium. Record each
+    // response (only the three scoped D3 reads; never credentials/headers).
+    // A missing assignment, bad response, or wrong offer fails rather than
+    // provisioning additional authority or choosing a different trip.
+    private async Task VerifyCashierReadiness(App03DevHost host,Subject subject,Guid offer,CancellationToken ct)
+    {
+        string token=Credentials(host,subject.Tenant)["CASHIER"];
+        async Task<JsonElement> Read(string kind,string path)
+        {
+            Reply response;
+            try { response=await Send(host,token,path,ct); }
+            catch(Exception ex)
+            {
+                cashierReads.Add(new {subject.Tenant,subject.Trip,offer,kind,status=(int?)null,
+                    body=(JsonElement?)null,failureType=ex.GetType().Name});
+                throw;
+            }
+            cashierReads.Add(new {subject.Tenant,subject.Trip,offer,kind,status=response.Status,
+                body=response.Body.ValueKind==JsonValueKind.Undefined?(JsonElement?)null:response.Body,
+                failureType=(string?)null});
+            Require(response.Status==200,$"W3C cashier {subject.Tenant}/{kind} returned {response.Status}.");
+            return response.Body;
+        }
+        var identity=await Read("identity",Api+"/session");
+        Require(identity.GetProperty("tenantId").GetString()==subject.Tenant
+            && identity.GetProperty("actorId").GetString()=="app03-cashier"
+            && identity.GetProperty("sessionId").GetString()==run.Id
+            && identity.GetProperty("roles").EnumerateArray().Any(x=>x.GetString()=="cashier"),
+            "W3C signed cashier identity mismatch.");
+        var queue=await Read("queue",Api+"/trips");
+        var matches=queue.EnumerateArray().Where(x=>x.GetProperty("tripId").GetGuid()==subject.Trip).ToArray();
+        Require(matches.Length==1 && matches[0].GetProperty("pendingOfferId").GetGuid()==offer
+            && matches[0].GetProperty("pendingOfferAmount").GetDecimal()==40000m,
+            "W3C cashier queue lacks the exact assigned trip/offer.");
+        var report=await Read("report",Api+"/trips/"+subject.Trip.ToString("D"));
+        Require(report.GetProperty("tripId").GetGuid()==subject.Trip
+            && report.GetProperty("pendingOfferId").GetGuid()==offer
+            && report.GetProperty("pendingOfferAmount").GetDecimal()==40000m
+            && report.GetProperty("canAccept").GetBoolean()
+            && report.GetProperty("cashDiscrepancyEnabled").GetBoolean()
+            && report.GetProperty("cashDiscrepancyAssignees").EnumerateArray().Any(x=>x.GetString()=="app05-assignee"),
+            "W3C cashier report is not eligible for the expected count.");
     }
 
     private async Task Browser(App03DevHost host,Subject subject,string phase,Guid offer,string profiles,CancellationToken ct)

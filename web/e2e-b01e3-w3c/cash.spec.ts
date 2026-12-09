@@ -13,9 +13,10 @@ test('W3C ordinary cashier and independent case-work through persistent DEV', as
   const file = join(directory, phase + '-' + tenant + '.json')
   const result: {runId:string;tenant:string;phase:string;trip:string;offer:string;caseId:string;
     requestJson:string;replayJson:string;outcome:unknown;replay:unknown;lookup:unknown;
-    actions:unknown[];recount:unknown;posts:number;lookups:number;secondTab:boolean;status:string} = {
+    actions:unknown[];recount:unknown;posts:number;lookups:number;secondTab:boolean;status:string;
+    reads:{tab:string;endpoint:string;status:number|null}[]} = {
     runId,tenant,phase,trip,offer,caseId:'',requestJson:'',replayJson:'',outcome:null,replay:null,lookup:null,
-    actions:[],recount:null,posts:0,lookups:0,secondTab:false,status:'INCOMPLETE_OR_FAILED'
+    actions:[],recount:null,posts:0,lookups:0,secondTab:false,status:'INCOMPLETE_OR_FAILED',reads:[]
   }
   function save() {
     writeFileSync(file+'.tmp',JSON.stringify(result,null,2))
@@ -28,8 +29,27 @@ test('W3C ordinary cashier and independent case-work through persistent DEV', as
     if(r.method()==='POST' && path===api+'/discrepancy')result.posts++
     if(r.method()==='GET' && path.startsWith(api+'/trips/') && path.includes('/commands/'))result.lookups++
   })
-  async function login(token:string, path:string) {
+  function readEndpoint(url:string) {
+    const path=new URL(url).pathname
+    if(path==='/api/synthetic/app03/session')return 'session'
+    if(path===api+'/trips')return 'queue'
+    if(path===api+'/trips/'+trip)return 'report'
+    if(path===api+'/case-work')return 'work'
+    return null
+  }
+  async function login(token:string, path:string, tab:string) {
     const page=await context.newPage()
+    // Passive evidence only: no headers, tokens, body, or retry; keep each
+    // tab's scoped GET statuses and transport failures in the partial receipt.
+    page.on('response',response=>{
+      const endpoint=readEndpoint(response.url())
+      if(endpoint && response.request().method()==='GET')
+        result.reads.push({tab,endpoint,status:response.status()})
+    })
+    page.on('requestfailed',request=>{
+      const endpoint=readEndpoint(request.url())
+      if(endpoint && request.method()==='GET')result.reads.push({tab,endpoint,status:null})
+    })
     await page.goto('/')
     await page.getByLabel('Mã truy cập DEV').evaluate((input:HTMLInputElement,value)=>{input.value=value},token)
     await page.getByRole('button',{name:'Kết nối',exact:true}).click()
@@ -40,19 +60,25 @@ test('W3C ordinary cashier and independent case-work through persistent DEV', as
   const settlement='/work/settlement?trip='+trip
   const recovery=(page:Page)=>page.getByRole('region',{name:'Khôi phục yêu cầu',exact:true})
   const caseRegion=(page:Page)=>page.getByRole('region',{name:'Hồ sơ chênh lệch nộp tiền'})
+  async function readyToCount(tab:Page) {
+    await expect(tab.getByRole('heading',{name:'Đối soát chuyến và nộp tiền',exact:true})).toBeVisible()
+    const selector=tab.getByLabel('Chuyến',{exact:true})
+    await expect(selector.locator('option[value="'+trip+'"]')).toHaveCount(1)
+    if(await selector.inputValue()!==trip)await selector.selectOption(trip!)
+    await expect(selector).toHaveValue(trip!)
+    await expect(tab.getByText('Mã đề nghị '+offer,{exact:true})).toBeVisible()
+    await expect(tab.getByRole('button',{name:'Xác nhận kiểm đếm',exact:true})).toBeEnabled()
+  }
   try {
-    const page=await login(cashier,settlement)
+    const page=await login(cashier,settlement,phase==='record'?'cashier-first':'cashier-resume')
     if (phase==='record') {
-      const second=await login(cashier,settlement)
-      for(const tab of [page,second]){
-        const selector=tab.getByLabel('Chuyến',{exact:true})
-        await expect(selector.locator('option[value="'+trip+'"]')).toHaveCount(1)
-        if(await selector.inputValue()!==trip)await selector.selectOption(trip)
-        await expect(selector).toHaveValue(trip!)
-      }
+      // Qualify the first tab before opening the second, without retrying or
+      // increasing any assertion budget. Both real tabs must be ready and
+      // remain open for the lost-ACK/shared-journal replay.
+      await readyToCount(page)
+      const second=await login(cashier,settlement,'cashier-second')
+      await readyToCount(second)
       const initial=page.getByRole('button',{name:'Xác nhận kiểm đếm',exact:true})
-      await expect(initial).toBeVisible()
-      await expect(second.getByRole('button',{name:'Xác nhận kiểm đếm',exact:true})).toBeVisible()
       await page.getByLabel('Số tiền kiểm đếm (VND)',{exact:true}).fill(tenant==='tenant-a'?'0':'41000')
       await page.getByLabel('Tôi đã kiểm đếm thực tế',{exact:true}).check()
       await page.getByLabel('Bằng chứng kiểm đếm (khi chênh lệch)').fill('W3C-PRODUCT-ORIGINAL-'+tenant)
@@ -91,6 +117,7 @@ test('W3C ordinary cashier and independent case-work through persistent DEV', as
       expect(result.posts).toBe(2)
       expect(result.lookups).toBe(0)
     } else {
+      await expect(page.getByLabel('Chuyến',{exact:true})).toHaveValue(trip!)
       const previous=JSON.parse(readFileSync(join(directory,'record-'+tenant+'.json'),'utf8'))
       expect(previous.status).toBe('PASS')
       result.caseId=previous.caseId
@@ -113,7 +140,7 @@ test('W3C ordinary cashier and independent case-work through persistent DEV', as
         {token:maker,kind:'PROPOSE_RECOUNT',label:'Đề nghị kiểm đếm lại'},
         {token:checker,kind:'APPROVE_RECOUNT',label:'Duyệt đề nghị kiểm đếm lại'}
       ]) {
-        const worker=await login(item.token,workPath)
+        const worker=await login(item.token,workPath,item.kind)
         const region=worker.getByRole('region',{name:'CASE '+result.caseId})
         await expect(region).toBeVisible()
         await region.getByLabel('Kết quả và lý do').fill('W3C independent '+item.kind)

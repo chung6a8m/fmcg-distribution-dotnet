@@ -37,6 +37,7 @@ def main():
     check({p.parent.name for p in path.parent.glob("*/junit.xml")} == names, "JUnit inventory")
     sql = index(d["sql"],lambda s:(s["tenant"],s["phase"]),{(t,p) for t in tenants for p in ("before","recorded","resumed","resolved")})
     offers = index(d["offers"],lambda o:o["tenant"],tenants)
+    reads = index(d["cashierReads"],lambda r:(r["tenant"],r["kind"]),{(t,k) for t in tenants for k in ("identity","queue","report")})
     check(len(d["processes"]) == len(d["stops"]) == len(d["databases"]) == 4, "four real host stages")
     check([p["action"] for p in d["processes"]] == ["Start","Resume","Resume","Resume"], "host stage order")
     check([p["qualified"] for p in d["processes"]] == [False,True,True,True], "ordinary profile qualification")
@@ -60,6 +61,14 @@ def main():
         offer_id = offer["response"]["sourceId"]
         trip = offer["trip"]
         check(offer["request"]["offeredAmount"] == 40000 and offer["request"]["tripId"] == trip and offer["response"]["status"] == "APPLIED" and offer["response"]["outcomeCode"] == "CASH_HANDOVER_OFFERED" and offer["response"]["replayed"] is False, "actual custody offer")
+        ident,queue,report=[reads[t,k] for k in ("identity","queue","report")]
+        check(all(x["status"]==200 and x["failureType"] is None and x["trip"]==trip and x["offer"]==offer_id for x in (ident,queue,report)),"signed cashier preflight responses")
+        i=ident["body"]
+        check(i["tenantId"]==t and i["actorId"]=="app03-cashier" and i["sessionId"]==d["runId"] and "cashier" in i["roles"],"signed cashier identity")
+        matches=[x for x in queue["body"] if x["tripId"]==trip]
+        check(len(matches)==1 and matches[0]["pendingOfferId"]==offer_id and matches[0]["pendingOfferAmount"]==40000,"assigned queue offer")
+        q=report["body"]
+        check(q["tripId"]==trip and q["pendingOfferId"]==offer_id and q["pendingOfferAmount"]==40000 and q["canAccept"] is True and q["cashDiscrepancyEnabled"] is True and "app05-assignee" in q["cashDiscrepancyAssignees"],"count-enabled report")
         for p in phases:
             row = browsers[t,p]
             name = p+"-"+t
@@ -68,6 +77,8 @@ def main():
             cases=ElementTree.parse(path.parent/name/"junit.xml").findall(".//testcase")
             check(len(cases)==1 and cases[0].get("name") == "W3C ordinary cashier and independent case-work through persistent DEV" and not any(cases[0].find(tag) is not None for tag in ("failure","error","skipped")), "real Chromium JUnit "+name)
         r,z = browsers[t,"record"],browsers[t,"resolve"]
+        for raw,tab,endpoints in [(r,"cashier-first",("session","queue","report")),(r,"cashier-second",("session","queue","report")),(z,"cashier-resume",("session","queue","report"))]+[(z,k,("session","work")) for k in ("REPORT","PROPOSE_RECOUNT","APPROVE_RECOUNT")]:
+            check(all(any(x["tab"]==tab and x["endpoint"]==endpoint and x["status"]==200 for x in raw["reads"]) for endpoint in endpoints),"browser real scoped GETs "+tab)
         body=json.loads(r["requestJson"])
         check(r["posts"]==2 and r["lookups"]==0 and r["secondTab"] and r["requestJson"]==r["replayJson"],"lost ACK and exact second-tab replay")
         check(z["posts"]==0 and z["lookups"]==1 and r["caseId"]==z["caseId"] and r["requestJson"]==z["requestJson"],"Stop/Resume original")
