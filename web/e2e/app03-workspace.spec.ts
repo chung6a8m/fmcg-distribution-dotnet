@@ -472,6 +472,8 @@ for (const scenario of ['discrepancy', 'accept'] as const) {
     expect(journal).toEqual({ kind: scenario, ...body })
     if (scenario === 'discrepancy') expect(body.expectedOfferedAmount).toBe(39999.5)
     await expect(recovery(other)).toContainText(body.commandId)
+    // Wait for the first tab's aborted HTTP request to release its Web Lock.
+    await expect(recovery(page).getByRole('button', { name: 'Tra cứu yêu cầu' })).toBeEnabled()
     await recovery(other).getByRole('button', { name: 'Tra cứu yêu cầu' }).click()
     await expect(recovery(other)).toHaveCount(0)
     await expect(recovery(page)).toHaveCount(0)
