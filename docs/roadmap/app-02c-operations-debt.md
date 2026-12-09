@@ -1,5 +1,7 @@
 # APP-02C — Deferred operations and development boundaries
 
+**Related current priority (30/11/2026):** [OWN-REL-01..05 / Reliability Debt](../decisions/owner-reliability-debt-2026-11-30.md) separately tracks unresolved CI/runtime investigations. This register's operations/security boundaries and all physical admission triggers remain unchanged. No reliability planning deferral accepts a security finding or failed check.
+
 **Disposition:** Owner-approved prioritization on 2026-11-22 under [OWN-APP02C-DEV-01..06](../decisions/owner-app02c-dev-first-2026-11-22.md). C.1–C.5 development proceeds in the permitted DEV environment. This register is not an operations PASS, an issue-closure record or a blanket security waiver.
 
 ## 1. Decision rule
