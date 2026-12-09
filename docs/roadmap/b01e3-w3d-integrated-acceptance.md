@@ -1,0 +1,23 @@
+# B01E.3-W3D — Integrated Acceptance
+
+Status: **PARTIAL_SOURCE_CANDIDATE / NOT_VERIFIED / NO_MERGE**.
+Base: main `8325902605a0539347e0d5973d99c1e88b46da80`; [W3C exact-main closeout](b01e3-w3c-cash-handover-discrepancy.md). B01E remains OPEN; default OWNER_LOT_WRITE_DISABLED. Synthetic DEV only.
+
+## Acceptance contract
+
+Reuse the ordinary nonce-owned APP-03 successor host, W1 source-bound address, approved B commercial plan, W3A atomic full cash sale, W3B real writer browser, W3C independently counted exact cash or durable CASE. No direct business fixture writes, except existing fixture-only scoped actor grants/assignments. No new policies, migrations, role broadening or default admission. No implied PREPROD, Pilot, P0 or physical laptop verification.
+
+| Required journey | Frozen expectations (not actual results) |
+| --- | --- |
+| B-only each tenant | Receipt EARLY4/LATE6 at 12000; grant B5/load4/sell2 at 20000; B gross40000/AR0/COGS24000; exact cash custody0/fund40000; return2/cost24000, release3 incl never-loaded1, MAIN8/96000 and vehicle0; D4 RECONCILED_OK, APP-05 CLOSED. |
+| Fully mixed each tenant | A reserve3, B quota5; load A3+B4; MAIN3/36000 vehicle7/84000; B sale2; exact settlement, return A3+B2, MAIN8/96000 with A3 held; B release3; assign A_REMAINDER with owner/deadline; original CLOSED_WITH_OPEN_CASES. |
+| NextDay | Actual owned launcher transition and fresh browser on unchanged DB identities; transfer original A hold into chosen successor, load and deliver3 at frozen 18000/EA, 7-day terms; A AR54000, B AR0, total COGS60000, physical5/60000; successor closes; original sources immutable. |
+| Discrepancy branch | Unresolved or repeat mismatch must block unload/closure, retain original offer and CASE, unchanged cash/stock/AR/quota/peer effects. Explicit forward approved exact recount only; no forced settlement. |
+
+Require actual browser actions per operational role, current grants and assignment, source-bound accounting, source/command recovery with same-ID replay, changed payload conflict, revoke/old-token/peer denial, no duplicate effects, exact SQL snapshots/keys and peer digest comparison. One continuous journey per case, no reset/reseed; do not aggregate unrelated E.1/E.2 isolated receipts into W3D PASS.
+
+## Candidate slice — same-session downstream handoff
+
+New `VerifyB01E3W3DIntegrated` invokes W3B/W3C preparation and browser operations within a distinct owned run. Continue on the same live host after W3C resolution: tenant A exact-cash return and quota release, same-body replay; tenant B repeat mismatch must reject return and retain effects, and both readiness states are observed. Capture raw independently read stock/right/financial facts, original D3 outcomes, command request and digests; explicit HTTP evidence, not downstream Chromium. Source candidate only. Separate W3D receipt and raw gate must not be confused with full acceptance.
+
+Remaining blocking work: both-tenant positive B-only and fully mixed, D4 receipt/post/reconcile, closure, real NextDay successor, browser downstream actions and negative matrix, independent source/SQL review, hosted Full CI and raw feature evidence on exact final HEAD and main after merge. No changes to predecessor gate expectations or deadlines; no merge on partial results. Preserve LocalDB 5173 reliability recurrence as open debt.
