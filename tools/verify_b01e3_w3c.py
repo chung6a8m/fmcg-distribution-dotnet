@@ -28,9 +28,13 @@ def main():
     check(d["schema"] == "B01E3_W3C_PRODUCT_V1" and d["status"] == "COMPLETE" and d["removed"], "completion and cleanup")
     for key, env in [("source","GITHUB_SHA"),("sourceHeadSha","APP03_SOURCE_HEAD_SHA"),("workflowRunId","GITHUB_RUN_ID"),("workflowAttempt","GITHUB_RUN_ATTEMPT")]:
         check(str(d[key]) == os.environ[env], "identity " + key)
+    check(d["runId"] == path.parent.name, "owned report directory")
     tenants = {"tenant-a","tenant-b"}
     phases = {"record","resolve"}
     browsers = index(d["browsers"],lambda b:(b["tenant"],b["phase"]),{(t,p) for t in tenants for p in phases})
+    names = {p+"-"+t for t in tenants for p in phases}
+    check({p.stem for p in path.parent.glob("record-*.json")} | {p.stem for p in path.parent.glob("resolve-*.json")} == names, "standalone receipt inventory")
+    check({p.parent.name for p in path.parent.glob("*/junit.xml")} == names, "JUnit inventory")
     sql = index(d["sql"],lambda s:(s["tenant"],s["phase"]),{(t,p) for t in tenants for p in ("before","recorded","resumed","resolved")})
     offers = index(d["offers"],lambda o:o["tenant"],tenants)
     check(len(d["processes"]) == len(d["stops"]) == len(d["databases"]) == 4, "four real host stages")
@@ -45,7 +49,8 @@ def main():
     denied = index(d["denials"],lambda x:(x["tenant"],x["role"]),{(t,r) for t in tenants for r in ("CASHIER","ASSIGNEE","MAKER","CHECKER")})
     check(all(x["status"] == 401 for x in denied.values()),"old host tokens rejected")
     peers = index(d["peers"],lambda x:(x["tenant"],x["phase"]),{(t,p) for t in tenants for p in phases})
-    tables={"BusinessSource","BusinessSourceLine","BusinessCommand","LedgerEffect","CashReceipt","ReceivableOpenItem","PhysicalStockBalance","CashHandoverOffer","CashHandoverAcceptance","CashierCountEvidence","B01E3CashDiscrepancy","B01E3CashDiscrepancyAction","B01E3CashDiscrepancyRecount"}
+    unchanged_tables={"StockPool","StockRight","BQuota","PhysicalStockOpening","PhysicalStockBalance","PhysicalStockMovement","TripManifest","TripManifestLine","F03Lot","F03LotHold","F03LotLoad","F03LotIssue","SaleDelivery","DeliveryStockIssue","ReceivableOpenItem","CashReceipt","ReceiptAllocation","D2ShipToBinding","VerifiedCashEvidence","CashHandoverOffer"}
+    tables=unchanged_tables | {"BusinessSource","BusinessSourceLine","BusinessCommand","LedgerEffect","CashHandoverAcceptance","CashierCountEvidence","B01E3CashDiscrepancy","B01E3CashDiscrepancyAction","B01E3CashDiscrepancyRecount"}
     for (tenant,phase),x in peers.items():
         check(x["before"] == x["after"],"peer unchanged")
         check(len(x["before"])==len(tables) and {row["table"] for row in x["before"]}==tables
@@ -54,14 +59,14 @@ def main():
         offer = offers[t]
         offer_id = offer["response"]["sourceId"]
         trip = offer["trip"]
-        check(offer["request"]["offeredAmount"] == 40000 and offer["response"]["status"] == "APPLIED", "actual custody offer")
+        check(offer["request"]["offeredAmount"] == 40000 and offer["request"]["tripId"] == trip and offer["response"]["status"] == "APPLIED" and offer["response"]["outcomeCode"] == "CASH_HANDOVER_OFFERED" and offer["response"]["replayed"] is False, "actual custody offer")
         for p in phases:
             row = browsers[t,p]
             name = p+"-"+t
             check(read(path.parent/(name+".json")) == row and row["status"] == "PASS", "standalone browser "+name)
             check(row["runId"] == d["runId"] and row["trip"] == trip and row["offer"] == offer_id, "browser scope "+name)
             cases=ElementTree.parse(path.parent/name/"junit.xml").findall(".//testcase")
-            check(len(cases)==1 and not any(cases[0].find(tag) is not None for tag in ("failure","error","skipped")), "real Chromium JUnit "+name)
+            check(len(cases)==1 and cases[0].get("name") == "W3C ordinary cashier and independent case-work through persistent DEV" and not any(cases[0].find(tag) is not None for tag in ("failure","error","skipped")), "real Chromium JUnit "+name)
         r,z = browsers[t,"record"],browsers[t,"resolve"]
         body=json.loads(r["requestJson"])
         check(r["posts"]==2 and r["lookups"]==0 and r["secondTab"] and r["requestJson"]==r["replayJson"],"lost ACK and exact second-tab replay")
@@ -76,6 +81,10 @@ def main():
         check(len(c["cases"])==1 and c["cases"]==s["cases"]==f["cases"] and c["actions"]==s["actions"]==c["recounts"]==s["recounts"]==c["effects"]==s["effects"]==[],"immutable original across restart")
         original=c["cases"][0]
         check(sql_id(original["CaseId"])==case and sql_id(original["OfferId"])==offer_id and original["CommandId"]==body["commandId"] and original["OfferedAmount"]==40000 and original["CountedAmount"]==body["countedAmount"] and original["EvidenceRef"]==body["evidenceRef"] and original["Assignee"]==body["assignee"] and original["CountedBy"]=="app03-cashier" and original["CountedBy"]==body["producerId"] and original["postingLines"]==0, "SQL original lineage")
+        check(original["TenantId"]==t and sql_id(original["TripId"])==trip and original["SourceKind"]=="CASH_HANDOVER_DISCREPANCY" and original["SourceNumber"]==body["sourceNumber"] and original["SourceActor"]==body["producerId"] and original["OutcomeCode"]=="CASH_HANDOVER_DISCREPANCY_RECORDED","original business source lineage")
+        inventories=[index(x["unchanged"],lambda row:row["table"],unchanged_tables) for x in (b,c,s,f)]
+        check(all(inv==inventories[0] for inv in inventories),"unchanged stock/quota/AR/receipt/offer row images")
+        check(all(row["tenant"]==t and len(row["sha256"])==64 and row["rows"]>=0 for row in inventories[0].values()),"target invariant scope")
         check(b["financial"]==c["financial"]==s["financial"],"nonposting CASE/replay/resume")
         before=b["financial"]
         check(before["custody"]==40000 and before["fund"]==0 and before["acceptance"]==0 and before["verifiedCounts"]==0 and before["receipts"]==1,"literal opening")
@@ -91,11 +100,12 @@ def main():
         exact=t=="tenant-a"
         code="CASH_HANDOVER_ACCEPTED" if exact else "CASH_HANDOVER_RECOUNT_MISMATCH_RECORDED"
         check(q["caseId"]==sql_id(proof["CaseId"])==case and q["offerId"]==sql_id(proof["OfferId"])==offer_id and q["approvalId"]==sql_id(proof["ApprovalId"])==parent and q["commandId"]==proof["CommandId"] and q["countedAmount"]==proof["CountedAmount"]==count and q["expectedOfferedAmount"]==proof["OfferedAmount"]==40000 and q["evidenceRef"]==proof["EvidenceRef"] and q["counted"] is True and q["producerId"]==proof["CountedBy"]=="app03-cashier" and o["sourceId"]==sql_id(proof["SourceId"]) and o["outcomeCode"]==proof["OutcomeCode"]==code and o["replayed"] is False,"actual recount and raw lineage")
+        check(o["status"]=="APPLIED" and proof["TenantId"]==t and sql_id(proof["TripId"])==trip and proof["SourceNumber"]==q["sourceNumber"] and proof["SourceActor"]==q["producerId"] and proof["SourceKind"]==("CASH_HANDOVER_ACCEPT" if exact else "CASH_HANDOVER_RECOUNT_MISMATCH"),"recount business source lineage")
         expected=dict(before)
         if exact:
             expected.update(custody=0,fund=40000,ledgerRows=before["ledgerRows"]+2,acceptance=1,verifiedCounts=1)
             check(proof["AcceptedAmount"]==40000 and proof["AcceptanceEvidence"]==proof["VerifiedCountRef"] and proof["postingLines"]==1 and proof["VerificationStatus"]=="VERIFIED" and proof["VerifiedAmount"]==40000 and proof["VerifiedBy"]=="app03-cashier","exact verified count")
-            check([(x["LedgerKind"],x["AmountDelta"],x["QuantityDelta"]) for x in f["effects"]]==[("CUSTODY",-40000,0),("FUND",40000,0)],"exact two effects")
+            check([(x["LedgerKind"],x["AmountDelta"],x["QuantityDelta"]) for x in f["effects"]]==[("CUSTODY",-40000,0),("FUND",40000,0)] and all(sql_id(x["SourceId"])==o["sourceId"] for x in f["effects"]),"exact two source-bound effects")
         else:
             check(proof["AcceptedAmount"] is None and proof["VerifiedCountRef"] is None and proof["postingLines"]==0 and proof["VerificationStatus"] is None and f["effects"]==[],"mismatch nonposting")
         check(f["financial"]==expected,"exact final financial and unchanged stock/AR "+t)

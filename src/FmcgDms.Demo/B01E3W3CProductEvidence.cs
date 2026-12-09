@@ -17,9 +17,13 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
     internal sealed record Subject(string Tenant,string Actor,Guid Trip);
     private sealed record Reply(int Status,JsonElement Body);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented=true };
-    private static readonly string[] Tables = ["BusinessSource","BusinessSourceLine","BusinessCommand",
-        "LedgerEffect","CashReceipt","ReceivableOpenItem","PhysicalStockBalance","CashHandoverOffer",
-        "CashHandoverAcceptance","CashierCountEvidence","B01E3CashDiscrepancy",
+    // All W3B stock, sale, quota, and AR tables plus the unchanged original offer.
+    private static readonly string[] UnchangedTables = ["StockPool","StockRight","BQuota",
+        "PhysicalStockOpening","PhysicalStockBalance","PhysicalStockMovement","TripManifest","TripManifestLine",
+        "F03Lot","F03LotHold","F03LotLoad","F03LotIssue","SaleDelivery","DeliveryStockIssue",
+        "ReceivableOpenItem","CashReceipt","ReceiptAllocation","D2ShipToBinding","VerifiedCashEvidence","CashHandoverOffer"];
+    private static readonly string[] Tables = [.. UnchangedTables,"BusinessSource","BusinessSourceLine","BusinessCommand",
+        "LedgerEffect","CashHandoverAcceptance","CashierCountEvidence","B01E3CashDiscrepancy",
         "B01E3CashDiscrepancyAction","B01E3CashDiscrepancyRecount"];
     private readonly List<object> offers=[];
     private readonly List<object> sql=[];
@@ -182,9 +186,25 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
         await run.Verify(subject.Tenant,app03Session:true);
         await using var db=new SqlConnection(run.Connection(subject.Tenant));
         var args=new {subject.Tenant,subject.Trip};
-        async Task<JsonElement> Read(string query) => JsonSerializer.Deserialize<JsonElement>(string.Concat(
-            await db.QueryAsync<string>(new CommandDefinition(query,args,cancellationToken:ct))));
-        var financial=await Read("""
+        async Task<JsonElement> Read(string label, JsonValueKind kind, string query)
+        {
+            // FOR JSON can emit no text for an empty rowset. Make the array
+            // projection a scalar SQL expression so empty arrays are explicit.
+            // Never replace missing financial objects or malformed JSON.
+            string raw = kind == JsonValueKind.Array
+                ? await db.QuerySingleAsync<string>(new CommandDefinition(
+                    "SELECT COALESCE(NULLIF((" + query + "),N''),N'[]')",args,cancellationToken:ct))
+                : string.Concat(await db.QueryAsync<string>(new CommandDefinition(query,args,cancellationToken:ct)));
+            JsonElement value;
+            try { value = JsonSerializer.Deserialize<JsonElement>(raw); }
+            catch (JsonException ex)
+            {
+                throw new InvalidOperationException($"W3C invalid SQL JSON {subject.Tenant}/{phase}/{label}.",ex);
+            }
+            Require(value.ValueKind == kind,$"W3C invalid SQL shape {subject.Tenant}/{phase}/{label}.");
+            return value;
+        }
+        var financial=await Read("financial",JsonValueKind.Object,"""
             SELECT
               (SELECT COALESCE(SUM(e.AmountDelta),0) FROM dbo.LedgerEffect e JOIN dbo.BusinessSourceLine l
                 ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId JOIN dbo.BusinessSource s
@@ -204,20 +224,20 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
               (SELECT COALESCE(SUM(OnHandCostAmount),0) FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant) AS stockCost
               FOR JSON PATH,WITHOUT_ARRAY_WRAPPER
             """);
-        var cases=await Read("""
-            SELECT c.*,s.BusinessCommandId,b.CommandId,b.OutcomeCode,
+        var cases=await Read("cases",JsonValueKind.Array,"""
+            SELECT c.*,s.BusinessCommandId,s.SourceNumber,s.ActorId AS SourceActor,b.CommandId,b.OutcomeCode,
               (SELECT COUNT(*) FROM dbo.BusinessSourceLine l WHERE l.TenantId=c.TenantId AND l.BusinessSourceId=c.CaseId) AS postingLines
             FROM dbo.B01E3CashDiscrepancy c JOIN dbo.BusinessSource s ON s.TenantId=c.TenantId AND s.Id=c.CaseId
               JOIN dbo.BusinessCommand b ON b.TenantId=s.TenantId AND b.Id=s.BusinessCommandId
             WHERE c.TenantId=@Tenant AND c.TripId=@Trip FOR JSON PATH,INCLUDE_NULL_VALUES
             """);
-        var actions=await Read("""
+        var actions=await Read("actions",JsonValueKind.Array,"""
             SELECT a.ActionId,a.CaseId,a.ActorId,a.CommandId,a.Kind,a.ParentId,a.Reason,a.EvidenceRef,a.EventNo
             FROM dbo.B01E3CashDiscrepancyAction a JOIN dbo.B01E3CashDiscrepancy c ON c.TenantId=a.TenantId AND c.CaseId=a.CaseId
             WHERE c.TenantId=@Tenant AND c.TripId=@Trip ORDER BY a.EventNo FOR JSON PATH,INCLUDE_NULL_VALUES
             """);
-        var recounts=await Read("""
-            SELECT r.*,b.CommandId,b.OutcomeCode,a.AcceptedAmount,a.EvidenceRef AS AcceptanceEvidence,
+        var recounts=await Read("recounts",JsonValueKind.Array,"""
+            SELECT r.*,s.SourceNumber,s.ActorId AS SourceActor,b.CommandId,b.OutcomeCode,a.AcceptedAmount,a.EvidenceRef AS AcceptanceEvidence,
               v.VerificationStatus,v.CountedAmount AS VerifiedAmount,v.CountedBy AS VerifiedBy,
               (SELECT COUNT(*) FROM dbo.BusinessSourceLine l WHERE l.TenantId=r.TenantId AND l.BusinessSourceId=r.SourceId) AS postingLines
             FROM dbo.B01E3CashDiscrepancyRecount r JOIN dbo.BusinessSource s ON s.TenantId=r.TenantId AND s.Id=r.SourceId
@@ -226,13 +246,15 @@ internal sealed class B01E3W3CProductEvidence(string root, DemoRun run, string f
               LEFT JOIN dbo.CashierCountEvidence v ON v.TenantId=r.TenantId AND v.EvidenceRef=r.VerifiedCountRef
             WHERE r.TenantId=@Tenant AND r.TripId=@Trip FOR JSON PATH,INCLUDE_NULL_VALUES
             """);
-        var effects=await Read("""
+        var effects=await Read("effects",JsonValueKind.Array,"""
             SELECT e.LedgerKind,e.AmountDelta,e.QuantityDelta,r.SourceId
             FROM dbo.B01E3CashDiscrepancyRecount r JOIN dbo.BusinessSourceLine l ON l.TenantId=r.TenantId AND l.BusinessSourceId=r.SourceId
               JOIN dbo.LedgerEffect e ON e.TenantId=l.TenantId AND e.BusinessSourceLineId=l.Id
             WHERE r.TenantId=@Tenant AND r.TripId=@Trip ORDER BY e.LedgerKind FOR JSON PATH,INCLUDE_NULL_VALUES
             """);
-        return new {subject.Tenant,subject.Trip,phase,financial,cases,actions,recounts,effects};
+        var unchanged = (await DevF01Evidence.Capture(run,UnchangedTables))
+            .Where(x=>x.Tenant==subject.Tenant).ToArray();
+        return new {subject.Tenant,subject.Trip,phase,financial,cases,actions,recounts,effects,unchanged};
     }
 
     private static void Require(bool value,string message)
