@@ -22,7 +22,7 @@ public sealed partial class App01dCashierUnloadService
 
     internal static bool ValidW3CCount(decimal offered, decimal counted, string? currency, bool confirmed) =>
         confirmed && currency == "VND"
-        && offered > 0 && offered <= 999_999_999_999_999m && offered == decimal.Truncate(offered)
+        && offered > 0 && offered <= 999_999_999_999_999m && offered == decimal.Round(offered, 4)
         && counted >= 0 && counted <= 999_999_999_999_999m && counted == decimal.Truncate(counted)
         && counted != offered;
 

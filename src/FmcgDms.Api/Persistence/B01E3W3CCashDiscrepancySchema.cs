@@ -35,7 +35,7 @@ public sealed class B01E3W3CCashDiscrepancySchema : Migration
                 FOREIGN KEY(TenantId,TripId,Assignee)
                     REFERENCES dbo.App05TripOperator(TenantId,TripId,ActorId),
                 CHECK(SourceKind=N'CASH_HANDOVER_DISCREPANCY'),
-                CHECK(OfferedAmount>0 AND OfferedAmount=FLOOR(OfferedAmount)
+                CHECK(OfferedAmount>0
                     AND CountedAmount>=0 AND CountedAmount=FLOOR(CountedAmount)
                     AND CountedAmount<>OfferedAmount),
                 CHECK(DueAt>RecordedAt AND LEN(LTRIM(RTRIM(EvidenceRef)))>0

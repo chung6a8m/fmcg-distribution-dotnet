@@ -22,10 +22,12 @@ type Report = Trip & {
 type Base = { producerId: string; commandId: string; sourceNumber: string; tripId: string }
 type DiscrepancyCommand = Base & { kind: 'discrepancy'; offerId: string; expectedOfferedAmount: number;
   countedAmount: number; currency: 'VND'; counted: true; evidenceRef: string; assignee: string; dueAt: string }
+type CashCountCommand = Base & { kind: 'accept'; offerId: string; countedAmount: number }
+type W3COriginal = DiscrepancyCommand | CashCountCommand
 type Command =
   | (Base & { kind: 'offer'; offeredAmount: number })
   | (Base & { kind: 'accept'; offerId: string; countEvidenceRef: string })
-  | (Base & { kind: 'accept'; offerId: string; countedAmount: number })
+  | CashCountCommand
   | (Base & { kind: 'unload' })
   | DiscrepancyCommand
 type Outcome = { status: string; outcomeCode?: string; reasonCode?: string | null; sourceId?: string | null }
@@ -79,32 +81,37 @@ const w3cKey = (identity: Identity) =>
   'app03.w3c.original.v1.' + JSON.stringify([identity.sessionId, identity.tenantId, identity.actorId])
 const wholeVnd = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n)
   && n >= 0 && n <= 999_999_999_999_999
-function validDiscrepancy(c: DiscrepancyCommand, identity: Identity) {
-  return c.kind === 'discrepancy' && c.producerId === identity.actorId && uuid.test(c.commandId)
-    && uuid.test(c.sourceNumber) && uuid.test(c.tripId) && uuid.test(c.offerId)
-    && wholeVnd(c.expectedOfferedAmount) && c.expectedOfferedAmount > 0 && wholeVnd(c.countedAmount)
+// The expected amount is the immutable D3 offer, not a physical count.
+// D3 supports decimal(19,4); never round an existing fractional offer to create a CASE.
+const validOfferedAmount = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n)
+  && n > 0 && n <= 999_999_999_999_999
+function validW3COriginal(c: Command, identity: Identity): c is W3COriginal {
+  if (!c || (c.kind !== 'discrepancy' && !(c.kind === 'accept' && 'countedAmount' in c))) return false
+  if (c.producerId !== identity.actorId || !uuid.test(c.commandId) || !uuid.test(c.sourceNumber)
+    || !uuid.test(c.tripId) || !uuid.test(c.offerId) || !wholeVnd(c.countedAmount)) return false
+  const keys = Object.keys(c).sort().join(',')
+  if (c.kind === 'accept') return c.countedAmount > 0
+    && keys === 'commandId,countedAmount,kind,offerId,producerId,sourceNumber,tripId'
+  return keys === 'assignee,commandId,counted,countedAmount,currency,dueAt,evidenceRef,expectedOfferedAmount,kind,offerId,producerId,sourceNumber,tripId'
+    && validOfferedAmount(c.expectedOfferedAmount)
     && c.countedAmount !== c.expectedOfferedAmount && c.currency === 'VND' && c.counted === true
     && typeof c.evidenceRef === 'string' && c.evidenceRef === c.evidenceRef.trim()
     && c.evidenceRef.length > 0 && c.evidenceRef.length <= 256
     && typeof c.assignee === 'string' && c.assignee.length > 0 && c.assignee.length <= 128
     && typeof c.dueAt === 'string' && Number.isFinite(Date.parse(c.dueAt))
 }
-function w3cJournal(identity: Identity): { original: DiscrepancyCommand | null; invalid: boolean } {
+function w3cJournal(identity: Identity): { original: W3COriginal | null; invalid: boolean } {
   try {
     const raw = localStorage.getItem(w3cKey(identity))
     if (raw === null) return { original: null, invalid: false }
-    const command = JSON.parse(raw) as DiscrepancyCommand
-    return validDiscrepancy(command, identity)
-      && Object.keys(command).sort().join(',') ===
-        'assignee,commandId,counted,countedAmount,currency,dueAt,evidenceRef,expectedOfferedAmount,kind,offerId,producerId,sourceNumber,tripId'
+    const command = JSON.parse(raw) as Command
+    return validW3COriginal(command, identity)
       ? { original: command, invalid: false } : { original: null, invalid: true }
   } catch { return { original: null, invalid: true } }
 }
 
 function restore(identity: Identity): Command | null {
   try {
-    const w3c = w3cJournal(identity)
-    if (w3c.original) return w3c.original
     const saved = pendingJson(pendingKey(identity))
     if (!saved) return null
     const command = JSON.parse(saved) as Command
@@ -151,7 +158,8 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
   const [notice, setNotice] = useState('')
   const active = useRef(false)
   const [reload, setReload] = useState(0)
-  const entryTrip = useRef(pending?.tripId ?? startTrip)
+  const entryTrip = useRef((workspaceSession ? w3cJournal(workspaceSession.identity).original?.tripId : undefined)
+    ?? pending?.tripId ?? startTrip)
   const reportRequest = useRef(0)
   const validatedReport = useRef<{ request: number; data: Report | null } | null>(null)
   const [queueState, setQueueState] = useState<'loading' | 'ready' | 'invalid'>('loading')
@@ -159,9 +167,15 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
   const online = useSyncExternalStore(watchOnline, () => navigator.onLine)
   const blocked = busy || !online
   const selectingBlocked = blocked || (integrated && queueState !== 'ready')
-  const w3cState = session ? w3cJournal(session.identity) : { original: null, invalid: false }
-  const w3cBlocked = report?.cashDiscrepancyEnabled === true && (w3cState.invalid || !navigator.locks)
-  const writesBlocked = selectingBlocked || pending !== null || !!w3cBlocked || !!w3cState.original
+  const journalIdentity = workspaceSession?.identity ?? session?.identity
+  const journalKey = journalIdentity ? w3cKey(journalIdentity) : null
+  const [, setJournalRevision] = useState(0)
+  const w3cState = journalIdentity ? w3cJournal(journalIdentity) : { original: null, invalid: false }
+  const w3cScoped = report?.cashDiscrepancyEnabled === true || !!w3cState.original
+  const w3cBlocked = (w3cState.invalid && (w3cScoped || (integrated && journalIdentity?.roles.includes('cashier'))))
+    || (w3cScoped && !navigator.locks)
+  const recovery = w3cState.original ?? pending
+  const writesBlocked = selectingBlocked || recovery !== null || !!w3cBlocked
 
   const refreshQueue = useCallback(() => {
     reportRequest.current++
@@ -173,6 +187,19 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
   useEffect(() => {
     if (integrated) return watchOnline(refreshQueue)
   }, [integrated, refreshQueue])
+
+  // localStorage is the shared source of truth for W3C recovery. A tab
+  // that was already open must acquire and release the same recovery UI.
+  useEffect(() => {
+    if (!journalKey) return
+    const changed = (event: StorageEvent) => {
+      if (event.key !== journalKey && event.key !== null) return
+      setJournalRevision(value => value + 1)
+      if (integrated) refreshQueue()
+    }
+    window.addEventListener('storage', changed)
+    return () => window.removeEventListener('storage', changed)
+  }, [journalKey, integrated, refreshQueue])
 
   useEffect(() => {
     if (!workspaceSession || !online) return
@@ -260,33 +287,43 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
       setPending(saved)
       setSource('')
       setNotice(trips.length ? '' : 'Phiên này chưa được phân công chuyến.')
-      await showTrip(next, trips.find(item => item.tripId === saved?.tripId)?.tripId ?? trips[0]?.tripId ?? '')
+      const recoverTrip = w3cJournal(identity).original?.tripId ?? saved?.tripId
+      await showTrip(next, trips.find(item => item.tripId === recoverTrip)?.tripId ?? trips[0]?.tripId ?? '')
     })
   }
 
-  function resolve(command: Command, lookup: boolean, fresh = false) {
+  function resolve(command: Command, lookup: boolean, fresh = false, shared = false) {
     const current = workspaceSession ?? session
     if (!current) return
     const { token, identity } = current
     void work(async () => {
       const send = async () => {
-      if (command.kind === 'discrepancy') {
-        const stored = w3cJournal(identity)
-        if (stored.invalid || !validDiscrepancy(command, identity) ||
-          (stored.original && JSON.stringify(stored.original) !== JSON.stringify(command)) ||
-          (!fresh && !stored.original)) {
-          setNotice('Không thể xác minh yêu cầu chênh lệch gốc. Giữ nguyên dữ liệu đã lưu.')
+      const stored = w3cJournal(identity)
+      if (shared) {
+        if (stored.invalid || !validW3COriginal(command, identity)
+          || (fresh ? !!stored.original || !!pendingJson(pendingKey(identity))
+            : !stored.original || JSON.stringify(stored.original) !== JSON.stringify(command))) {
+          setJournalRevision(value => value + 1)
+          setNotice('Không thể xác minh yêu cầu kiểm đếm gốc. Giữ nguyên dữ liệu đã lưu.')
           return
         }
-        if (!lookup) {
+        if (fresh && !lookup) {
           localStorage.setItem(w3cKey(identity), JSON.stringify(command))
           if (localStorage.getItem(w3cKey(identity)) !== JSON.stringify(command)) throw new Error('W3C journal readback')
+          setJournalRevision(value => value + 1)
+        }
+      } else {
+        // An unresolved shared count must not be bypassed by a legacy action
+        // or a stale tab. The legacy journal is unchanged for other profiles.
+        if (stored.original || (stored.invalid && (report?.cashDiscrepancyEnabled
+          || (integrated && identity.roles.includes('cashier'))))) {
+          setJournalRevision(value => value + 1)
+          setNotice('Tra cứu yêu cầu kiểm đếm đã lưu trước.'); return
+        }
+        if (!lookup) {
+          rememberPending(pendingKey(identity), command)
           setPending(command)
         }
-      } else if (!lookup) {
-        if (w3cJournal(identity).original) { setNotice('Tra cứu hồ sơ chênh lệch đã lưu trước.'); return }
-        rememberPending(pendingKey(identity), command)
-        setPending(command)
       }
       setSource('')
       try {
@@ -307,13 +344,18 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
         }
         if (result.status !== 'REJECTED' && !(result.status === 'APPLIED' && result.sourceId))
           throw new Error('Missing durable command outcome')
-        if (command.kind === 'discrepancy') {
-          if (result.status === 'APPLIED' && result.outcomeCode !== 'CASH_HANDOVER_DISCREPANCY_RECORDED')
+        if (shared) {
+          const expected = command.kind === 'discrepancy' ? 'CASH_HANDOVER_DISCREPANCY_RECORDED' : 'CASH_HANDOVER_ACCEPTED'
+          if (result.status === 'APPLIED' && result.outcomeCode !== expected)
             throw new Error('Unexpected W3C outcome')
           if (localStorage.getItem(w3cKey(identity)) !== JSON.stringify(command)) throw new Error('W3C original changed')
           localStorage.removeItem(w3cKey(identity))
-        } else forgetPending(pendingKey(identity), command.commandId)
-        setPending(null)
+          if (localStorage.getItem(w3cKey(identity)) !== null) throw new Error('W3C journal not cleared')
+          setJournalRevision(value => value + 1)
+        } else {
+          forgetPending(pendingKey(identity), command.commandId)
+          setPending(null)
+        }
         const message = result.status === 'APPLIED'
           ? result.outcomeCode === 'TRIP_HANDOFF_RECONCILING' ? 'Đã ghi bàn giao chuyến để đối soát.' : disposition[command.kind]
           : rejection[result.reasonCode ?? ''] ?? 'Yêu cầu bị từ chối' + (result.reasonCode ? ' · ' + result.reasonCode : '.')
@@ -328,14 +370,14 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
           } catch { setNotice(message + ' Hãy tải lại số liệu chuyến.') }
         }
       } catch (error) {
-        if (command.kind !== 'discrepancy' && fresh && error instanceof HttpError && [401, 403].includes(error.status)) {
+        if (!shared && fresh && error instanceof HttpError && [401, 403].includes(error.status)) {
           forgetPending(pendingKey(identity), command.commandId)
           setPending(null)
         }
         setNotice(failure(error, true))
       }
       }
-      if (command.kind === 'discrepancy') {
+      if (shared || report?.cashDiscrepancyEnabled || w3cJournal(identity).original) {
         if (!navigator.locks) { setNotice('Không thể khóa yêu cầu gốc trên trình duyệt này.'); return }
         await navigator.locks.request(w3cKey(identity), { ifAvailable: true }, async lock => {
           if (!lock) { setNotice('Một cửa sổ khác đang xử lý yêu cầu gốc.'); return }
@@ -370,7 +412,7 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
         const countedAmount = Number(rawCount)
         if (report.cashDiscrepancyEnabled) {
           if (!/^\d+$/.test(rawCount) || !wholeVnd(countedAmount) || form.get('counted') !== 'on'
-            || !wholeVnd(report.pendingOfferAmount) || report.pendingOfferAmount <= 0) {
+            || !validOfferedAmount(report.pendingOfferAmount)) {
             setNotice('Nhập số VND nguyên, không âm và xác nhận đã kiểm đếm.'); return
           }
           if (countedAmount !== report.pendingOfferAmount) {
@@ -383,12 +425,12 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
             }
             resolve({ ...base, kind: 'discrepancy', offerId: report.pendingOfferId,
               expectedOfferedAmount: report.pendingOfferAmount, countedAmount, counted: true,
-              currency: 'VND', evidenceRef, assignee, dueAt: due.toISOString() }, false, true)
+              currency: 'VND', evidenceRef, assignee, dueAt: due.toISOString() }, false, true, true)
             return
           }
         }
         if (!Number.isFinite(countedAmount) || countedAmount <= 0) return
-        resolve({ ...base, kind, offerId: report.pendingOfferId, countedAmount }, false, true)
+        resolve({ ...base, kind, offerId: report.pendingOfferId, countedAmount }, false, true, report.cashDiscrepancyEnabled === true)
       } else {
         const countEvidenceRef = String(form.get('countEvidenceRef') ?? '').trim()
         if (!countEvidenceRef || countEvidenceRef.length > 128) return
@@ -514,12 +556,12 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
           {carryStock ? 'Trả hàng tồn xe' : 'Bàn giao để đối soát'}
         </Button>
       </form>}
-    {pending && <section className="panel panel-content" aria-label="Khôi phục yêu cầu">
+    {recovery && <section className="panel panel-content" aria-label="Khôi phục yêu cầu">
       <h2>Khôi phục yêu cầu</h2>
-      <p className="c3-source">Mã yêu cầu {pending.commandId}</p>
+      <p className="c3-source">Mã yêu cầu {recovery.commandId}</p>
       <div className="button-row">
-        <Button disabled={blocked} onClick={() => resolve(pending, true)}>Tra cứu yêu cầu</Button>
-        <Button disabled={blocked} onClick={() => resolve(pending, false)}>Gửi lại cùng yêu cầu</Button>
+        <Button disabled={blocked} onClick={() => resolve(recovery, true, false, !!w3cState.original)}>Tra cứu yêu cầu</Button>
+        <Button disabled={blocked} onClick={() => resolve(recovery, false, false, !!w3cState.original)}>Gửi lại cùng yêu cầu</Button>
       </div>
     </section>}
     {!online && <p role="status">Cần kết nối để ghi nghiệp vụ.</p>}

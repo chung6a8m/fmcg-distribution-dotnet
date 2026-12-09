@@ -20,7 +20,9 @@ public sealed partial class B01BCommandJourneyTests
         Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, 39999, "VND", false));
         Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, -1, "VND", true));
         Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, 0.5m, "VND", true));
-        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000.5m, 0, "VND", true));
+        // Existing D3 offers retain their exact decimal(19,4) amount; only the physical count is whole VND.
+        Assert.True(App01dCashierUnloadService.ValidW3CCount(40000.5m, 0, "VND", true));
+        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000.00001m, 0, "VND", true));
     }
 
     // Reuse the already proven W3A ordinary owned trip, with 80,000 cash in
@@ -63,11 +65,12 @@ public sealed partial class B01BCommandJourneyTests
                 new(SalesActor, Next(), Next(), trip, 40000m), ct));
             Applied(await service.AcceptApp03CashAsync(cashier,
                 new(CashierActor, Next(), Next(), trip, firstOffer, 40000m), ct));
+            decimal offeredAmount = tenant == "tenant-a" ? 40000m : 39999.5m;
             Guid offer = Applied(await service.OfferD3Async(sales,
-                new(SalesActor, Next(), Next(), trip, 40000m), ct));
+                new(SalesActor, Next(), Next(), trip, offeredAmount), ct));
 
             var original = new B01E3CashDiscrepancyInput(CashierActor, Next(), Next(), trip,
-                offer, 40000m, tenant == "tenant-a" ? 0m : 41000m,
+                offer, offeredAmount, tenant == "tenant-a" ? 0m : 41000m,
                 "VND", true, "W3C-count-proof", assignee, ClockExpired);
             var reportBefore = await service.D3Report(cashier, trip, ct);
             Assert.Equal(40000m, reportBefore.Custody);
@@ -126,14 +129,15 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal("CONFLICT", (await resumed.RecordW3CDiscrepancy(cashier,
                 winning with { CountedAmount = winning.CountedAmount + 1m }, ct)).Status);
             Rejected(await resumed.AcceptApp03CashAsync(cashier,
-                new(CashierActor, Next(), Next(), trip, offer, 40000m), ct), "CASH_HANDOVER_DISCREPANCY_OPEN");
+                new(CashierActor, Next(), Next(), trip, offer, offeredAmount), ct), "CASH_HANDOVER_DISCREPANCY_OPEN");
             var report = await resumed.D3Report(cashier, trip, ct);
             Assert.False(report.CanAccept);
             Assert.Equal(offer, report.PendingOfferId);
             var recorded = Assert.IsType<B01E3CashDiscrepancyView>(report.CashDiscrepancy);
             Assert.Equal(caseId, recorded.CaseId);
             Assert.Equal(winning.CountedAmount, recorded.CountedAmount);
-            Assert.Equal(winning.CountedAmount - 40000m, recorded.Difference);
+            Assert.Equal(offeredAmount, recorded.OfferedAmount);
+            Assert.Equal(winning.CountedAmount - offeredAmount, recorded.Difference);
             Assert.Equal(assignee, recorded.Assignee);
             Assert.Equal(CashierActor, recorded.CountedBy);
             Assert.Equal("W3C-count-proof", recorded.EvidenceRef);
@@ -149,6 +153,8 @@ public sealed partial class B01BCommandJourneyTests
             var row = Assert.Single(rows.RootElement.EnumerateArray());
             Assert.Equal(caseId, row.GetProperty("CaseId").GetGuid());
             Assert.Equal(offer, row.GetProperty("OfferId").GetGuid());
+            Assert.Equal(offeredAmount, row.GetProperty("OfferedAmount").GetDecimal());
+            Assert.Equal(winning.CountedAmount, row.GetProperty("CountedAmount").GetDecimal());
             Assert.Equal(0, row.GetProperty("postingLines").GetInt32());
             var immutable = await Assert.ThrowsAsync<SqlException>(() => db.ExecuteAsync(new CommandDefinition("""
                 UPDATE dbo.B01E3CashDiscrepancy SET CountedAmount=CountedAmount+1
