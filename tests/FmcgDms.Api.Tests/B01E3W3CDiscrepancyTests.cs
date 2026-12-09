@@ -1,0 +1,198 @@
+using System.Text.Json;
+using Dapper;
+using FmcgDms.Api.Persistence;
+using FmcgDms.Api.Tenancy;
+using Microsoft.Data.SqlClient;
+using Xunit;
+
+namespace FmcgDms.Api.Tests;
+
+public sealed partial class B01BCommandJourneyTests
+{
+    [Fact]
+    public void W3C_count_contract_is_exact_whole_VND_and_explicit()
+    {
+        Assert.True(App01dCashierUnloadService.ValidW3CCount(40000, 0, "VND", true));
+        Assert.True(App01dCashierUnloadService.ValidW3CCount(40000, 39999, "VND", true));
+        Assert.True(App01dCashierUnloadService.ValidW3CCount(40000, 41000, "VND", true));
+        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, 40000, "VND", true));
+        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, 39999, "USD", true));
+        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, 39999, "VND", false));
+        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, -1, "VND", true));
+        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000, 0.5m, "VND", true));
+        Assert.False(App01dCashierUnloadService.ValidW3CCount(40000.5m, 0, "VND", true));
+    }
+
+    // Reuse the already proven W3A ordinary owned trip, with 80,000 cash in
+    // custody, and emit a separate receipt rather than alter the W3A oracle.
+    private async Task VerifyW3CDiscrepancy(SqlScratchFixture scratch, TenantConnections connections,
+        SqlConnection db, string tenant, Guid trip, string peer)
+    {
+        var observations = new List<object>();
+        bool complete = false;
+        string Next() => Guid.NewGuid().ToString("N");
+        var service = new App01dCashierUnloadService(connections);
+        var sales = Principal(tenant, SalesActor, "sales");
+        var cashier = Principal(tenant, CashierActor, "cashier");
+        const string assignee = "w3c-assignee";
+        var args = new { Tenant = tenant, Trip = trip, Assignee = assignee };
+        async Task<string> FinancialState() => string.Concat(await db.QueryAsync<string>(
+            new CommandDefinition("""
+                SELECT
+                  (SELECT COUNT(*) FROM dbo.LedgerEffect WHERE TenantId=@Tenant) AS ledgerRows,
+                  (SELECT COALESCE(SUM(AmountDelta),0) FROM dbo.LedgerEffect WHERE TenantId=@Tenant AND LedgerKind='CUSTODY') AS custody,
+                  (SELECT COALESCE(SUM(AmountDelta),0) FROM dbo.LedgerEffect WHERE TenantId=@Tenant AND LedgerKind='FUND') AS fund,
+                  (SELECT COUNT(*) FROM dbo.CashHandoverAcceptance WHERE TenantId=@Tenant AND TripId=@Trip) AS acceptance,
+                  (SELECT COUNT(*) FROM dbo.CashReceipt WHERE TenantId=@Tenant AND TripId=@Trip) AS receipts,
+                  (SELECT COUNT(*) FROM dbo.ReceivableOpenItem WHERE TenantId=@Tenant) AS arRows,
+                  (SELECT COALESCE(SUM(OutstandingAmount),0) FROM dbo.ReceivableOpenItem WHERE TenantId=@Tenant) AS outstanding,
+                  (SELECT COALESCE(SUM(OnHandBaseQuantity),0) FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant) AS stockQty,
+                  (SELECT COALESCE(SUM(OnHandCostAmount),0) FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant) AS stockCost
+                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+                """, args, cancellationToken: ct)));
+        try
+        {
+            await db.ExecuteAsync(new CommandDefinition("""
+                INSERT dbo.App02ActorRoleGrant(TenantId,ActorId,RoleCode,IsActive,ChangedBy)
+                VALUES(@Tenant,@Assignee,'trip_assignee',1,'W3C-fixture');
+                INSERT dbo.App05TripOperator(TenantId,TripId,ActorId,IsActive)
+                VALUES(@Tenant,@Trip,@Assignee,1);
+                """, args, cancellationToken: ct));
+            string peerBefore = await B01DSaleDigest(peer);
+            var firstOffer = Applied(await service.OfferD3Async(sales,
+                new(SalesActor, Next(), Next(), trip, 40000m), ct));
+            Applied(await service.AcceptApp03CashAsync(cashier,
+                new(CashierActor, Next(), Next(), trip, firstOffer, 40000m), ct));
+            Guid offer = Applied(await service.OfferD3Async(sales,
+                new(SalesActor, Next(), Next(), trip, 40000m), ct));
+
+            var original = new B01E3CashDiscrepancyInput(CashierActor, Next(), Next(), trip,
+                offer, 40000m, tenant == "tenant-a" ? 0m : 41000m,
+                "VND", true, "W3C-count-proof", assignee, ClockExpired);
+            var reportBefore = await service.D3Report(cashier, trip, ct);
+            Assert.Equal(40000m, reportBefore.Custody);
+            Assert.Equal(40000m, reportBefore.Fund);
+            Assert.True(reportBefore.CanAccept);
+            Assert.True(reportBefore.CashDiscrepancyEnabled);
+            Assert.Contains(assignee, reportBefore.CashDiscrepancyAssignees);
+            string before = await FinancialState();
+            Rejected(await service.RecordW3CDiscrepancy(cashier,
+                original with { CommandId = Next(), Counted = false }, ct), "W3C_DISCREPANCY_INPUT_INVALID");
+            Rejected(await service.RecordW3CDiscrepancy(cashier,
+                original with { CommandId = Next(), Assignee = "not-assigned" }, ct), "W3C_ASSIGNEE_NOT_IN_SCOPE");
+            Rejected(await service.RecordW3CDiscrepancy(cashier,
+                original with { CommandId = Next(), DueAt = ClockStart }, ct), "W3C_DUE_AT_INVALID");
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.RecordW3CDiscrepancy(sales,
+                original with { ProducerId = SalesActor, CommandId = Next() }, ct));
+
+            await db.ExecuteAsync(new CommandDefinition("""
+                CREATE TRIGGER dbo.TR_W3C_TestRollback ON dbo.B01E3CashDiscrepancy AFTER INSERT AS
+                BEGIN
+                    SET NOCOUNT ON;
+                    THROW 52094,'W3C injected atomic rollback.',1;
+                END;
+                """, cancellationToken: ct));
+            try
+            {
+                var fault = await Assert.ThrowsAsync<SqlException>(() => service.RecordW3CDiscrepancy(cashier, original, ct));
+                Assert.Equal(52094, fault.Number);
+                Assert.Null(await service.D3Outcome(cashier, trip, original.ProducerId, original.CommandId, ct));
+                Assert.Equal(0, await db.ExecuteScalarAsync<int>(new CommandDefinition(
+                    "SELECT COUNT(*) FROM dbo.B01E3CashDiscrepancy WHERE TenantId=@Tenant AND TripId=@Trip",
+                    args, cancellationToken: ct)));
+                Assert.Equal(before, await FinancialState());
+                observations.Add(new { stage = "rollback", sqlError = fault.Number, financialBefore = before,
+                    financialAfter = await FinancialState() });
+            }
+            finally
+            {
+                await db.ExecuteAsync(new CommandDefinition("DROP TRIGGER dbo.TR_W3C_TestRollback",
+                    cancellationToken: ct));
+            }
+
+            var contender = original with { CommandId = Next(), SourceNumber = Next() };
+            var outcomes = await Task.WhenAll(service.RecordW3CDiscrepancy(cashier, original, ct),
+                service.RecordW3CDiscrepancy(cashier, contender, ct));
+            var winning = outcomes[0].Status == "APPLIED" ? original : contender;
+            var applied = Assert.Single(outcomes, x => x.Status == "APPLIED");
+            Rejected(Assert.Single(outcomes, x => x.Status == "REJECTED"), "CASH_HANDOVER_DISCREPANCY_OPEN");
+            Guid caseId = Applied(applied);
+            Assert.Equal("CASH_HANDOVER_DISCREPANCY_RECORDED", applied.OutcomeCode);
+            var resumed = new App01dCashierUnloadService(connections);
+            var lookup = await resumed.D3Outcome(cashier, trip, winning.ProducerId, winning.CommandId, ct);
+            Assert.NotNull(lookup);
+            Assert.Equal(caseId, lookup.SourceId);
+            Assert.True((await resumed.RecordW3CDiscrepancy(cashier, winning, ct)).Replayed);
+            Assert.Equal("CONFLICT", (await resumed.RecordW3CDiscrepancy(cashier,
+                winning with { CountedAmount = winning.CountedAmount + 1m }, ct)).Status);
+            Rejected(await resumed.AcceptApp03CashAsync(cashier,
+                new(CashierActor, Next(), Next(), trip, offer, 40000m), ct), "CASH_HANDOVER_DISCREPANCY_OPEN");
+            var report = await resumed.D3Report(cashier, trip, ct);
+            Assert.False(report.CanAccept);
+            Assert.Equal(offer, report.PendingOfferId);
+            var recorded = Assert.IsType<B01E3CashDiscrepancyView>(report.CashDiscrepancy);
+            Assert.Equal(caseId, recorded.CaseId);
+            Assert.Equal(winning.CountedAmount, recorded.CountedAmount);
+            Assert.Equal(winning.CountedAmount - 40000m, recorded.Difference);
+            Assert.Equal(assignee, recorded.Assignee);
+            Assert.Equal(CashierActor, recorded.CountedBy);
+            Assert.Equal("W3C-count-proof", recorded.EvidenceRef);
+            string rawCase = string.Concat(await db.QueryAsync<string>(new CommandDefinition("""
+                SELECT c.*,s.BusinessCommandId,s.ActorId,
+                  (SELECT COUNT(*) FROM dbo.BusinessSourceLine l WHERE l.TenantId=c.TenantId AND l.BusinessSourceId=c.CaseId) AS postingLines
+                FROM dbo.B01E3CashDiscrepancy c
+                JOIN dbo.BusinessSource s ON s.TenantId=c.TenantId AND s.Id=c.CaseId
+                WHERE c.TenantId=@Tenant AND c.TripId=@Trip
+                FOR JSON PATH, INCLUDE_NULL_VALUES
+                """, args, cancellationToken: ct)));
+            using var rows = JsonDocument.Parse(rawCase);
+            var row = Assert.Single(rows.RootElement.EnumerateArray());
+            Assert.Equal(caseId, row.GetProperty("CaseId").GetGuid());
+            Assert.Equal(offer, row.GetProperty("OfferId").GetGuid());
+            Assert.Equal(0, row.GetProperty("postingLines").GetInt32());
+            var immutable = await Assert.ThrowsAsync<SqlException>(() => db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.B01E3CashDiscrepancy SET CountedAmount=CountedAmount+1
+                WHERE TenantId=@Tenant AND TripId=@Trip
+                """, args, cancellationToken: ct)));
+            Assert.Equal(52091, immutable.Number);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => resumed.D3Outcome(
+                Principal(tenant == "tenant-a" ? "tenant-b" : "tenant-a", CashierActor, "cashier"),
+                trip, winning.ProducerId, winning.CommandId, ct));
+            await db.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                WHERE TenantId=@Tenant AND ActorId=@Cashier AND RoleCode='cashier'
+                """, new { Tenant = tenant, Cashier = CashierActor }, cancellationToken: ct));
+            try
+            {
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(() => resumed.D3Outcome(
+                    cashier, trip, winning.ProducerId, winning.CommandId, ct));
+            }
+            finally
+            {
+                await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.App02ActorRoleGrant SET IsActive=1
+                    WHERE TenantId=@Tenant AND ActorId=@Cashier AND RoleCode='cashier'
+                    """, new { Tenant = tenant, Cashier = CashierActor }, cancellationToken: ct));
+            }
+            string after = await FinancialState();
+            string peerAfter = await B01DSaleDigest(peer);
+            Assert.Equal(before, after);
+            Assert.Equal(peerBefore, peerAfter);
+            observations.Add(new { stage = "case", firstOffer, offer, caseId, commandId = winning.CommandId,
+                count = winning.CountedAmount, rawCase, financialBefore = before, financialAfter = after,
+                peerBefore, peerAfter, immutableSqlError = immutable.Number,
+                race = outcomes.Select(x => new { x.Status, x.OutcomeCode, x.ReasonCode }).ToArray() });
+            complete = true;
+        }
+        finally
+        {
+            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3c-" + tenant,
+                new { schema = "B01E3_W3C_DISCREPANCY_SQL_V1",
+                    sourceHeadSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA")
+                        ?? Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
+                    workflowSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
+                    runId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                    fixtureNonce = scratch.Nonce, tenant, complete, observations }, CancellationToken.None);
+        }
+    }
+}

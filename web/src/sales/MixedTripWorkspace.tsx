@@ -345,7 +345,7 @@ export function MixedTripWorkspace({ workspaceSession, startTrip, onTripChange }
     })
   }
 
-  function submit(event: FormEvent<HTMLFormElement>, kind: Kind) {
+  function submit(event: FormEvent<HTMLFormElement>, kind: Exclude<Kind, 'discrepancy'>) {
     event.preventDefault()
     if (!session || !report || report.tripId !== trip || writesBlocked || active.current || !navigator.onLine ||
         (integrated && (validatedReport.current?.request !== reportRequest.current ||

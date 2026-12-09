@@ -441,6 +441,7 @@ public sealed partial class B01BCommandJourneyTests
                 peerBefore, peerAfter, rows, replay = replay.Replayed,
                 race = race.Select(x => new { x.Status, x.OutcomeCode, x.ReasonCode }).ToArray() });
             complete = true;
+            await VerifyW3CDiscrepancy(scratch, connections, db, tenant, trip, peer);
         }
         finally
         {
