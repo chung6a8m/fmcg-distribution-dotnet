@@ -9,7 +9,8 @@ type Original = { caseId: string; tripId: string; offerId: string; tripCode: str
   countedAmount: number; countedBy: string; evidenceRef: string; assignee: string; dueAt: string; acceptanceId?: string }
 type Action = { actionId: string; commandId: string; actorId: string; kind: Kind; parentId: string | null;
   reason: string; evidenceRef: string; recordedAt: string }
-type Item = { original: Original; history: Action[]; state: string; canReport: boolean; canPropose: boolean; canApprove: boolean }
+type Recount = { approvalId:string; sourceId:string; countedAmount:number; countedBy:string; evidenceRef:string; recordedAt:string }
+type Item = { original: Original; history: Action[]; recounts: Recount[]; state: string; canReport: boolean; canPropose: boolean; canApprove: boolean }
 type Command = { commandId: string; tripId: string; caseId: string; kind: Kind; parentId: string | null;
   reason: string; evidenceRef: string }
 type Outcome = { status: string; code: string; commandId: string; caseId: string; actionId: string | null }
@@ -20,7 +21,8 @@ const kindLabel: Record<Kind,string> = {
 }
 const states: Record<string,string> = {
   OPEN: 'Đang mở', INVESTIGATED: 'Đã bổ sung đối soát', RECOUNT_PROPOSED: 'Chờ duyệt độc lập',
-  RECOUNT_APPROVED_NOT_RECEIVED: 'Đã duyệt hướng kiểm đếm lại · Chưa nhận tiền', ACCEPTED: 'Đã nhận tiền',
+  RECOUNT_APPROVED_NOT_RECEIVED: 'Đã duyệt hướng kiểm đếm lại · Chưa nhận tiền',
+  RECOUNT_MISMATCH: 'Kiểm đếm lại vẫn lệch · Cần đối soát tiếp', ACCEPTED: 'Đã nhận tiền',
 }
 const money = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 4 })
 const instant = new Intl.DateTimeFormat('vi-VN',{ dateStyle:'short',timeStyle:'short',timeZone:'Asia/Bangkok' })
@@ -132,6 +134,10 @@ export function W3CCaseWork({ token, identity, offline }: { token:string;identit
             <strong>{kindLabel[a.kind]}</strong> · {a.actorId} · {instant.format(new Date(a.recordedAt))}
             <p>{a.reason} · Bằng chứng {a.evidenceRef}</p><p>Mã sự kiện {a.actionId}</p>
           </li>)}</ol>
+          <ul className="c1-rows">{item.recounts.map(r=><li key={r.sourceId}>
+            Kiểm đếm lại {money.format(r.countedAmount)} VND · {r.countedBy} · {instant.format(new Date(r.recordedAt))}
+            <p>Bằng chứng {r.evidenceRef} · Nguồn {r.sourceId} · Duyệt {r.approvalId}</p>
+          </li>)}</ul>
           {(['REPORT','PROPOSE_RECOUNT','APPROVE_RECOUNT'] as Kind[]).filter(k=>
             k==='REPORT'?item.canReport:k==='PROPOSE_RECOUNT'?item.canPropose:item.canApprove).map(k=>
             <form key={k+':'+(item.history.at(-1)?.actionId??'new')} onSubmit={e=>submit(e,item,k)}>

@@ -14,7 +14,11 @@ internal sealed record B01E3CashDiscrepancyInput(
 internal sealed record B01E3CashDiscrepancyView(Guid CaseId, Guid OfferId,
     decimal OfferedAmount, decimal CountedAmount, decimal Difference,
     string CountedBy, string EvidenceRef, string Assignee, DateTimeOffset DueAt,
-    DateTimeOffset RecordedAt);
+    DateTimeOffset RecordedAt)
+{
+    public Guid? RecountApprovalId { get; init; }
+    public B01E3W3CCaseWork.RecountRow? LatestRecount { get; init; }
+}
 
 public sealed partial class App01dCashierUnloadService
 {

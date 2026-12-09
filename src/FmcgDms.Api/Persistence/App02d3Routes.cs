@@ -38,6 +38,10 @@ internal static class App02d3Routes
         if (settlement && ownerWarehouse)
         {
             B01E3W3CCaseWork.Map(group);
+            group.MapPost("/recount", async (W3CRecountInput input, ClaimsPrincipal user,
+                App01dCashierUnloadService service, CancellationToken ct) =>
+                CommandHttp(await service.RecountW3C(user,input,ct)))
+                .RequireAuthorization("SyntheticCashier");
             group.MapPost("/discrepancy", async (B01E3CashDiscrepancyInput input, ClaimsPrincipal user,
                 App01dCashierUnloadService service, CancellationToken ct) =>
                 CommandHttp(await service.RecordW3CDiscrepancy(user, input, ct)))

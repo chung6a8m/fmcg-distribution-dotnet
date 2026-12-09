@@ -65,8 +65,52 @@ internal static class B01E3W3CCaseWork
         public byte[] PayloadHash { get; set; } = [];
     }
 
-    internal sealed record WorkItem(CaseRow Original, ActionRow[] History, string State,
+    internal sealed class RecountRow
+    {
+        public Guid ApprovalId { get; set; }
+        public Guid SourceId { get; set; }
+        public decimal CountedAmount { get; set; }
+        public string CountedBy { get; set; } = "";
+        public string EvidenceRef { get; set; } = "";
+        public DateTimeOffset RecordedAt { get; set; }
+    }
+    internal sealed record WorkItem(CaseRow Original, ActionRow[] History, RecountRow[] Recounts, string State,
         bool CanReport, bool CanPropose, bool CanApprove);
+    internal sealed record RecountApproval(Guid ApprovalId,Guid OfferId,decimal OfferedAmount,string OriginalEvidence);
+
+    internal static async Task<RecountRow[]> Recounts(SqlConnection db,SqlTransaction tx,string tenant,Guid id,CancellationToken ct) =>
+        (await db.QueryAsync<RecountRow>(App02a3Sql.Cmd("""
+            SELECT ApprovalId,SourceId,CountedAmount,CountedBy,EvidenceRef,RecordedAt
+            FROM dbo.B01E3CashDiscrepancyRecount WITH(HOLDLOCK)
+            WHERE TenantId=@Tenant AND CaseId=@Case ORDER BY RecordedAt,SourceId
+            """,new { Tenant=tenant,Case=id },tx,ct))).ToArray();
+
+    // Called within the same D3 trip transaction (or a scoped report transaction).
+    // A consumed or superseded approval cannot be used for another physical count.
+    internal static async Task<RecountApproval?> ReadRecountApproval(SqlConnection db,SqlTransaction tx,
+        string tenant,Guid trip,Guid id,string cashier,CancellationToken ct)
+    {
+        var row=await db.QuerySingleOrDefaultAsync<CaseRow>(App02a3Sql.Cmd(CaseSql + """
+            
+            AND c.TripId=@Trip AND c.CaseId=@Case
+            """,new { Tenant=tenant,Trip=trip,Case=id },tx,ct));
+        if (row is null || row.AcceptanceId.HasValue || row.OfferedAmount<=0
+            || row.OfferedAmount!=decimal.Truncate(row.OfferedAmount) || Same(cashier,row.OfferedBy)) return null;
+        var history=await History(db,tx,tenant,id,ct);
+        if (history.LastOrDefault() is not {Kind:Approve} approved) return null;
+        var proposal=history.SingleOrDefault(x=>x.ActionId==approved.ParentId && x.Kind==Propose);
+        var report=proposal is null?null:history.SingleOrDefault(x=>x.ActionId==proposal.ParentId && x.Kind==Report);
+        if (proposal is null || report is null || !Independent(row,proposal.ActorId)
+            || !Independent(row,approved.ActorId) || Same(proposal.ActorId,approved.ActorId)
+            || Same(cashier,proposal.ActorId) || Same(cashier,approved.ActorId)
+            || !string.Equals(report.ActorId,row.Assignee,StringComparison.Ordinal)
+            || !await ActiveScope(db,tx,tenant,trip,row.Assignee,AssigneeRole,ct)
+            || !await ActiveScope(db,tx,tenant,trip,proposal.ActorId,MakerRole,ct)
+            || !await ActiveScope(db,tx,tenant,trip,approved.ActorId,CheckerRole,ct)
+            || (await Recounts(db,tx,tenant,id,ct)).Any(x=>x.ApprovalId==approved.ActionId))
+            return null;
+        return new(approved.ActionId,row.OfferId,row.OfferedAmount,row.EvidenceRef);
+    }
 
     internal static bool Enabled(TenantConnections connections) =>
         connections.UsesOwnerB01Warehouse && connections.UsesApp05Successor
@@ -151,12 +195,14 @@ internal static class B01E3W3CCaseWork
             && await ActiveScope(db,tx,tenant,row.TripId,latest.ActorId,MakerRole,ct)
             && history.Any(a=>a.ActionId==latest.ParentId && a.Kind==Report
                 && string.Equals(a.ActorId,row.Assignee,StringComparison.Ordinal));
+        var recounts=await Recounts(db,tx,tenant,row.CaseId,ct);
         string state=!pending?"ACCEPTED":latest?.Kind switch
         {
-            Report=>"INVESTIGATED",Propose=>"RECOUNT_PROPOSED",Approve=>"RECOUNT_APPROVED_NOT_RECEIVED",
+            Report=>"INVESTIGATED",Propose=>"RECOUNT_PROPOSED",
+            Approve=>recounts.Any(x=>x.ApprovalId==latest.ActionId)?"RECOUNT_MISMATCH":"RECOUNT_APPROVED_NOT_RECEIVED",
             _=>"OPEN"
         };
-        return new(row,history,state,pending && assigned,canPropose,canApprove);
+        return new(row,history,recounts,state,pending && assigned,canPropose,canApprove);
     }
 
     internal static async Task<bool> CanAccess(TenantConnections connections, ClaimsPrincipal user,CancellationToken ct)

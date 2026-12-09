@@ -220,10 +220,20 @@ public sealed partial class App01dCashierUnloadService
                 bool openCase = await HasW3CDiscrepancy(db, tx, tenant, pending, ct);
                 if (connections.UsesOwnerB01Warehouse && cashier)
                 {
+                    var discrepancy = openCase ? await ReadW3CDiscrepancy(db, tx, tenant, tripId, pending, ct) : null;
+                    if (discrepancy is not null && B01E3W3CCaseWork.Enabled(connections))
+                    {
+                        var approval = await B01E3W3CCaseWork.ReadRecountApproval(db,tx,tenant,tripId,discrepancy.CaseId,actor,ct);
+                        discrepancy = discrepancy with
+                        {
+                            RecountApprovalId = approval?.ApprovalId,
+                            LatestRecount = (await B01E3W3CCaseWork.Recounts(db,tx,tenant,discrepancy.CaseId,ct)).LastOrDefault()
+                        };
+                    }
                     report = report with
                     {
                         CashDiscrepancyEnabled = true,
-                        CashDiscrepancy = openCase ? await ReadW3CDiscrepancy(db, tx, tenant, tripId, pending, ct) : null,
+                        CashDiscrepancy = discrepancy,
                         CashDiscrepancyAssignees = await W3CAssignees(db, tx, tenant, tripId, ct)
                     };
                 }

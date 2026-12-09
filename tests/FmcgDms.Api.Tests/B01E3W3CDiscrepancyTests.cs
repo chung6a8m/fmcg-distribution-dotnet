@@ -264,6 +264,89 @@ public sealed partial class B01BCommandJourneyTests
             observations.Add(new { stage="assigned-investigation-disposition", reported, proposed, approved,
                 finalWork, financialBefore=after, financialAfter=await FinancialState(),
                 peerBefore=peerAfter, peerAfter=await B01DSaleDigest(peer), immutableSqlError=actionImmutable.Number });
+            if (approved?.ActionId is Guid approvalId)
+            {
+                W3CRecountInput Count(Guid approval,decimal actual,string evidence) =>
+                    new(CashierActor,Next(),Next(),trip,offer,caseId,approval,offeredAmount,actual,"VND",true,evidence);
+                var mismatch = Count(approvalId,39999m,"W3C-recount-still-mismatch");
+                Assert.Equal(approvalId,(await service.D3Report(cashier,trip,ct)).CashDiscrepancy?.RecountApprovalId);
+                var still = await service.RecountW3C(cashier,mismatch,ct);
+                Assert.Equal("CASH_HANDOVER_RECOUNT_MISMATCH_RECORDED",still.OutcomeCode);
+                Assert.True((await service.RecountW3C(cashier,mismatch,ct)).Replayed);
+                Assert.Equal("CONFLICT",(await service.RecountW3C(cashier,
+                    mismatch with { CountedAmount=39998m },ct)).Status);
+                Assert.Equal("RECOUNT_MISMATCH",Assert.Single(await B01E3W3CCaseWork.List(connections,worker,ct)).State);
+                Assert.Null((await service.D3Report(cashier,trip,ct)).CashDiscrepancy?.RecountApprovalId);
+                Rejected(await service.RecountW3C(cashier,Count(approvalId,offeredAmount,"W3C-used-approval"),ct),
+                    "W3C_RECOUNT_APPROVAL_OR_EVIDENCE_INVALID");
+                Assert.Equal(after,await FinancialState());
+                var report2=await B01E3W3CCaseWork.Record(connections,worker,work with
+                    { CommandId=Guid.NewGuid(),Reason="New investigation after mismatch",EvidenceRef="W3C-new-report" },ct);
+                var proposal2=await B01E3W3CCaseWork.Record(connections,maker,proposal with
+                    { CommandId=Guid.NewGuid(),ParentId=report2.ActionId,EvidenceRef="W3C-new-proposal" },ct);
+                var approval2=await B01E3W3CCaseWork.Record(connections,checker,new(Guid.NewGuid(),trip,caseId,
+                    B01E3W3CCaseWork.Approve,proposal2.ActionId,"Approve fresh count only","W3C-new-approval"),ct);
+                Assert.Equal("APPLIED",approval2.Status);
+                Guid newApproval=approval2.ActionId!.Value;
+                await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                    WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
+                    """,new { Tenant=tenant,Checker=checkerActor },cancellationToken:ct));
+                try
+                {
+                    Rejected(await service.RecountW3C(cashier,Count(newApproval,offeredAmount,"W3C-revoked-checker"),ct),
+                        "W3C_RECOUNT_APPROVAL_OR_EVIDENCE_INVALID");
+                }
+                finally
+                {
+                    await db.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App02ActorRoleGrant SET IsActive=1
+                        WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
+                        """,new { Tenant=tenant,Checker=checkerActor },cancellationToken:ct));
+                }
+                var exact=Count(newApproval,offeredAmount,"W3C-actual-exact-count");
+                Rejected(await service.RecountW3C(cashier,exact with { CommandId=Next(),Counted=false },ct),
+                    "W3C_RECOUNT_INPUT_INVALID");
+                Assert.Equal(after,await FinancialState());
+                var accepted=await service.RecountW3C(cashier,exact,ct);
+                Guid acceptance=Applied(accepted);
+                Assert.Equal("CASH_HANDOVER_ACCEPTED",accepted.OutcomeCode);
+                Assert.True((await service.RecountW3C(cashier,exact,ct)).Replayed);
+                Assert.Equal(acceptance,(await service.D3Outcome(cashier,trip,exact.ProducerId,exact.CommandId,ct))?.SourceId);
+                var finalReport=await service.D3Report(cashier,trip,ct);
+                Assert.Null(finalReport.PendingOfferId);
+                Assert.Equal(0m,finalReport.Custody);
+                Assert.Equal(80000m,finalReport.Fund);
+                string final=await FinancialState();
+                using var beforeDoc=JsonDocument.Parse(after);
+                using var finalDoc=JsonDocument.Parse(final);
+                var beforeState=beforeDoc.RootElement; var finalState=finalDoc.RootElement;
+                foreach(string key in new[]{"receipts","arRows","outstanding","stockQty","stockCost"})
+                    Assert.Equal(beforeState.GetProperty(key).GetDecimal(),finalState.GetProperty(key).GetDecimal());
+                Assert.Equal(beforeState.GetProperty("ledgerRows").GetInt32()+2,finalState.GetProperty("ledgerRows").GetInt32());
+                Assert.Equal(beforeState.GetProperty("acceptance").GetInt32()+1,finalState.GetProperty("acceptance").GetInt32());
+                string proof=string.Concat(await db.QueryAsync<string>(new CommandDefinition("""
+                    SELECT r.*,a.AcceptedAmount,a.EvidenceRef AS AcceptanceEvidence,
+                      (SELECT COUNT(*) FROM dbo.BusinessSourceLine l WHERE l.TenantId=r.TenantId AND l.BusinessSourceId=r.SourceId) AS PostingLines
+                    FROM dbo.B01E3CashDiscrepancyRecount r LEFT JOIN dbo.CashHandoverAcceptance a
+                      ON a.TenantId=r.TenantId AND a.Id=r.SourceId
+                    WHERE r.TenantId=@Tenant AND r.CaseId=@Case ORDER BY r.RecordedAt,r.SourceKind
+                    FOR JSON PATH,INCLUDE_NULL_VALUES
+                    """,new { Tenant=tenant,Case=caseId },cancellationToken:ct)));
+                using var proofs=JsonDocument.Parse(proof);
+                var rows2=proofs.RootElement.EnumerateArray().ToArray();
+                Assert.Equal(2,rows2.Length);
+                var nonposting=Assert.Single(rows2,x=>x.GetProperty("SourceKind").GetString()=="CASH_HANDOVER_RECOUNT_MISMATCH");
+                Assert.Equal(0,nonposting.GetProperty("PostingLines").GetInt32());
+                var posting=Assert.Single(rows2,x=>x.GetProperty("SourceKind").GetString()=="CASH_HANDOVER_ACCEPT");
+                Assert.Equal(acceptance,posting.GetProperty("SourceId").GetGuid());
+                Assert.Equal(offeredAmount,posting.GetProperty("AcceptedAmount").GetDecimal());
+                Assert.Equal(1,posting.GetProperty("PostingLines").GetInt32());
+                Assert.Equal(peerAfter,await B01DSaleDigest(peer));
+                Assert.Equal("ACCEPTED",Assert.Single(await B01E3W3CCaseWork.List(connections,worker,ct)).State);
+                observations.Add(new { stage="approved-physical-recount", still, accepted, proof,
+                    financialBefore=after,financialAfter=final,peerBefore=peerAfter,peerAfter=await B01DSaleDigest(peer) });
+            }
             complete = true;
         }
         finally
