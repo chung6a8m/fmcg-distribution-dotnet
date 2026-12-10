@@ -44,7 +44,7 @@ internal sealed partial class App02d3Dev
                 contractSha256=ContractSha,matrixSha256=MatrixSha,fixtureDefinitionSha256=FixtureSha,oracleSha256=OracleSha,
                 fixtureSha256=Hash(Path.Combine(evidence,"fixture.json")),browserReportSha256=File.Exists(junit)?Hash(junit):null,
                 checkpoints=Directory.GetFiles(Checkpoints,"*.json").Order().Select(p=>new {file=Path.GetFileName(p),sha256=Hash(p)}),
-                cases=results.OrderBy(x=>x.CaseId).ThenBy(x=>x.Scope),http
+                cases=results.OrderBy(x=>x.CaseId).ThenBy(x=>x.Scope),http,httpFailures
             });
             Console.WriteLine($"APP-02D.3 SQL comparison: {report}");
         }

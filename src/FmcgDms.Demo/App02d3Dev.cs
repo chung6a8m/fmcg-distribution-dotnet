@@ -29,10 +29,12 @@ internal sealed partial class App02d3Dev(string root, DemoRun run, string source
     private const string OracleSha = "8273CE3114EBFF437A616B3E77022707CD3629EE743870AA745ACCE75E1562CF";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private static readonly AsyncLocal<List<object>?> Current = new();
+    private static readonly AsyncLocal<(string Id,string Scope)?> CurrentCase = new();
     private readonly string evidence = Path.Combine(root,"TestResults","app02d3",run.Id);
     private string Checkpoints => Path.Combine(evidence,"checkpoints");
     private readonly List<CaseResult> results = [];
     private readonly List<object> http = [];
+    private readonly List<object> httpFailures = [];
     private readonly Dictionary<string, BrowserScene> canonical = [];
     private readonly Dictionary<string, UpgradeState> upgrades = [];
     private readonly Dictionary<(string Tenant,string Phase), D3State> phases = [];
@@ -282,15 +284,72 @@ internal sealed partial class App02d3Dev(string root, DemoRun run, string source
         using var request=new HttpRequestMessage(method,url+path);
         request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",Credential(tenant,role));
         if (input is not null) request.Content=JsonContent.Create(input,options:Json);
-        using var response=await client.SendAsync(request,ct);
-        string body=await response.Content.ReadAsStringAsync(ct);
+        var started=DateTimeOffset.UtcNow;
+        var timer=Stopwatch.StartNew();
+        string body;
+        int? responseStatus=null;
+        try
+        {
+            using var response=await client.SendAsync(request,ct);
+            responseStatus=(int)response.StatusCode;
+            body=await response.Content.ReadAsStringAsync(ct);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            long elapsedMs=timer.ElapsedMilliseconds;
+            var finished=DateTimeOffset.UtcNow;
+            // Preserve the actual synthetic request on a client timeout.
+            // Diagnostic only: never retry, replace the command identity,
+            // or turn an absent response into a successful case.
+            object? journal=input is D3Accept accept ? await ObserveTimedOutAccept(tenant,accept) : null;
+            lock(httpFailures) httpFailures.Add(new
+            {
+                tenant,role,method=method.Method,path,caseId=CurrentCase.Value?.Id,scope=CurrentCase.Value?.Scope,
+                request=input,startedAtUtc=started,finishedAtUtc=finished,elapsedMs,
+                timeoutMs=client.Timeout.TotalMilliseconds,responseStatus,errorType=ex.GetType().Name,error=ex.Message,
+                journal
+            });
+            throw;
+        }
         JsonElement result=body.TrimStart().StartsWith('{')?JsonSerializer.Deserialize<JsonElement>(body):default;
         string? Value(string key)=>result.ValueKind==JsonValueKind.Object&&result.TryGetProperty(key,out var x)&&x.ValueKind==JsonValueKind.String?x.GetString():null;
-        var reply=new Reply((int)response.StatusCode,Value("status"),Value("reasonCode")??Value("code"),
+        var reply=new Reply(responseStatus!.Value,Value("status"),Value("reasonCode")??Value("code"),
             Guid.TryParse(Value("sourceId"),out var id)?id:null,
             result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("replayed",out var repeat)&&repeat.ValueKind==JsonValueKind.True);
         lock (http) http.Add(new {tenant,role,method=method.Method,path,reply});
         return reply;
+    }
+
+    private async Task<object> ObserveTimedOutAccept(string tenant,D3Accept accept)
+    {
+        // Bounded, read-only post-timeout observation against the exact owned
+        // DB, not a claim about commit/rollback when the request was canceled.
+        try
+        {
+            using var diagnostic=new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await using var db=new SqlConnection(run.Connection(tenant));
+            await db.OpenAsync(diagnostic.Token);
+            int owned=await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+                SELECT COUNT(*) FROM dbo.LocalDemoOwner o
+                JOIN dbo.App00ScratchMarker m ON m.Nonce=o.RunId
+                CROSS JOIN dbo.AppTenantBinding b
+                WHERE o.RunId=@Run AND b.Slot=1 AND b.TenantId=@Tenant AND DB_NAME()=@Database;
+                """,new {Run=run.Id,Tenant=tenant,Database=run.Name(tenant)},commandTimeout:2,cancellationToken:diagnostic.Token));
+            if(owned!=1) return new {state="UNAVAILABLE",reason="OWNERSHIP_NOT_CONFIRMED"};
+            var rows=(await db.QueryAsync(new CommandDefinition("""
+                SELECT c.Id,c.TenantId,c.ProducerId,c.CommandId,c.ActorId,c.Status,c.OutcomeCode,c.ReasonCode,
+                    s.Id AS SourceId
+                FROM dbo.BusinessCommand c
+                LEFT JOIN dbo.BusinessSource s ON s.TenantId=c.TenantId AND s.BusinessCommandId=c.Id
+                WHERE c.TenantId=@Tenant AND c.ProducerId=@Producer AND c.CommandId=@Command;
+                """,new{Tenant=tenant,Producer=accept.ProducerId,Command=accept.CommandId},
+                commandTimeout:2,cancellationToken:diagnostic.Token))).ToArray();
+            return new {state="OBSERVED_AFTER_TIMEOUT",observedAtUtc=DateTimeOffset.UtcNow,rows};
+        }
+        catch(Exception error)
+        {
+            return new {state="UNAVAILABLE",reason=error.GetType().Name};
+        }
     }
 
     private static Guid Applied(Reply reply,string label)
@@ -316,6 +375,7 @@ internal sealed partial class App02d3Dev(string root, DemoRun run, string source
     {
         var comparisons=new List<object>();
         Current.Value=comparisons;
+        CurrentCase.Value=(id,scope);
         try
         {
             await verify();
@@ -326,6 +386,6 @@ internal sealed partial class App02d3Dev(string root, DemoRun run, string source
             Console.Error.WriteLine($"{id}/{scope}: {ex.Message}");
             results.Add(new(id,scope,"FAIL",comparisons.ToArray(),ex.Message));
         }
-        finally { Current.Value=null; }
+        finally { Current.Value=null; CurrentCase.Value=null; }
     }
 }
