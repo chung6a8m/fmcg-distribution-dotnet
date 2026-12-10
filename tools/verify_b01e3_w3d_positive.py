@@ -198,7 +198,13 @@ def verify(root, mode):
         check(inst(c["before"])==a and inst(c["published"])==inst(c["retry"])==inst(c["sameDay"])==b,"durable clock transition")
         if c["name"]!="nextday": check(c["beforeState"]==c["afterState"],"intraday clock no business mutation")
     ps,stops,dbs=d["processes"],d["stops"],d["databases"]
-    count=6 if mixed else 5
+    count=7 if mixed else 6
+    interrupted=one(original["cutoffInterruptions"],"controlled cutoff interruption")
+    check(interrupted["day"]=="2026-11-23" and inst(interrupted["before"])==FIRST
+          and inst(interrupted["manifestUtc"])==inst(interrupted["published"])==FIRST+onehour
+          and inst(interrupted["clockFileBeforeResume"])==FIRST
+          and interrupted["resumedApiPid"]==ps[3]["apiPid"] and interrupted["resumedVitePid"]==ps[3]["vitePid"],
+          "manifest ahead of clock file and actual Resume recovery")
     check(len(ps)==len(stops)==len(dbs)==count and [p["action"] for p in ps]==["Start"]+["Resume"]*(count-1)
           and [p["qualified"] for p in ps]==[False]+[True]*(count-1),"persistent host inventory")
     check(len({p[k] for p in ps for k in ("apiPid","vitePid")})==2*count and

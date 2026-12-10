@@ -289,7 +289,15 @@ internal sealed class App03DevSession
     // Stop is required by the same exclusive manifest lock used by NextDay.
     // Publish the new instant first: Resume will converge clock.utc from the
     // manifest if interrupted. Never rewrite a running host's clock.
-    internal static async Task<DateTime> AdvanceW3DCutoff(string source, string id, DateOnly day)
+    internal sealed class W3DCutoffInterrupted(DateTime manifestUtc, string clockFile)
+        : Exception("Controlled interruption after W3D manifest publication")
+    {
+        internal DateTime ManifestUtc { get; } = manifestUtc;
+        internal string ClockFile { get; } = clockFile;
+    }
+
+    internal static async Task<DateTime> AdvanceW3DCutoff(string source, string id, DateOnly day,
+        bool interruptAfterPublish = false)
     {
         var session = new App03DevSession(id, source, true, false, true, true, true, true, true);
         using var sessionLock = session.Acquire();
@@ -304,7 +312,14 @@ internal sealed class App03DevSession
         if (metadata.ClockUtc != App03DayBootstrap.Clock(day) && metadata.ClockUtc != target)
             throw new InvalidOperationException("Unsupported W3D intra-day transition.");
         if (metadata.ClockUtc != target)
+        {
             await session.Write(metadata with { ClockUtc = target });
+            // Qualification-only interruption, after actual durable manifest move and
+            // before any clock file update; no direct file mutation by the runner.
+            if (interruptAfterPublish)
+                throw new W3DCutoffInterrupted((await session.Read()).ClockUtc,
+                    await File.ReadAllTextAsync(session.ClockPath));
+        }
         await session.PrepareFieldDay(target);
         if (await File.ReadAllTextAsync(session.ClockPath) != target.ToString("O") ||
             (await session.Read()).ClockUtc != target)

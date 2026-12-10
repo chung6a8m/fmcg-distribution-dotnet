@@ -110,6 +110,7 @@ internal static class B01E3W3BProductEvidence
         var peerComparisons = new List<object>();
         var preparation = new List<object>();
         var revocations = new List<object>();
+        var cutoffInterruptions = new List<object>();
         var baseline = Array.Empty<DevF01Evidence.TableState>();
         var after = Array.Empty<DevF01Evidence.TableState>();
         bool completed = false, removed = false, noEffects = false;
@@ -224,7 +225,23 @@ internal static class B01E3W3BProductEvidence
                         }
                         else
                         {
-                            published = await App03DevSession.AdvanceW3DCutoff(source,run.Id,day);
+                            if(day==App03DayBootstrap.FirstDay)
+                            {
+                                App03DevSession.W3DCutoffInterrupted? interrupted=null;
+                                try { await App03DevSession.AdvanceW3DCutoff(source,run.Id,day,interruptAfterPublish:true); }
+                                catch(App03DevSession.W3DCutoffInterrupted ex) { interrupted=ex; }
+                                var witness=interrupted ?? throw new InvalidOperationException("Expected cutoff interruption");
+                                Require(witness.ManifestUtc==before.AddHours(1) &&
+                                    witness.ClockFile==before.ToString("O"),"actual manifest/clock split");
+                                live=await Open("Resume",true);
+                                int resumedApiPid=live.ApiPid, resumedVitePid=live.VitePid;
+                                await Stop(live);live=null;
+                                published=await App03DevSession.ReadW3DClock(source,run.Id);
+                                Require(published==witness.ManifestUtc,"Resume did not converge published cutoff");
+                                cutoffInterruptions.Add(new{day,before,manifestUtc=witness.ManifestUtc,
+                                    clockFileBeforeResume=witness.ClockFile,published,resumedApiPid,resumedVitePid});
+                            }
+                            else published = await App03DevSession.AdvanceW3DCutoff(source,run.Id,day);
                             retry = await App03DevSession.AdvanceW3DCutoff(source,run.Id,day);
                             await App03DevSession.Run("NextDay",root,source,run.Id,businessDate:day);
                             sameDay = await App03DevSession.ReadW3DClock(source,run.Id);
@@ -297,7 +314,7 @@ internal static class B01E3W3BProductEvidence
                 runId = run.Id, status = completed && removed && noEffects ? "COMPLETE" : "INCOMPLETE_OR_FAILED",
                 failureType = originalFailure?.GetType().Name,
                 subjects, browsers, sql, denials, processes, stops, databases, replays, peerComparisons,
-                preparation, revocations, positiveMode,
+                preparation, revocations, positiveMode, cutoffInterruptions,
                 tableStatesBefore = baseline, tableStatesAfter = after, noEffects, removed
             }, Json));
 
