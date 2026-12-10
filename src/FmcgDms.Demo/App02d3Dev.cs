@@ -301,7 +301,12 @@ internal sealed partial class App02d3Dev(string root, DemoRun run, string source
             // Preserve the actual synthetic request on a client timeout.
             // Diagnostic only: never retry, replace the command identity,
             // or turn an absent response into a successful case.
-            object? journal=input is D3Accept accept ? await ObserveTimedOutAccept(tenant,accept) : null;
+            object? journal=input switch
+            {
+                D3Accept accept => await ObserveTimedOutCommand(tenant,accept.ProducerId,accept.CommandId),
+                D2Request sale => await ObserveTimedOutCommand(tenant,sale.ProducerId,sale.CommandId),
+                _ => null
+            };
             lock(httpFailures) httpFailures.Add(new
             {
                 tenant,role,method=method.Method,path,caseId=CurrentCase.Value?.Id,scope=CurrentCase.Value?.Scope,
@@ -320,7 +325,7 @@ internal sealed partial class App02d3Dev(string root, DemoRun run, string source
         return reply;
     }
 
-    private async Task<object> ObserveTimedOutAccept(string tenant,D3Accept accept)
+    private async Task<object> ObserveTimedOutCommand(string tenant,string producer,string command)
     {
         // Bounded, read-only post-timeout observation against the exact owned
         // DB, not a claim about commit/rollback when the request was canceled.
@@ -342,7 +347,7 @@ internal sealed partial class App02d3Dev(string root, DemoRun run, string source
                 FROM dbo.BusinessCommand c
                 LEFT JOIN dbo.BusinessSource s ON s.TenantId=c.TenantId AND s.BusinessCommandId=c.Id
                 WHERE c.TenantId=@Tenant AND c.ProducerId=@Producer AND c.CommandId=@Command;
-                """,new{Tenant=tenant,Producer=accept.ProducerId,Command=accept.CommandId},
+                """,new{Tenant=tenant,Producer=producer,Command=command},
                 commandTimeout:2,cancellationToken:diagnostic.Token))).ToArray();
             return new {state="OBSERVED_AFTER_TIMEOUT",observedAtUtc=DateTimeOffset.UtcNow,rows};
         }

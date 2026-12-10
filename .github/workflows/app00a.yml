@@ -1014,7 +1014,9 @@ jobs:
     needs: [classify]
     if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs-only') }}
     runs-on: windows-2022
-    timeout-minutes: 45
+    # W3D adds complete persistent journeys; run 48487288402 reached the 45-minute job cap.
+    # This is a runner budget only; all command, browser and scenario deadlines remain unchanged.
+    timeout-minutes: 60
     env:
       APP03_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
