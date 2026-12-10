@@ -310,6 +310,20 @@ internal sealed class App03DevSession
         return target;
     }
 
+    internal static async Task<DateTime> ReadW3DClock(string source, string id)
+    {
+        var session = new App03DevSession(id, source, true, false, true, true, true, true, true);
+        using var sessionLock = session.Acquire();
+        var metadata = await session.Read();
+        if (!metadata.Ready || metadata.Profile != App03A1Profile.SuccessorName ||
+            metadata.CreatedSource != source)
+            throw new InvalidOperationException("W3D clock read requires its source-bound owned session.");
+        await session.VerifyBindings();
+        if (await File.ReadAllTextAsync(session.ClockPath) != metadata.ClockUtc.ToString("O"))
+            throw new InvalidOperationException("W3D clock file differs from durable manifest.");
+        return metadata.ClockUtc;
+    }
+
     private async Task Advance(DateOnly target)
     {
         var metadata = await Read();

@@ -171,9 +171,33 @@ internal static class B01E3W3BProductEvidence
                     subjects.Select(x => new B01E3W3CProductEvidence.Subject(x.Tenant,x.Actor,x.Trip)).ToArray(),
                     async host => { await Stop(host); live=null; live=await Open("Resume",true); return live; },ct);
             if (w3dEvidence is not null)
-                await w3dEvidence.Execute(live, subjects.Select(x => new B01E3W3DIntegratedEvidence.Subject(
+                live = await w3dEvidence.Execute(live, subjects.Select(x => new B01E3W3DIntegratedEvidence.Subject(
                     x.Tenant,x.Trip,x.Warehouse,x.Sku,x.Vehicle,x.Right,
-                    browsers.Single(r => r.Tenant == x.Tenant && r.Phase == "sell").SourceId)).ToArray(),ct);
+                    browsers.Single(r => r.Tenant == x.Tenant && r.Phase == "sell").SourceId)).ToArray(),
+                    async (host, nextDay) =>
+                    {
+                        await Stop(host); live = null;
+                        var day = App03DayBootstrap.FirstDay;
+                        DateTime before = await App03DevSession.ReadW3DClock(source, run.Id);
+                        DateTime published, retry, sameDay;
+                        if (nextDay)
+                        {
+                            await App03DevSession.Run("NextDay", root, source, run.Id, businessDate: day.AddDays(1));
+                            published = await App03DevSession.ReadW3DClock(source, run.Id);
+                            await App03DevSession.Run("NextDay", root, source, run.Id, businessDate: day.AddDays(1));
+                            retry = await App03DevSession.ReadW3DClock(source, run.Id);
+                            sameDay = retry;
+                        }
+                        else
+                        {
+                            published = await App03DevSession.AdvanceW3DCutoff(source, run.Id, day);
+                            retry = await App03DevSession.AdvanceW3DCutoff(source, run.Id, day);
+                            await App03DevSession.Run("NextDay", root, source, run.Id, businessDate: day);
+                            sameDay = await App03DevSession.ReadW3DClock(source, run.Id);
+                        }
+                        live = await Open("Resume", true);
+                        return (live, before, published, retry, sameDay);
+                    },ct);
             await Stop(live); live = null;
             completed = true;
         }
@@ -208,9 +232,13 @@ internal static class B01E3W3BProductEvidence
             {
                 await WriteReport("w3b-review.json");
                 if(w3cEvidence is not null)
-                    await w3cEvidence.WriteReport(source,completed,removed,processes,stops,databases);
+                    await w3cEvidence.WriteReport(source,completed,removed,
+                        w3d ? processes.Take(4).ToArray() : processes.ToArray(),
+                        w3d ? stops.Take(4).ToArray() : stops.ToArray(),
+                        w3d ? databases.Take(4).ToArray() : databases.ToArray());
                 if (w3dEvidence is not null)
-                    await w3dEvidence.WriteReport(source,completed,removed,originalFailure?.GetType().Name);
+                    await w3dEvidence.WriteReport(source,completed,removed,originalFailure?.GetType().Name,
+                        processes,stops,databases);
             }
             catch (Exception ex) { cleanupError ??= ex; }
             if (cleanupError is not null)

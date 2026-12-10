@@ -33,8 +33,12 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
     private readonly List<object> observations = [];
     private bool finished;
     private object? finance;
+    private object? close;
+    private object? nextDay;
 
-    internal async Task Execute(App03DevHost host, Subject[] subjects, CancellationToken ct)
+    internal async Task<App03DevHost> Execute(App03DevHost host, Subject[] subjects,
+        Func<App03DevHost, bool, Task<(App03DevHost Host, DateTime Before, DateTime Published, DateTime Retry, DateTime SameDay)>> transition,
+        CancellationToken ct)
     {
         Require(subjects.Length == 2 && subjects.Select(s => s.Tenant).ToHashSet().SetEquals(DemoRun.Tenants),
             "exact two-tenant inventory");
@@ -105,8 +109,34 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
             Require(replayed.SequenceEqual(afterReadiness), "readiness mutated business state");
             journeys.Add(new { subject = s, before, after, start, committed, replayed, afterReadiness, exact });
         }
-        finance = await VerifyFinance(host, subjects.Single(s => s.Tenant == "tenant-a"), ct);
+        var positive = subjects.Single(s => s.Tenant == "tenant-a");
+        finance = await VerifyFinance(host, positive, ct);
+        var beforeClock = await Capture(ct);
+        var clock = await transition(host, false);
+        host = clock.Host;
+        var afterClock = await Capture(ct);
+        Require(clock.Before == App03DayBootstrap.Clock(App03DayBootstrap.FirstDay) &&
+            clock.Published == clock.Before.AddHours(1) && clock.Published == clock.Retry &&
+            clock.Published == clock.SameDay && beforeClock.SequenceEqual(afterClock),
+            "persistent intra-day cutoff and exact same-day replay");
+        close = await ReconcileAndClose(host, positive, clock.Published, beforeClock, afterClock, ct);
+        var original = await ReadClosedJourney(positive, ct);
+        var next = await transition(host, true);
+        host = next.Host;
+        Require(next.Before == clock.Published &&
+            next.Published == App03DayBootstrap.Clock(App03DayBootstrap.FirstDay.AddDays(1)) &&
+            next.Published == next.Retry && next.Retry == next.SameDay, "actual NextDay and replay");
+        var afterNext = await ReadClosedJourney(positive, ct);
+        Require(JsonElement.DeepEquals(original, afterNext), "NextDay changed original closed journey");
+        var originalClosure = await Send(host, host.CloseCredentials!["OPS"],
+            "/api/synthetic/app05/trip-close/trips/" + positive.Trip + "/closure", ct);
+        Require(originalClosure.Status == 200 &&
+            originalClosure.Body.GetProperty("closure").GetProperty("status").GetString() == "CLOSED" &&
+            originalClosure.Body.GetProperty("currentOpenWorkCount").GetInt32() == 0, "original closure recovery");
+        nextDay = new { before = next.Before, published = next.Published, retry = next.Retry, sameDay = next.SameDay,
+            original, afterNext, originalClosure };
         finished = true;
+        return host;
     }
 
     // The first downstream browser slice posts only the original exact-cash
@@ -203,6 +233,107 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
         return new { subject = s, deliveryId, sourceLineId, before, after, browser, businessBefore,
             businessAfter, peerBefore, peerAfter, readiness, businessAfterReadiness,
             peerAfterReadiness, financeAfterReadiness };
+    }
+
+    private async Task<object> ReconcileAndClose(App03DevHost host, Subject s, DateTime cutoff,
+        DevF01Evidence.TableState[] beforeClock, DevF01Evidence.TableState[] afterClock, CancellationToken ct)
+    {
+        await run.Verify(s.Tenant, app03Session: true);
+        await using var db = new SqlConnection(run.Connection(s.Tenant));
+        var source = await ReadRows(db, """
+            SELECT c.DeliveryId,c.SourceLineId,c.OccurredAt,c.RecordedAt,c.Quantity,c.Gross,c.Ar,c.Cost,c.Hash
+            FROM d4app.CommittedSource c JOIN dbo.SaleDelivery d
+                ON d.Id=c.DeliveryId AND d.BusinessSourceLineId=c.SourceLineId
+            WHERE d.TenantId=@Tenant AND d.TripId=@Trip AND d.BusinessSourceId=@SaleSource
+            """, s, ct);
+        Require(source.GetArrayLength() == 1, "original D4 close source");
+        var row = source[0];
+        Guid delivery = row.GetProperty("DeliveryId").GetGuid(), line = row.GetProperty("SourceLineId").GetGuid();
+        var financeBefore = await ReadFinance(db,s,delivery,line,ct);
+        Require(financeBefore.Receipts.GetArrayLength()==1 && financeBefore.Postings.GetArrayLength()==1
+            && financeBefore.ReportLines.GetArrayLength()==0, "resume retains un-reconciled receipt/post");
+        var factsBefore = await Read(s, ct);
+        Require(factsBefore.TripStatus == "RECONCILING" && factsBefore.Closures == 0, "before close");
+        var peerFinanceBefore = await CapturePeerFinance(ct);
+        var protectedBefore = await Capture(ct);
+        string browserFolder = Directory.CreateDirectory(Path.Combine(folder,"w3d-close",s.Tenant)).FullName;
+        var info = new ProcessStartInfo("node") { WorkingDirectory = Path.Combine(root,"web"),
+            UseShellExecute=false, CreateNoWindow=true };
+        foreach(var arg in new[]{"node_modules/@playwright/test/cli.js","test","--config","playwright.b01e3-w3d-close.config.ts"})
+            info.ArgumentList.Add(arg);
+        info.Environment["APP02C1_WEB_URL"]=host.WebUrl;
+        info.Environment["APP02C1_RUN_ID"]=run.Id;
+        info.Environment["B01W3D_CLOSE_DIR"]=browserFolder;
+        info.Environment["B01W3D_TRIP"]=s.Trip.ToString("D");
+        info.Environment["B01W3D_DELIVERY"]=delivery.ToString("D");
+        info.Environment["B01W3D_SOURCE_LINE"]=line.ToString("D");
+        info.Environment["B01W3D_CUTOFF"]=cutoff.ToString("O");
+        info.Environment["APP03_RECONCILER_TOKEN"]=host.FinanceCredentials!["RECONCILER"];
+        info.Environment["APP03_OPS_TOKEN"]=host.CloseCredentials!["OPS"];
+        using var process=Process.Start(info)??throw new InvalidOperationException("W3D close Chromium unavailable.");
+        try { await process.WaitForExitAsync(ct); Require(process.ExitCode==0,"W3D close Chromium failed"); }
+        finally { if(!process.HasExited){process.Kill(entireProcessTree:true);await process.WaitForExitAsync();} }
+        var browser=JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(browserFolder,"browser.json"),ct),Json);
+        Require(browser.GetProperty("status").GetString()=="PASS" && browser.GetProperty("runId").GetString()==run.Id
+            && browser.GetProperty("tenant").GetString()==s.Tenant && browser.GetProperty("trip").GetGuid()==s.Trip
+            && browser.GetProperty("sourceLine").GetGuid()==line && browser.GetProperty("delivery").GetGuid()==delivery,
+            "close browser scope");
+        Guid reportId=browser.GetProperty("reconcile").GetProperty("response").GetProperty("report").GetProperty("id").GetGuid();
+        var reports=await ReadRows(db,"SELECT * FROM d4app.AccountingReport WHERE Id=@ReportId",new{ReportId=reportId},ct);
+        Require(reports.GetArrayLength()==1 && reports[0].GetProperty("Status").GetString()=="RECONCILED_OK"
+            && reports[0].GetProperty("ExpectedCount").GetInt32()==1 && reports[0].GetProperty("OkCount").GetInt32()==1
+            && reports[0].GetProperty("CreatedAt").GetDateTimeOffset().UtcDateTime==cutoff, "nonempty same-day reconciliation");
+        var financeAfter=await ReadFinance(db,s,delivery,line,ct);
+        Require(JsonElement.DeepEquals(financeBefore.Source,financeAfter.Source)
+            && JsonElement.DeepEquals(financeBefore.Receipts,financeAfter.Receipts)
+            && JsonElement.DeepEquals(financeBefore.Postings,financeAfter.Postings)
+            && JsonElement.DeepEquals(financeBefore.Journal,financeAfter.Journal)
+            && financeAfter.ReportLines.GetArrayLength()==1,"reconciliation keeps original receipt/post");
+        var matched=financeAfter.ReportLines[0];
+        Require(matched.GetProperty("ReportId").GetGuid()==reportId && matched.GetProperty("DeliveryId").GetGuid()==delivery
+            && matched.GetProperty("SourceLineId").GetGuid()==line
+            && matched.GetProperty("ReceiptId").GetGuid()==financeBefore.Receipts[0].GetProperty("Id").GetGuid()
+            && matched.GetProperty("PostingId").GetGuid()==financeBefore.Postings[0].GetProperty("Id").GetGuid()
+            && matched.GetProperty("Status").GetString()=="RECONCILED_OK", "D4 report original keys");
+        foreach(var (field,value) in new (string,decimal)[]{("Quantity",2),("Gross",40000),("Ar",0),("Cost",24000)})
+            Require(matched.GetProperty("Expected"+field).GetDecimal()==value
+                && matched.GetProperty("Actual"+field).GetDecimal()==value
+                && matched.GetProperty("Diff"+field).GetDecimal()==0,"D4 literal "+field);
+        var closed=await ReadClosedJourney(s,ct);
+        var closure=closed.GetProperty("closure");
+        Require(closure.GetArrayLength()==1 && closure[0].GetProperty("Status").GetString()=="CLOSED"
+            && closure[0].GetProperty("OpenWorkCount").GetInt32()==0
+            && closure[0].GetProperty("ClosedAt").GetDateTimeOffset().UtcDateTime==cutoff
+            && closure[0].GetProperty("ClosureId").GetGuid()==browser.GetProperty("close").GetProperty("response").GetProperty("closureId").GetGuid(),
+            "durable exact original closure");
+        var factsAfter=await Read(s,ct);
+        Require(factsAfter==(factsBefore with {Closures=1,TripStatus="CLOSED"}),"closure has no stock or money effects");
+        var protectedAfter=await Capture(ct);
+        var peerFinanceAfter=await CapturePeerFinance(ct);
+        Require(Peer(protectedBefore,s).SequenceEqual(Peer(protectedAfter,s)) &&
+            protectedBefore.Where(x=>x.Table is not ("Trip" or "App05TripClosure" or "BusinessCommand"))
+                .SequenceEqual(protectedAfter.Where(x=>x.Table is not ("Trip" or "App05TripClosure" or "BusinessCommand"))) &&
+            peerFinanceBefore.SequenceEqual(peerFinanceAfter),"closure changed protected business or peer state");
+        return new { subject=s, cutoff,beforeClock,afterClock,financeBefore,financeAfter,reports,closed,browser,
+            factsBefore,factsAfter,protectedBefore,protectedAfter,peerFinanceBefore,peerFinanceAfter };
+    }
+
+    private async Task<JsonElement> ReadClosedJourney(Subject s, CancellationToken ct)
+    {
+        await run.Verify(s.Tenant, app03Session:true);
+        await using var db=new SqlConnection(run.Connection(s.Tenant));
+        var args=new {s.Tenant,s.Trip,s.SaleSource};
+        return JsonSerializer.SerializeToElement(new {
+            closure=await ReadRows(db,"SELECT * FROM dbo.App05TripClosure WHERE TenantId=@Tenant AND TripId=@Trip",args,ct),
+            trip=await ReadRows(db,"SELECT * FROM dbo.Trip WHERE TenantId=@Tenant AND Id=@Trip",args,ct),
+            sources=await ReadRows(db,"SELECT * FROM dbo.BusinessSource WHERE TenantId=@Tenant AND TripId=@Trip ORDER BY Id",args,ct),
+            sale=await ReadRows(db,"SELECT * FROM dbo.SaleDelivery WHERE TenantId=@Tenant AND BusinessSourceId=@SaleSource",args,ct),
+            ledger=await ReadRows(db,"""
+                SELECT e.* FROM dbo.LedgerEffect e JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
+                JOIN dbo.BusinessSource b ON b.TenantId=l.TenantId AND b.Id=l.BusinessSourceId
+                WHERE b.TenantId=@Tenant AND b.TripId=@Trip ORDER BY e.Id
+                """,args,ct)
+        },Json);
     }
 
     private static async Task<FinanceSnapshot> ReadFinance(SqlConnection db, Subject s, Guid deliveryId,
@@ -313,15 +444,16 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
         return new((int)response.StatusCode, body);
     }
 
-    internal Task WriteReport(string source, bool completed, bool removed, string? failureType) =>
+    internal Task WriteReport(string source, bool completed, bool removed, string? failureType,
+        object processes, object stops, object databases) =>
         File.WriteAllTextAsync(Path.Combine(folder, "w3d-slice-review.json"), JsonSerializer.Serialize(new
         {
-            schema = "B01E3_W3D_HANDOFF_SLICE_V2", source,
+            schema = "B01E3_W3D_HANDOFF_SLICE_V3", source,
             sourceHeadSha = Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? source,
             workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
             runId = run.Id, status = finished && completed && removed ? "SLICE_COMPLETE" : "INCOMPLETE_OR_FAILED",
-            integratedAcceptance = "NOT_VERIFIED", removed, failureType, journeys, observations, finance
+            integratedAcceptance = "NOT_VERIFIED", removed, failureType, journeys, observations, finance, close, nextDay, processes, stops, databases
         }, Json));
 
     private static void Require(bool condition, string message)

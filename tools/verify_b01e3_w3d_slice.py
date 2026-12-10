@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 from uuid import UUID
+from datetime import datetime, timezone
 from xml.etree import ElementTree
 
 import verify_b01e3_w3c as w3c
@@ -40,7 +41,7 @@ def index(rows):
 
 
 def verify(d, parent):
-    check(d["schema"] == "B01E3_W3D_HANDOFF_SLICE_V2" and
+    check(d["schema"] == "B01E3_W3D_HANDOFF_SLICE_V3" and
           d["status"] == "SLICE_COMPLETE" and d["integratedAcceptance"] == "NOT_VERIFIED"
           and d["removed"] is True and d["failureType"] is None, "slice status")
     for k in ("source", "sourceHeadSha", "workflowRunId", "workflowAttempt", "runId"):
@@ -194,6 +195,76 @@ def verify_w3b_lineage(d, root):
               sale["outcome"]["status"] == "APPLIED", "W3B original sale lineage")
 
 
+def instant(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def verify_close(d, root):
+    f, c, n = d["finance"], d["close"], d["nextDay"]
+    check(c["subject"] == f["subject"], "closure same subject")
+    check(instant(c["cutoff"]) == datetime(2026,11,23,3,tzinfo=timezone.utc), "same-day cutoff")
+    check(index(c["beforeClock"]) == index(c["afterClock"]), "clock advance no business effects")
+    check(c["financeBefore"] == f["after"], "receipt and posting survive restart")
+    before, after = c["financeBefore"], c["financeAfter"]
+    check(all(before[k] == after[k] for k in ("source","receipts","postings","journal")), "original finance immutable")
+    check(len(c["reports"]) == len(after["reportLines"]) == 1, "nonempty reconciliation")
+    report, line = c["reports"][0], after["reportLines"][0]
+    for key, value in dict(Status="RECONCILED_OK", ExpectedCount=1, ReceivedCount=1, PostedCount=1,
+                           OkCount=1, DiffCount=0, PendingCount=0).items():
+        check(report[key] == value, "report " + key)
+    check(instant(report["CreatedAt"]) == instant(report["AsOf"]) == instant(report["Cutoff"]) == instant(c["cutoff"])
+          and instant(report["FromUtc"]) <= instant(line["OccurredAt"]) < instant(report["Cutoff"]),
+          "reconciliation source and cutoff")
+    check(UUID(line["ReportId"]) == UUID(report["Id"]) and UUID(line["SourceLineId"]) == UUID(f["sourceLineId"])
+          and UUID(line["DeliveryId"]) == UUID(f["deliveryId"])
+          and UUID(line["ReceiptId"]) == UUID(after["receipts"][0]["Id"])
+          and UUID(line["PostingId"]) == UUID(after["postings"][0]["Id"]) and line["Status"] == "RECONCILED_OK", "report line lineage")
+    for key, value in dict(Quantity=2,Gross=40000,Ar=0,Cost=24000).items():
+        check(line["Expected"+key] == line["Actual"+key] == value and line["Diff"+key] == 0, "report literal "+key)
+    browser_dir = root / "w3d-close" / "tenant-a"
+    raw = json.loads((browser_dir / "browser.json").read_text(encoding="utf-8"))
+    check(raw == c["browser"] and raw["status"] == "PASS" and raw["runId"] == d["runId"]
+          and raw["tenant"] == "tenant-a" and UUID(raw["trip"]) == UUID(f["subject"]["trip"])
+          and UUID(raw["sourceLine"]) == UUID(f["sourceLineId"]) and UUID(raw["delivery"]) == UUID(f["deliveryId"]),
+          "close browser scope")
+    cases = ElementTree.parse(browser_dir / "junit.xml").findall(".//testcase")
+    check(len(cases) == 1 and "reconcile and close the original W3D trip" in cases[0].get("name","")
+          and not any(cases[0].find(k) is not None for k in ("failure","error","skipped")), "close Chromium JUnit")
+    rec, cl = raw["reconcile"], raw["close"]
+    check(rec["httpStatus"] == cl["httpStatus"] == 200 and UUID(rec["request"]["requestId"]) == UUID(report["Id"])
+          and UUID(rec["response"]["report"]["id"]) == UUID(report["Id"])
+          and rec["response"]["report"]["status"] == "RECONCILED_OK"
+          and len(rec["response"]["lines"]) == 1
+          and UUID(rec["response"]["lines"][0]["sourceLineId"]) == UUID(line["SourceLineId"]), "reconcile browser source")
+    check(len(c["closed"]["closure"]) == 1, "one durable closure")
+    closure = c["closed"]["closure"][0]
+    check(closure["Status"] == cl["response"]["status"] == "CLOSED" and closure["OpenWorkCount"] == 0
+          and UUID(closure["TripId"]) == UUID(raw["trip"]) and UUID(closure["ClosureId"]) == UUID(cl["response"]["closureId"])
+          and UUID(closure["CommandId"]) == UUID(cl["request"]["commandId"])
+          and closure["ExpectedRevision"] == cl["request"]["expectedRevision"], "closure browser original")
+    expect = dict(c["factsBefore"], closures=1, tripStatus="CLOSED")
+    check(c["factsAfter"] == expect, "close preserves stock and cash")
+    a,b = index(c["protectedBefore"]), index(c["protectedAfter"])
+    check(all(a[k] == b[k] for k in a if k[0] != "tenant-a" or k[1] not in ("Trip","App05TripClosure","BusinessCommand")),
+          "protected closure effects")
+    check(c["peerFinanceBefore"] == c["peerFinanceAfter"], "peer finance unchanged")
+    check(instant(n["before"]) == instant(c["cutoff"]) and
+          instant(n["published"]) == instant(n["retry"]) == instant(n["sameDay"]) ==
+          datetime(2026,11,24,2,tzinfo=timezone.utc), "true NextDay")
+    check(n["original"] == n["afterNext"] == c["closed"], "original closure and ledger survive NextDay")
+    check(n["originalClosure"]["status"] == 200 and
+          UUID(n["originalClosure"]["body"]["closure"]["closureId"]) == UUID(closure["ClosureId"])
+          and n["originalClosure"]["body"]["currentOpenWorkCount"] == 0, "server-discovered original closure")
+    ps, stops, dbs = d["processes"], d["stops"], d["databases"]
+    check(len(ps) == len(stops) == len(dbs) == 6 and
+          [p["action"] for p in ps] == ["Start"]+["Resume"]*5 and
+          [p["qualified"] for p in ps] == [False]+[True]*5, "six real host stages")
+    check(all(x == dbs[0] for x in dbs) and len({p[k] for p in ps for k in ("apiPid","vitePid")}) == 12,
+          "database stable and distinct host PIDs")
+    check(all(p["apiPid"] == s["apiPid"] and p["vitePid"] == s["vitePid"] and s["apiExited"] and s["viteExited"]
+              for p,s in zip(ps,stops)), "actual host stops")
+
+
 def main(root=Path("TestResults/b01e3-w3d")):
     w3c.main(root)
     files = list(root.glob("*/w3d-slice-review.json"))
@@ -207,7 +278,8 @@ def main(root=Path("TestResults/b01e3-w3d")):
     verify(d, json.loads((p.parent / "w3c-review.json").read_text(encoding="utf-8")))
     verify_w3b_lineage(d, p.parent)
     verify_finance(d, p.parent)
-    print("W3D handoff/finance slice only: exact return/release, mismatch fence, replay, original D4 browser receipt/post and peer SQL checked; reconciliation, closure and full integrated acceptance NOT_VERIFIED.")
+    verify_close(d, p.parent)
+    print("W3D exact tenant-a B-only through D4 and closure/NextDay recovery, tenant-b mismatch fence; full integrated acceptance NOT_VERIFIED.")
 
 
 if __name__ == "__main__":
