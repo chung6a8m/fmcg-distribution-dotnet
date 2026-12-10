@@ -140,6 +140,8 @@ internal sealed class App03DevSession
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W3D requires Windows LocalDB.");
             await B01E3W3BProductEvidence.Run(root,source,w3c:true,w3d:true);
+            await B01E3W3BProductEvidence.Run(root,source,positiveMode:"b-only");
+            await B01E3W3BProductEvidence.Run(root,source,positiveMode:"mixed");
             return;
         }
         if (operation == "VerifyB01E3W3CProduct")
