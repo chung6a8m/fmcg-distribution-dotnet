@@ -103,6 +103,44 @@ internal static class B01BLotExit
         return Plan(rows, granted, loaded, consumed);
     }
 
+    private sealed record AtomicConsumption(decimal BaseQuantity, string ProducerId,
+        string CommandId, string EvidenceRef);
+
+    // Additional admission proof, not a substitute for ValidIssues. No ordinary
+    // field, legacy D2 or isolated B01D posting can acquire W3A admission.
+    internal static async Task<bool> IsOwnedAtomicConsumption(SqlConnection db, SqlTransaction tx,
+        string tenant, Guid right, decimal consumed, CancellationToken ct)
+    {
+        if (consumed <= 0) return false;
+        var scope = new { Tenant = tenant, Right = right };
+        var rows = (await db.QueryAsync<AtomicConsumption>(new CommandDefinition("""
+            SELECT d.BaseQuantity,c.ProducerId,c.CommandId,e.EvidenceRef
+            FROM dbo.SaleDelivery d WITH (HOLDLOCK)
+            JOIN dbo.BusinessSource s WITH (HOLDLOCK) ON s.TenantId=d.TenantId AND s.Id=d.BusinessSourceId
+            JOIN dbo.BusinessCommand c WITH (HOLDLOCK) ON c.TenantId=s.TenantId AND c.Id=s.BusinessCommandId
+            JOIN dbo.D2SaleCommandScope sc WITH (HOLDLOCK) ON sc.TenantId=c.TenantId AND sc.CommandRowId=c.Id
+            JOIN dbo.CashReceipt cash WITH (HOLDLOCK) ON cash.TenantId=d.TenantId AND cash.SaleDeliveryId=d.Id
+            JOIN dbo.VerifiedCashEvidence e WITH (HOLDLOCK) ON e.TenantId=cash.TenantId
+                AND e.EvidenceRef=cash.VerificationEvidenceRef
+            WHERE d.TenantId=@Tenant AND d.StockRightId=@Right AND d.RightKind='B'
+                AND d.BaseQuantity>0 AND s.SourceKind='B_SALE_DELIVERY' AND s.TripId=d.TripId
+                AND s.CustomerId=d.CustomerId AND sc.TripId=d.TripId
+                AND c.Status='APPLIED' AND c.OutcomeCode='B01E3_W3A_POSTED'
+                AND c.ActorId=s.ActorId AND c.ProducerId COLLATE Latin1_General_100_BIN2=c.ActorId
+                AND e.TripId=d.TripId AND e.CustomerId=d.CustomerId AND e.ShipToSnapshotId=d.ShipToSnapshotId
+                AND e.PaymentMethod='CASH' AND e.VerificationStatus='VERIFIED'
+                AND e.VerifiedBy COLLATE Latin1_General_100_BIN2=c.ActorId
+                AND e.VerifiedAmount=d.PayableAmount AND cash.ReceivedAmount=d.PayableAmount
+            """, scope, tx, cancellationToken: ct))).ToArray();
+        int deliveries = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+            SELECT COUNT(*) FROM dbo.SaleDelivery WITH (HOLDLOCK)
+            WHERE TenantId=@Tenant AND StockRightId=@Right
+            """, scope, tx, cancellationToken: ct));
+        return deliveries > 0 && rows.Length == deliveries && rows.Sum(r => r.BaseQuantity) == consumed &&
+            rows.All(r => string.Equals(r.EvidenceRef,
+                App01c2BPostingService.W3AReference(tenant, r.ProducerId, r.CommandId), StringComparison.Ordinal));
+    }
+
     // Proof is deliberately per delivery AND per manifest/lot. A right-wide
     // aggregate cannot authorize moving an issue from one loaded line to another.
     internal static async Task<bool> ValidIssues(SqlConnection db, SqlTransaction tx, string tenant,

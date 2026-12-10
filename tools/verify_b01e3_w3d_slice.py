@@ -104,7 +104,7 @@ def verify(d, parent):
                   "source lineage")
         else:
             check(a["status"] in (200, 422) and a["body"]["status"] == "REJECTED"
-                  and a["body"]["reasonCode"] == "CUSTODY_NOT_SETTLED" and a["body"]["sourceId"] is None,
+                  and a["body"]["reasonCode"] == "CASH_HANDOVER_PENDING" and a["body"]["sourceId"] is None,
                   "cash mismatch fence")
         ready = observations[t, "readiness"]["response"]
         check(ready["status"] == 200 and ready["body"]["tripId"] == trip

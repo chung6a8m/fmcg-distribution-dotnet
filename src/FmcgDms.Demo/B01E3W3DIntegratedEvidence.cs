@@ -81,7 +81,7 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
             else
             {
                 Require(result.Status is 200 or 422 && result.Body.GetProperty("status").GetString() == "REJECTED"
-                    && result.Body.GetProperty("reasonCode").GetString() == "CUSTODY_NOT_SETTLED"
+                    && result.Body.GetProperty("reasonCode").GetString() == "CASH_HANDOVER_PENDING"
                     && result.Body.GetProperty("sourceId").ValueKind == JsonValueKind.Null
                     && !result.Body.GetProperty("replayed").GetBoolean(), "mismatch unload not fenced");
                 Require(before == after && BusinessOnly(start).SequenceEqual(BusinessOnly(committed)),
