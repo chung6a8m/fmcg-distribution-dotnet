@@ -43,7 +43,7 @@ jobs:
           LAB_D04_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$LAB_D04_SOURCE_HEAD"
-          test "$(dotnet --version)" = "10.0.404"
+          test "$(dotnet --version)" = "10.0.405"
           python -B -m unittest discover -s tests/app02b_lab -p 'test_docker_d04.py' -v
           dotnet build tools/lab-d04-sql/FmcgDms.Lab.D04.Sql.csproj -c Release
           PYTHONPATH="$GITHUB_WORKSPACE" python -B tests/app02b_lab/docker_d04_ci.py

@@ -40,14 +40,14 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.404'
+          dotnet-version: '10.0.405'
       - name: Assert exact PR source HEAD
         shell: bash
         env:
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
-          test "$(dotnet --version)" = "10.0.404"
+          test "$(dotnet --version)" = "10.0.405"
       - name: Compile and test six B04 source-contract cases
         run: |
           dotnet restore tests/FmcgDms.Preprod.Operations.Tests/FmcgDms.Preprod.Operations.Tests.csproj
@@ -109,7 +109,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.404'
+          dotnet-version: '10.0.405'
       - name: Assert final source and disposable LocalDB
         id: localdb
         shell: pwsh
@@ -118,7 +118,7 @@ jobs:
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if ((git rev-parse HEAD).Trim() -cne $env:SOURCE_HEAD) { throw 'B8_SOURCE_HEAD_MISMATCH' }
-          if ((dotnet --version).Trim() -ne '10.0.404') { throw 'B8_SDK_MISMATCH' }
+          if ((dotnet --version).Trim() -ne '10.0.405') { throw 'B8_SDK_MISMATCH' }
           ./scripts/Initialize-LocalDb.ps1
       - name: Collect redacted LocalDB startup failure diagnostics
         if: always() && steps.localdb.outcome == 'failure'

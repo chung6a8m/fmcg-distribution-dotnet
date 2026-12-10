@@ -86,13 +86,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.404'
+          dotnet-version: '10.0.405'
       - name: Verify disposable hosted runner and exact source
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true') { throw 'Hosted runner required' }
           if ((git rev-parse HEAD).Trim() -cne $env:REL75_SOURCE_SHA) { throw 'Wrong checkout' }
-          if ((dotnet --version).Trim() -cne '10.0.404') { throw 'Wrong SDK' }
+          if ((dotnet --version).Trim() -cne '10.0.405') { throw 'Wrong SDK' }
           ./scripts/Verify-Business.ps1
       - name: Start LocalDB once with existing budget
         id: localdb

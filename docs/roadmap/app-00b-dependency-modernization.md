@@ -16,7 +16,9 @@ Branches B and C may be stacked against A and B during development. **Merge sequ
 
 ## Version policy
 
-- Runtime family remains `net10.0` LTS; SDK fixed to `10.0.404` with `latestPatch` to avoid unreviewed feature-band changes.
+December 2026 security servicing (Issue #244) updates the current SDK/runtime and affected NuGet patch line; the earlier APP-00B acceptance rows remain historical. See [security servicing evidence and gates](../security/issue244-dotnet-servicing.md).
+
+- Runtime family remains `net10.0` LTS; SDK fixed to `10.0.405` with `latestPatch` to avoid unreviewed feature-band changes.
 - Align Microsoft framework packages with `10.0.x`; do not move to .NET 11 packages. Keep Dapper, FluentMigrator, React, Vite and TypeScript major versions unless a confirmed issue requires a change.
 - SqlClient stays on supported `6.1.x` patch line for this round rather than jumping to major 7, to minimize database transport risk.
 - xUnit v3 uses its native Microsoft Testing Platform v2 integration; preserve LocalDB A/B isolation assertions, negative tests and test evidence; do not silently run zero tests.
