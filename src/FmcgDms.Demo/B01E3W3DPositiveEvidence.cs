@@ -17,6 +17,9 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
     private Subject[] subjects=[];
     private bool finished;
     private bool Mixed=>mode=="mixed";
+    // The day bootstrap reuses truck A on day two. Choose the existing
+    // separately assigned truck B for mixed so explicit opening is meaningful.
+    private string SuccessorCode=>Mixed?"DEV-20261124-B":"DEV-20261124-A";
 
     internal async Task<App03DevHost> Execute(App03DevHost host,Subject[] input,
         Func<App03DevHost,DateOnly,bool,Task<(App03DevHost Host,DateTime Before,DateTime Published,DateTime Retry,DateTime SameDay)>> transition,
@@ -77,7 +80,18 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 .Single(x=>x.GetProperty("BusinessSourceId").GetGuid()==s.SaleSource);
             Guid successor=Guid.Empty;
             if(phase.StartsWith("day2",StringComparison.Ordinal)||phase=="nextday-read")
-                successor=before.GetProperty("trips").EnumerateArray().Single(x=>x.GetProperty("Code").GetString()=="DEV-20261124-A").GetProperty("Id").GetGuid();
+            {
+                var target=before.GetProperty("trips").EnumerateArray().Single(x=>x.GetProperty("Code").GetString()==SuccessorCode);
+                successor=target.GetProperty("Id").GetGuid();
+                if(phase=="day2-deliver" && Mixed)
+                {
+                    Guid vehicle=target.GetProperty("VehicleLocationId").GetGuid();
+                    Require(vehicle!=s.Vehicle &&
+                        !before.GetProperty("openings").EnumerateArray().Any(x=>x.GetProperty("StockLocationId").GetGuid()==vehicle) &&
+                        !before.GetProperty("balances").EnumerateArray().Any(x=>x.GetProperty("StockLocationId").GetGuid()==vehicle),
+                        "mixed successor needs a distinct vehicle with no SKU opening or balance");
+                }
+            }
             var source=phase=="day2-close"?before.GetProperty("deliveries").EnumerateArray()
                 .Single(x=>x.GetProperty("TripId").GetGuid()==successor):original;
             var info=new ProcessStartInfo("node"){WorkingDirectory=Path.Combine(root,"web"),UseShellExecute=false,CreateNoWindow=true};
@@ -134,11 +148,11 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
     {
         await run.Verify(s.Tenant,app03Session:true);
         await using var db=new SqlConnection(run.Connection(s.Tenant));
-        var args=new{s.Tenant,s.Trip,s.Warehouse,s.Sku,s.ALine,s.Right,s.ARight};
+        var args=new{s.Tenant,s.Trip,s.Warehouse,s.Sku,s.ALine,s.Right,s.ARight,SuccessorCode};
         var queries=new Dictionary<string,string>{
             ["trips"]="""
                 SELECT Id,Code,Status,VehicleLocationId,BusinessDate FROM dbo.Trip
-                WHERE TenantId=@Tenant AND (Id=@Trip OR Code='DEV-20261124-A') ORDER BY Id
+                WHERE TenantId=@Tenant AND (Id=@Trip OR Code=@SuccessorCode) ORDER BY Id
                 """,
             ["balances"]="SELECT StockLocationId,OnHandBaseQuantity,OnHandCostAmount FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant AND SkuId=@Sku ORDER BY StockLocationId",
             ["openings"]="SELECT * FROM dbo.PhysicalStockOpening WHERE TenantId=@Tenant AND SkuId=@Sku ORDER BY StockLocationId",
@@ -182,7 +196,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             ["execution"]="SELECT * FROM dbo.App05AHeldExecution WHERE TenantId=@Tenant AND OriginalRightId=@ARight ORDER BY RightId",
             ["closure"]="""
                 SELECT c.* FROM dbo.App05TripClosure c JOIN dbo.Trip t ON t.TenantId=c.TenantId AND t.Id=c.TripId
-                WHERE c.TenantId=@Tenant AND (c.TripId=@Trip OR t.Code='DEV-20261124-A') ORDER BY c.TripId
+                WHERE c.TenantId=@Tenant AND (c.TripId=@Trip OR t.Code=@SuccessorCode) ORDER BY c.TripId
                 """,
             ["d4Source"]="""
                 SELECT c.* FROM d4app.CommittedSource c JOIN dbo.SaleDelivery d ON d.Id=c.DeliveryId AND d.BusinessSourceLineId=c.SourceLineId
@@ -204,7 +218,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 SELECT e.* FROM dbo.LedgerEffect e JOIN dbo.BusinessSourceLine l ON l.TenantId=e.TenantId AND l.Id=e.BusinessSourceLineId
                 JOIN dbo.BusinessSource b ON b.TenantId=l.TenantId AND b.Id=l.BusinessSourceId
                 JOIN dbo.Trip t ON t.TenantId=b.TenantId AND t.Id=b.TripId
-                WHERE b.TenantId=@Tenant AND (b.TripId=@Trip OR t.Code='DEV-20261124-A') ORDER BY e.Id
+                WHERE b.TenantId=@Tenant AND (b.TripId=@Trip OR t.Code=@SuccessorCode) ORDER BY e.Id
                 """
         };
         var raw=new Dictionary<string,JsonElement>();

@@ -305,7 +305,13 @@ def verify(root, mode):
         check(closed==clocks["nextday"]["beforeState"][t] and after_next["confirm"]==closed["confirm"]
               and after_next["closure"]==closed["closure"] and after_next["deliveries"]==closed["deliveries"],
               "NextDay original immutable")
-        next_trip=one([r for r in after_next["trips"] if r["Code"]=="DEV-20261124-A"],"successor trip")
+        expected_code="DEV-20261124-B" if mixed else "DEV-20261124-A"
+        next_trip=one([r for r in after_next["trips"] if r["Code"]==expected_code],"successor trip")
+        if mixed:
+            check(not eqid(next_trip["VehicleLocationId"],s["vehicle"]) and
+                  not any(eqid(x["StockLocationId"],next_trip["VehicleLocationId"])
+                          for k in ("openings","balances") for x in after_next[k]),
+                  "new successor vehicle SKU opening genuinely absent")
         check(not eqid(next_trip["Id"],s["trip"]) and next_trip["BusinessDate"][:10]=="2026-11-24","new business day")
         if not mixed:
             final=phases[t,"nextday-read"]
