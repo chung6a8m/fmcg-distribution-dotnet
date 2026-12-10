@@ -57,7 +57,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 && clock.Before==App03DayBootstrap.Clock(date).AddHours(advanceDay?1:0),"durable clock");
             var after=new Dictionary<string,JsonElement>();
             foreach(var s in subjects) after.Add(s.Tenant,await Snapshot(s,ct));
-            clocks.Add(new{name,before,after,clock.Before,clock.Published,clock.Retry,clock.SameDay});
+            clocks.Add(new{name,beforeState=before,afterState=after,clock.Before,clock.Published,clock.Retry,clock.SameDay});
             if(!advanceDay)
                 Require(subjects.All(s=>JsonElement.DeepEquals(before[s.Tenant],after[s.Tenant])),"cutoff changed business");
         }
