@@ -181,6 +181,28 @@ def operational_recovery(b, suffix, role, changed):
     return original
 
 
+def verify_successor_journal(moved, before, b2, tenant):
+    # Keep per-command scope separate from the two-tenant W3B preparation
+    # receipt. Check the durable journal, not just the browser result IDs.
+    assign_call=recovery_matrix(b2,"/assign-successor",{"quantity":2},"COMMAND_PAYLOAD_CONFLICT")
+    transfer_call=recovery_matrix(b2,"/transfer-held",{"quantity":2},"COMMAND_PAYLOAD_CONFLICT")
+    check(len(moved["successorCommands"])==2 and not before["successorCommands"],"exact durable successor command journal")
+    for successor_call,kind in ((assign_call,"A_ASSIGN_SUCCESSOR"),(transfer_call,"A_TRANSFER_HELD")):
+        request=successor_call["request"]
+        response=successor_call["response"]
+        journal=at(moved["successorCommands"],"CommandId",request["commandId"])
+        check(journal["TenantId"]==tenant and journal["ActorId"]=="app05-tenant-ops" and journal["Applied"] is True,
+              "successor original command journal")
+        stored=json.loads(journal["Receipt"])
+        scope=stored.pop("_scope")
+        check(scope["kind"]==kind and eqid(scope["trip"],b2["trip"]) and
+              eqid(scope["line"],b2["aLine"]) and eqid(scope["destination"],request["destinationTripId"]),
+              "durable successor command scope")
+        fields={"bindingId","quantity"} if kind=="A_ASSIGN_SUCCESSOR" else {"bindingId","quantity","successorRightId","neverLoaded","returned"}
+        check(set(stored)==fields and all(stored[k]==response[k] for k in fields),"durable successor receipt body")
+    return assign_call,transfer_call
+
+
 def verify(root, mode):
     mixed=mode=="mixed"
     d=json.loads((root/"positive-review.json").read_text(encoding="utf-8"))
@@ -189,11 +211,11 @@ def verify(root, mode):
     subjects={s["tenant"]:s for s in d["subjects"]}
     check(len(d["subjects"])==2 and set(subjects)==set(TENANTS),"tenant inventory")
     wroot=root/"w3b-preparation"
-    original=json.loads((wroot/"w3b-review.json").read_text(encoding="utf-8-sig"))
-    provenance(original,root,"B01E3_W3B_PRODUCT_V1")
-    check(original["positiveMode"]==mode,"W3A positive preparation mode")
-    w3b.verify_browser_files(original,wroot)
-    check(all(original[k]==d[k] for k in ("source","sourceHeadSha","workflowRunId","workflowAttempt","runId")),
+    preparation_receipt=json.loads((wroot/"w3b-review.json").read_text(encoding="utf-8-sig"))
+    provenance(preparation_receipt,root,"B01E3_W3B_PRODUCT_V1")
+    check(preparation_receipt["positiveMode"]==mode,"W3A positive preparation mode")
+    w3b.verify_browser_files(preparation_receipt,wroot)
+    check(all(preparation_receipt[k]==d[k] for k in ("source","sourceHeadSha","workflowRunId","workflowAttempt","runId")),
           "W3A same-session provenance")
     phase_names=["day1-settle","day1-close","day2-deliver","day2-close"] if mixed else ["day1-settle","day1-close","nextday-read"]
     phase_keys=[(t,p) for p in phase_names for t in TENANTS]
@@ -212,7 +234,7 @@ def verify(root, mode):
         if c["name"]!="nextday": check(c["beforeState"]==c["afterState"],"intraday clock no business mutation")
     ps,stops,dbs=d["processes"],d["stops"],d["databases"]
     count=7 if mixed else 6
-    interrupted=one(original["cutoffInterruptions"],"controlled cutoff interruption")
+    interrupted=one(preparation_receipt["cutoffInterruptions"],"controlled cutoff interruption")
     check(interrupted["day"]=="2026-11-23" and inst(interrupted["before"])==FIRST
           and inst(interrupted["manifestUtc"])==inst(interrupted["published"])==FIRST+onehour
           and inst(interrupted["clockFileBeforeResume"])==FIRST
@@ -229,7 +251,7 @@ def verify(root, mode):
           all(x["owner"]==x["nonce"]==d["runId"] for x in dbs[0]),"same owned DB identities")
     for t,s in subjects.items():
         for p in phase_names: check(phases[t,p]["subject"]==s,"stable subject")
-        sale=one([x for x in original["browsers"] if x["tenant"]==t and x["phase"]=="sell"],"W3B sale")
+        sale=one([x for x in preparation_receipt["browsers"] if x["tenant"]==t and x["phase"]=="sell"],"W3B sale")
         check(eqid(sale["trip"],s["trip"]) and eqid(sale["sourceId"],s["saleSource"])
               and sale["outcome"]["status"]=="APPLIED" and sale["outcome"]["outcomeCode"]=="B01E3_W3A_POSTED","W3A original")
         settle=phases[t,"day1-settle"]
@@ -324,13 +346,7 @@ def verify(root, mode):
         check(p2["before"]==after_next,"day2 same DB continuity")
         moved=p2["after"]
         b2=browsers[t,"day2-deliver"]
-        assign_call=recovery_matrix(b2,"/assign-successor",{"quantity":2},"COMMAND_PAYLOAD_CONFLICT")
-        transfer_call=recovery_matrix(b2,"/transfer-held",{"quantity":2},"COMMAND_PAYLOAD_CONFLICT")
-        check(len(moved["successorCommands"])==2 and not p2["before"]["successorCommands"],"exact durable successor command journal")
-        for original in (assign_call,transfer_call):
-            journal=at(moved["successorCommands"],"CommandId",original["request"]["commandId"])
-            check(journal["TenantId"]==t and journal["ActorId"]=="app05-tenant-ops" and journal["Applied"] is True,
-                  "successor original command journal")
+        assign_call,transfer_call=verify_successor_journal(moved,p2["before"],b2,t)
         opening_call=operational_recovery(b2,"/open-a-vehicle","RECEIVER",{"confirmed":False})
         load_call=call(b2,"/load")
         load_line=one(load_call["request"]["lines"],"original successor load line")

@@ -1246,7 +1246,7 @@ jobs:
         env:
           APP03_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          python -B -m unittest discover -s tests/ci -p test_b01e3_w3d_slice.py
+          python -B -m unittest discover -s tests/ci -p "test_b01e3_w3d*.py"
           python -B tools/verify_b01e3_w3d_slice.py
           python -B tools/verify_b01e3_w3d_positive.py
       - name: Upload browser test evidence
