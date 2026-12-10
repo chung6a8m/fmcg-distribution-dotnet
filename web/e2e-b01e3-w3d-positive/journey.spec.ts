@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import { expect, test, type Page, type Locator, type BrowserContext } from '@playwright/test'
 import { auth } from '../e2e-app03-7/return-refund'
 import { app, accounting, c3, c4, d3, get, type Preview, type Closure, type ClosureHistory, type Work } from '../e2e-app05-2/fixture'
-import { assign, assignSuccessor, transferHeld } from '../e2e-app05-7/browser'
 
 test('W3D positive persistent operational journey', async ({ browser, request }) => {
   const runId=process.env.APP02C1_RUN_ID!, tenant=process.env.B01W3D_TENANT!, mode=process.env.B01W3D_MODE!,
@@ -20,10 +19,11 @@ test('W3D positive persistent operational journey', async ({ browser, request })
   const extras: Record<string, unknown>={}
   const contexts: BrowserContext[]=[]
   const identities: unknown[]=[]
+  const recoveries: {path:string; kind:string; role:string; request:object; httpStatus:number; response:unknown}[]=[]
   const actors: Record<string,string>={SOURCE:'c1-dev-sales',RECEIVER:tenant==='tenant-a'?'f05-receiver':'c1-dev-sales',CASHIER:'app03-cashier',ACCOUNTANT:'app03-d4-accountant',RECONCILER:'app03-d4-reconciler',OPS:'app05-tenant-ops',OWNER:'app03-owner'}
   async function save(status:string) {
     await writeFile(join(folder,'browser.json'),JSON.stringify({runId,tenant,mode,phase,trip,nextTrip,delivery,
-      sourceLine,aOrder,aLine,aConfirm,aRight,calls,reads,extras,identities,status},null,2))
+      sourceLine,aOrder,aLine,aConfirm,aRight,calls,reads,extras,identities,recoveries,status},null,2))
   }
   async function openRole(role:string,path:string) {
     // Each actor has its own browser storage; the durable DEV host, nonce and DB remain the same.
@@ -69,6 +69,22 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     expect(response.status(),path).toBe(200)
     return body
   }
+  async function recover(path:string,kind:string,role:string,body:object,status:number) {
+    const response=await request.post(path,{headers:auth(role),data:body})
+    const raw=await response.text()
+    let value:unknown=null
+    try{value=JSON.parse(raw)}catch{value=raw||null}
+    recoveries.push({path,kind,role,request:body,httpStatus:response.status(),response:value})
+    await save('INCOMPLETE')
+    expect(response.status(),kind+' '+path).toBe(status)
+    return value
+  }
+  async function successorRecovery(path:string,original:Record<string,unknown>,outcome:unknown) {
+    expect(await recover(path,'replay','OPS',original,200)).toEqual(outcome)
+    expect(await recover(path,'conflict','OPS',{...original,quantity:2},409)).toMatchObject({code:'COMMAND_PAYLOAD_CONFLICT'})
+    await recover(path,'wrong-role','RECEIVER',original,403)
+    await recover(path,'peer-tenant','PEER_OPS',original,403)
+  }
   const preview=(t:string)=>get<Preview>(request,app+'/'+t)
   const history=(t:string)=>get<ClosureHistory>(request,app+'/'+t+'/closure')
   async function finance(del:string,line:string) {
@@ -92,7 +108,19 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     if(remaining) {
       expect(ready).toMatchObject({state:'NEEDS_ASSIGNMENT',canClose:false,aLines:[expect.objectContaining({orderLineId:aLine,remaining:3,held:3})]})
       expect(ready.work).toEqual([expect.objectContaining({sourceKind:'A_REMAINDER',sourceId:aLine})])
-      extras.followUpId=await assign(ops,t,ready.work[0],'Xếp chuyến kế nhiệm 3 EA')
+      const row=ops.locator('[data-source-id="'+aLine+'"]')
+      await row.getByRole('button',{name:'Giao việc',exact:true}).press('Enter')
+      await row.getByLabel('Người phụ trách').selectOption('app05-assignee')
+      await row.getByLabel('Hạn xử lý (ICT)').fill('2026-11-24T12:00')
+      await row.getByLabel('Hành động tiếp theo').fill('Xếp chuyến kế nhiệm 3 EA')
+      await row.getByLabel('Lý do').fill('Bàn giao ca DEV W3D')
+      const assignment=await command(ops,path+'/follow-ups','Lưu giao việc',row)
+      extras.followUpId=assignment.followUpId
+      const original=calls[calls.length-1].request as Record<string,unknown>
+      expect(await recover(path+'/follow-ups','replay','OPS',original,200)).toEqual(assignment)
+      expect(await recover(path+'/follow-ups','conflict','OPS',{...original,nextAction:'Khác nội dung gốc'},409)).toMatchObject({code:'COMMAND_PAYLOAD_CONFLICT'})
+      await recover(path+'/follow-ups','wrong-role','RECEIVER',original,403)
+      await recover(path+'/follow-ups','peer-tenant','PEER_OPS',original,403)
       ready=await preview(t)
       expect(ready.state).toBe('READY_WITH_WORK')
     } else expect(ready).toMatchObject({state:'READY',work:[]})
@@ -102,13 +130,28 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     const closure:Closure=await command(ops,path+'/close','Xác nhận đóng chuyến',ops.getByRole('dialog',{name:'Xác nhận đóng chuyến'}))
     expect(closure).toMatchObject({tripId:t,status:remaining?'CLOSED_WITH_OPEN_CASES':'CLOSED',openWorkCount:remaining?1:0})
     const original=calls[calls.length-1]
-    const replay=await request.post(path+'/close',{headers:auth('OPS'),data:original.request as object})
-    expect(replay.status()).toBe(200)
-    expect(await replay.json()).toEqual(closure)
+    expect(await recover(path+'/close','replay','OPS',original.request as object,200)).toEqual(closure)
     reads.closure=await history(t)
     expect(reads.closure).toEqual({closure,currentOpenWorkCount:remaining?1:0})
-    reads.owner=await get(request,'/api/synthetic/app03/owner-overview','OWNER')
-    expect(reads.owner).toMatchObject({tenantId:tenant})
+    const owner=await openRole('OWNER','owner')
+    await expect(owner.getByRole('heading',{name:'Tổng quan Chủ NPP',exact:true})).toBeVisible()
+    const reportPromise=owner.waitForResponse(r=>new URL(r.url()).pathname==='/api/synthetic/app03/owner-overview'&&r.request().method()==='GET')
+    await owner.getByRole('button',{name:'Tải lại số liệu',exact:true}).click()
+    const ownerResponse=await reportPromise
+    expect(ownerResponse.status()).toBe(200)
+    const reportBody=await ownerResponse.json()
+    expect(reportBody).toMatchObject({tenantId:tenant})
+    reads.owner=reportBody
+    const metricName=day==='2026-11-23'?'Dư nợ B':'Dư nợ A'
+    await owner.getByRole('button',{name:metricName+' · VND',exact:true}).click()
+    const table=owner.getByRole('table',{name:'Nguồn '+metricName,exact:true})
+    const sourceRow=table.getByRole('row').filter({hasText:del})
+    await expect(sourceRow).toHaveCount(1)
+    const expectedAmount=day==='2026-11-23'?'0 VND':'54.000 VND'
+    await expect(sourceRow.getByRole('cell').last()).toContainText(expectedAmount)
+    extras.ownerUi={metric:day==='2026-11-23'?'ar-b':'ar-a',delivery:del,rowText:await sourceRow.innerText(),
+      valueText:await sourceRow.getByRole('cell').last().innerText()}
+    await save('INCOMPLETE')
   }
   await save('INCOMPLETE')
   try {
@@ -124,8 +167,7 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     const warehouse=await openRole('RECEIVER','settlement?trip='+trip)
     expect(await command(warehouse,d3+'/unload','Trả hàng tồn xe')).toMatchObject({status:'APPLIED',outcomeCode:'TRIP_REMAINDER_UNLOADED'})
     const original=calls[calls.length-1]
-    const replay=await request.post(d3+'/unload',{headers:auth('RECEIVER'),data:original.request as object})
-    expect(await replay.json()).toMatchObject({status:'APPLIED',sourceId:original.response.sourceId,replayed:true})
+    expect(await recover(d3+'/unload','replay','RECEIVER',original.request as object,200)).toMatchObject({status:'APPLIED',sourceId:original.response.sourceId,replayed:true})
     reads.settled=await get(request,d3+'/trips/'+trip,'SOURCE')
     expect(reads.settled).toMatchObject({tripStatus:'RECONCILING',custody:0,fund:40000,tripQty:0,bQuota:0,aHold:mixed?3:0})
     await finance(delivery,sourceLine)
@@ -140,11 +182,27 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     const scope=await get<any>(request,path+'/successors')
     expect(scope).toMatchObject({confirmSourceId:aConfirm,rights:[expect.objectContaining({rightId:aRight,held:3,returned:3})]})
     const ops=await openRole('OPS','trip-close?trip='+trip)
-    const binding=await assignSuccessor(ops,trip,aLine,nextTrip,3)
-    const transfer=await transferHeld(ops,trip,aLine,binding,aRight,3)
-    expect(transfer).toMatchObject({quantity:3,returned:3})
+    const row=ops.locator('[data-source-id="'+aLine+'"]')
+    const assignForm=row.getByRole('form',{name:'Xếp chuyến kế nhiệm'})
+    await assignForm.getByLabel('Chuyến đích').selectOption(nextTrip)
+    await assignForm.getByLabel('Lượng xếp chuyến (EA)').fill('3')
+    const assigned=await command(ops,path+'/assign-successor','Xếp chuyến',assignForm)
+    const binding=assigned.bindingId
+    expect(binding).toBeTruthy()
     extras.binding=binding
+    await successorRecovery(path+'/assign-successor',calls[calls.length-1].request as Record<string,unknown>,assigned)
+    const transferForm=row.getByRole('form',{name:'Chuyển HELD'})
+    await transferForm.getByLabel('Phần đã xếp').selectOption(binding)
+    await transferForm.getByLabel('Quyền giữ gốc').selectOption(aRight)
+    await transferForm.getByLabel('Lượng chuyển HELD (EA)').fill('3')
+    const transfer=await command(ops,path+'/transfer-held','Chuyển HELD',transferForm)
+    expect(transfer).toMatchObject({quantity:3,returned:3})
     extras.successorRight=transfer.successorRightId
+    await successorRecovery(path+'/transfer-held',calls[calls.length-1].request as Record<string,unknown>,transfer)
+    const pendingRights=await get<any[]>(request,c3+'/trips/'+nextTrip+'/rights','RECEIVER')
+    expect(pendingRights).toContainEqual(expect.objectContaining({id:transfer.successorRightId,vehicleOpeningRequired:true}))
+    reads.pendingRights=pendingRights
+    await save('INCOMPLETE')
     const kho=await openRole('RECEIVER','load?trip='+nextTrip+'&order='+aOrder)
     const panel=kho.getByRole('region',{name:'Lập đợt nạp'})
     await panel.getByRole('checkbox',{name:'Xác nhận xe không có tồn đầu SKU này'}).check()
