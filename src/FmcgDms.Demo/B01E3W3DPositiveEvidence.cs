@@ -99,13 +99,19 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 ["APP03_ACCOUNTANT_TOKEN"]=host.FinanceCredentials![prefix+"ACCOUNTANT"],
                 ["APP03_RECONCILER_TOKEN"]=host.FinanceCredentials[prefix+"RECONCILER"],
                 ["APP03_OWNER_TOKEN"]=host.FinanceCredentials[prefix+"OWNER"],
-                ["APP03_OPS_TOKEN"]=host.CloseCredentials![prefix+"OPS"]
+                ["APP03_OPS_TOKEN"]=host.CloseCredentials![prefix+"OPS"],
+                ["APP03_PEER_OPS_TOKEN"]=host.CloseCredentials[a?"PEER_OPS":"OPS"]
             };
             foreach(var item in env)info.Environment[item.Key]=item.Value;
             using var process=Process.Start(info)??throw new InvalidOperationException("W3D positive Chromium unavailable.");
-            try{await process.WaitForExitAsync(ct);Require(process.ExitCode==0,phase+"/"+s.Tenant+" Chromium failed");}
+            try{await process.WaitForExitAsync(ct);}
             finally{if(!process.HasExited){process.Kill(entireProcessTree:true);await process.WaitForExitAsync();}}
-            browser=JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(path,"browser.json"),ct),Json);
+            // Preserve incomplete browser receipt before the SQL snapshot and owned cleanup.
+            string receiptPath=Path.Combine(path,"browser.json");
+            if(File.Exists(receiptPath))
+                browser=JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(receiptPath,CancellationToken.None),Json);
+            Require(process.ExitCode==0,phase+"/"+s.Tenant+" Chromium failed");
+            Require(browser.ValueKind==JsonValueKind.Object,"missing browser receipt");
             Require(browser.GetProperty("status").GetString()=="PASS"&&browser.GetProperty("runId").GetString()==run.Id
                 &&browser.GetProperty("phase").GetString()==phase&&browser.GetProperty("tenant").GetString()==s.Tenant
                 &&browser.GetProperty("mode").GetString()==mode&&browser.GetProperty("trip").GetGuid()==s.Trip,"browser identity");
@@ -167,6 +173,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 """,
             ["confirm"]="SELECT * FROM dbo.AConfirmedLineSnapshot WHERE TenantId=@Tenant AND AOrderLineId=@ALine",
             ["assignments"]="SELECT * FROM dbo.App05FollowUpAssignment WHERE TenantId=@Tenant AND TripId=@Trip ORDER BY FollowUpId",
+            ["successorCommands"]="SELECT * FROM dbo.App05ASuccessorCommand WHERE TenantId=@Tenant ORDER BY CommandId",
             ["binding"]="SELECT * FROM dbo.App05ASuccessor WHERE TenantId=@Tenant AND OrderLineId=@ALine ORDER BY BindingId",
             ["transfer"]="SELECT * FROM dbo.App05AHeldTransfer WHERE TenantId=@Tenant AND OriginalRightId=@ARight ORDER BY SuccessorRightId",
             ["execution"]="SELECT * FROM dbo.App05AHeldExecution WHERE TenantId=@Tenant AND OriginalRightId=@ARight ORDER BY RightId",

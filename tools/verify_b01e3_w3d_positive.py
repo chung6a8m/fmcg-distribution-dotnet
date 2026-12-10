@@ -126,12 +126,46 @@ def browser_receipt(p, root, mode, run):
     check(len(cases)==1 and "W3D positive persistent operational journey" in cases[0].get("name","")
           and not any(cases[0].find(k) is not None for k in ("failure","error","skipped")), "Chromium JUnit")
     check(all(x["httpStatus"]==200 for x in b["calls"]), "actual browser mutations")
+    expected_roles={"day1-settle":["SOURCE","CASHIER","RECEIVER","ACCOUNTANT"],
+                    "day1-close":["RECONCILER","OPS","OWNER"],
+                    "day2-deliver":["OPS","RECEIVER","SOURCE","RECEIVER","ACCOUNTANT"],
+                    "day2-close":["RECONCILER","OPS","OWNER"],"nextday-read":[]}
+    check([x["role"] for x in b["identities"]]==expected_roles[p["phase"]],"actual role context inventory")
+    actors={"SOURCE":"c1-dev-sales","RECEIVER":"f05-receiver" if b["tenant"]=="tenant-a" else "c1-dev-sales",
+            "CASHIER":"app03-cashier","ACCOUNTANT":"app03-d4-accountant","RECONCILER":"app03-d4-reconciler",
+            "OPS":"app05-tenant-ops","OWNER":"app03-owner"}
+    capability={"SOURCE":"sales","RECEIVER":"warehouse","CASHIER":"cashier","ACCOUNTANT":"accountant",
+                "RECONCILER":"reconciler","OPS":"tripClose","OWNER":"owner"}
+    routes={"SOURCE":"/work/delivery" if p["phase"]=="day2-deliver" else "/work/settlement",
+            "RECEIVER":"/work/settlement","CASHIER":"/work/settlement","ACCOUNTANT":"/work/finance",
+            "RECONCILER":"/work/finance","OPS":"/work/trip-close","OWNER":"/work/owner"}
+    for x in b["identities"]:
+        check(x["actorId"]==actors[x["role"]] and x["tenantId"]==b["tenant"] and x["sessionId"]==run
+              and x["businessDate"]==("2026-11-24" if p["phase"].startswith("day2") else "2026-11-23")
+              and x["permissions"][capability[x["role"]]] is True
+              and (x["route"]==routes[x["role"]] or (p["phase"]=="day2-deliver" and x["role"]=="RECEIVER" and x["route"]=="/work/load")),
+              "live role scope")
+    if p["phase"]=="day2-deliver":
+        check([x["route"] for x in b["identities"] if x["role"]=="RECEIVER"]==["/work/load","/work/settlement"],"successor warehouse routes")
     check(p["peerBefore"]==p["peerAfter"], "peer raw SQL unchanged")
     return b
 
 
 def call(b, suffix):
     return one([x for x in b["calls"] if x["path"].endswith(suffix)], "browser "+suffix)
+
+
+def recovery_matrix(b, suffix, changed, expected_code):
+    original=call(b,suffix)
+    rs=[x for x in b["recoveries"] if x["path"]==original["path"]]
+    check([r["kind"] for r in rs]==["replay","conflict","wrong-role","peer-tenant"],"recovery matrix "+suffix)
+    check([r["httpStatus"] for r in rs]==[200,409,403,403],"recovery status "+suffix)
+    check([r["role"] for r in rs]==["OPS","OPS","RECEIVER","PEER_OPS"],"recovery role "+suffix)
+    check(rs[0]["request"]==rs[2]["request"]==rs[3]["request"]==original["request"] and
+          rs[0]["response"]==original["response"],"original request/response replay "+suffix)
+    check(rs[1]["request"]==dict(original["request"],**changed) and rs[1]["response"]["code"]==expected_code,
+          "changed payload rejected "+suffix)
+    return original
 
 
 def verify(root, mode):
@@ -230,8 +264,14 @@ def verify(root, mode):
         check(eqid(c["ClosureId"],call(browser,"/close")["response"]["closureId"])
               and eqid(c["HandoffId"],br["TripUnloadId"]),"original closure lineage")
         check(inst(c["ClosedAt"])==FIRST+onehour,"original-day close clock")
+        ui=browser["extras"]["ownerUi"]
+        check(ui["metric"]=="ar-b" and eqid(ui["delivery"],delivery["Id"]) and delivery["Id"].lower() in ui["rowText"].lower()
+              and "0 VND" in ui["valueText"],"actual B owner drilldown")
         if mixed:
             assign=one(closed["assignments"],"A assignment")
+            original_assign=recovery_matrix(browser,"/follow-ups",{"nextAction":"Khác nội dung gốc"},"COMMAND_PAYLOAD_CONFLICT")
+            check(eqid(assign["CommandId"],original_assign["request"]["commandId"]) and
+                  eqid(assign["FollowUpId"],original_assign["response"]["followUpId"]),"assignment original command")
             check(assign["SourceKind"]=="A_REMAINDER" and eqid(assign["SourceId"],s["aLine"])
                   and assign["Assignee"]=="app05-assignee" and assign["DueAt"]
                   and eqid(assign["FollowUpId"],browser["extras"]["followUpId"]),"assignee/deadline")
@@ -257,6 +297,13 @@ def verify(root, mode):
         check(p2["before"]==after_next,"day2 same DB continuity")
         moved=p2["after"]
         b2=browsers[t,"day2-deliver"]
+        assign_call=recovery_matrix(b2,"/assign-successor",{"quantity":2},"COMMAND_PAYLOAD_CONFLICT")
+        transfer_call=recovery_matrix(b2,"/transfer-held",{"quantity":2},"COMMAND_PAYLOAD_CONFLICT")
+        check(len(moved["successorCommands"])==2 and not p2["before"]["successorCommands"],"exact durable successor command journal")
+        for original in (assign_call,transfer_call):
+            journal=at(moved["successorCommands"],"CommandId",original["request"]["commandId"])
+            check(journal["TenantId"]==t and journal["ActorId"]=="app05-tenant-ops" and journal["Applied"] is True,
+                  "successor original command journal")
         transfer=one(moved["transfer"],"HELD transfer")
         execution=one(moved["execution"],"HELD execution")
         binding=one(moved["binding"],"successor binding")
@@ -305,6 +352,10 @@ def verify(root, mode):
         stock(s,final,5,next_trip["VehicleLocationId"],0,0)
         cash_and_ledger(final,60000,54000)
         metric(end,"cogs","VND","relatedId",a["Id"],36000)
+        metric(end,"ar-a","VND","relatedId",a["Id"],54000)
+        ui=end["extras"]["ownerUi"]
+        check(ui["metric"]=="ar-a" and eqid(ui["delivery"],a["Id"]) and a["Id"].lower() in ui["rowText"].lower()
+              and "54.000 VND" in ui["valueText"],"actual A owner drilldown")
     return d["runId"]
 
 
