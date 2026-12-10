@@ -85,6 +85,14 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     await recover(path,'wrong-role','RECEIVER',original,403)
     await recover(path,'peer-tenant','PEER_OPS',original,403)
   }
+  async function operationalRecovery(path:string,role:'SOURCE'|'RECEIVER',changed:Record<string,unknown>) {
+    const original=calls[calls.length-1]
+    expect(original.path).toBe(path)
+    expect(await recover(path,'replay',role,original.request as object,200)).toEqual({...original.response,replayed:true})
+    expect(await recover(path,'conflict',role,{...(original.request as object),...changed},409)).toMatchObject({status:'CONFLICT'})
+    await recover(path,'wrong-role','OPS',original.request as object,403)
+    await recover(path,'peer-tenant',role==='SOURCE'?'PEER_SOURCE':'PEER_RECEIVER',original.request as object,403)
+  }
   const preview=(t:string)=>get<Preview>(request,app+'/'+t)
   const history=(t:string)=>get<ClosureHistory>(request,app+'/'+t+'/closure')
   async function finance(del:string,line:string) {
@@ -148,7 +156,7 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     const sourceRow=table.getByRole('row').filter({hasText:del})
     await expect(sourceRow).toHaveCount(1)
     const expectedAmount=day==='2026-11-23'?'0 VND':'54.000 VND'
-    await expect(sourceRow.getByRole('cell').last()).toContainText(expectedAmount)
+    await expect.poll(async()=> (await sourceRow.getByRole('cell').last().innerText()).replace(/^Giá trị\s*/,'').trim()).toBe(expectedAmount)
     extras.ownerUi={metric:day==='2026-11-23'?'ar-b':'ar-a',delivery:del,rowText:await sourceRow.innerText(),
       valueText:await sourceRow.getByRole('cell').last().innerText()}
     await save('INCOMPLETE')
@@ -173,8 +181,12 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     await finance(delivery,sourceLine)
   } else if(phase==='day1-close') await close(trip,delivery,sourceLine,'2026-11-23',mixed)
   else if(phase==='nextday-read') {
-    reads.original=await history(trip)
-    expect(reads.original).toMatchObject({closure:{tripId:trip,status:'CLOSED'},currentOpenWorkCount:0})
+    const ops=await openRole('OPS','trip-close?trip='+trip)
+    const oldClosure=await history(trip)
+    expect(oldClosure).toMatchObject({closure:{tripId:trip,status:'CLOSED'},currentOpenWorkCount:0})
+    await expect(ops.getByText(oldClosure.closure!.closureId,{exact:true})).toBeVisible()
+    reads.original=oldClosure
+    extras.nextDayRead={closureId:oldClosure.closure!.closureId,visible:await ops.getByText(oldClosure.closure!.closureId,{exact:true}).isVisible()}
     reads.next=await preview(nextTrip)
     expect(reads.next).toMatchObject({canClose:false})
   } else if(phase==='day2-deliver'&&mixed) {
@@ -207,11 +219,16 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     const panel=kho.getByRole('region',{name:'Lập đợt nạp'})
     await panel.getByRole('checkbox',{name:'Xác nhận xe không có tồn đầu SKU này'}).check()
     expect(await command(kho,c3+'/open-a-vehicle','Chuẩn bị tồn xe 0/0',panel)).toMatchObject({status:'APPLIED',outcomeCode:'A_VEHICLE_OPENED'})
+    await operationalRecovery(c3+'/open-a-vehicle','RECEIVER',{confirmed:false})
     await kho.getByLabel('Số lượng nạp dòng 1').fill('3')
     expect(await command(kho,c3+'/load','Nạp hàng')).toMatchObject({status:'APPLIED'})
+    const loadInput=calls[calls.length-1].request as {lines:Record<string,unknown>[]}
+    expect(loadInput.lines).toHaveLength(1)
+    await operationalRecovery(c3+'/load','RECEIVER',{lines:[{...loadInput.lines[0],quantity:'2'}]})
     const sales=await openRole('SOURCE','delivery?trip='+nextTrip)
     await sales.getByLabel(/Số lượng đã giao dòng/).fill('3')
     expect(await command(sales,c4+'/deliver','Xác nhận đã giao')).toMatchObject({status:'APPLIED'})
+    await operationalRecovery(c4+'/deliver','SOURCE',{quantity:'2'})
     const warehouse=await openRole('RECEIVER','settlement?trip='+nextTrip)
     expect(await command(warehouse,d3+'/unload','Bàn giao để đối soát')).toMatchObject({status:'APPLIED'})
     const work=(await preview(nextTrip)).work.filter((row:Work)=>row.sourceKind==='D4_RECONCILIATION')

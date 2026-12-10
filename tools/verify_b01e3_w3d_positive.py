@@ -129,7 +129,7 @@ def browser_receipt(p, root, mode, run):
     expected_roles={"day1-settle":["SOURCE","CASHIER","RECEIVER","ACCOUNTANT"],
                     "day1-close":["RECONCILER","OPS","OWNER"],
                     "day2-deliver":["OPS","RECEIVER","SOURCE","RECEIVER","ACCOUNTANT"],
-                    "day2-close":["RECONCILER","OPS","OWNER"],"nextday-read":[]}
+                    "day2-close":["RECONCILER","OPS","OWNER"],"nextday-read":["OPS"]}
     check([x["role"] for x in b["identities"]]==expected_roles[p["phase"]],"actual role context inventory")
     actors={"SOURCE":"c1-dev-sales","RECEIVER":"f05-receiver" if b["tenant"]=="tenant-a" else "c1-dev-sales",
             "CASHIER":"app03-cashier","ACCOUNTANT":"app03-d4-accountant","RECONCILER":"app03-d4-reconciler",
@@ -141,7 +141,7 @@ def browser_receipt(p, root, mode, run):
             "RECONCILER":"/work/finance","OPS":"/work/trip-close","OWNER":"/work/owner"}
     for x in b["identities"]:
         check(x["actorId"]==actors[x["role"]] and x["tenantId"]==b["tenant"] and x["sessionId"]==run
-              and x["businessDate"]==("2026-11-24" if p["phase"].startswith("day2") else "2026-11-23")
+              and x["businessDate"]==("2026-11-24" if p["phase"].startswith("day2") or p["phase"]=="nextday-read" else "2026-11-23")
               and x["permissions"][capability[x["role"]]] is True
               and (x["route"]==routes[x["role"]] or (p["phase"]=="day2-deliver" and x["role"]=="RECEIVER" and x["route"]=="/work/load")),
               "live role scope")
@@ -165,6 +165,19 @@ def recovery_matrix(b, suffix, changed, expected_code):
           rs[0]["response"]==original["response"],"original request/response replay "+suffix)
     check(rs[1]["request"]==dict(original["request"],**changed) and rs[1]["response"]["code"]==expected_code,
           "changed payload rejected "+suffix)
+    return original
+
+
+def operational_recovery(b, suffix, role, changed):
+    original=call(b,suffix)
+    rs=[x for x in b["recoveries"] if x["path"]==original["path"]]
+    check([x["kind"] for x in rs]==["replay","conflict","wrong-role","peer-tenant"],"operational recovery matrix "+suffix)
+    check([x["httpStatus"] for x in rs]==[200,409,403,403],"operational recovery status "+suffix)
+    check([x["role"] for x in rs]==[role,role,"OPS","PEER_"+role],"operational recovery role "+suffix)
+    check(rs[0]["request"]==rs[2]["request"]==rs[3]["request"]==original["request"]
+          and rs[0]["response"]==dict(original["response"],replayed=True),"operational exact replay "+suffix)
+    check(rs[1]["request"]==dict(original["request"],**changed) and rs[1]["response"]["status"]=="CONFLICT",
+          "operational changed body "+suffix)
     return original
 
 
@@ -272,7 +285,7 @@ def verify(root, mode):
         check(inst(c["ClosedAt"])==FIRST+onehour,"original-day close clock")
         ui=browser["extras"]["ownerUi"]
         check(ui["metric"]=="ar-b" and eqid(ui["delivery"],delivery["Id"]) and delivery["Id"].lower() in ui["rowText"].lower()
-              and "0 VND" in ui["valueText"],"actual B owner drilldown")
+              and ui["valueText"].removeprefix("Giá trị").strip()=="0 VND","actual B owner drilldown")
         if mixed:
             assign=one(closed["assignments"],"A assignment")
             original_assign=recovery_matrix(browser,"/follow-ups",{"nextAction":"Khác nội dung gốc"},"COMMAND_PAYLOAD_CONFLICT")
@@ -298,6 +311,8 @@ def verify(root, mode):
             final=phases[t,"nextday-read"]
             check(final["before"]==after_next==final["after"] and
                   eqid(browsers[t,"nextday-read"]["reads"]["original"]["closure"]["closureId"],c["ClosureId"]),"B-only read original")
+            witness=browsers[t,"nextday-read"]["extras"]["nextDayRead"]
+            check(witness["visible"] is True and eqid(witness["closureId"],c["ClosureId"]),"fresh browser original closure")
             continue
         p2=phases[t,"day2-deliver"]
         check(p2["before"]==after_next,"day2 same DB continuity")
@@ -310,10 +325,22 @@ def verify(root, mode):
             journal=at(moved["successorCommands"],"CommandId",original["request"]["commandId"])
             check(journal["TenantId"]==t and journal["ActorId"]=="app05-tenant-ops" and journal["Applied"] is True,
                   "successor original command journal")
+        opening_call=operational_recovery(b2,"/open-a-vehicle","RECEIVER",{"confirmed":False})
+        load_call=call(b2,"/load")
+        load_line=one(load_call["request"]["lines"],"original successor load line")
+        operational_recovery(b2,"/load","RECEIVER",{"lines":[dict(load_line,quantity="2")]})
+        delivery_call=operational_recovery(b2,"/deliver","SOURCE",{"quantity":"2"})
         transfer=one(moved["transfer"],"HELD transfer")
         execution=one(moved["execution"],"HELD execution")
         binding=one(moved["binding"],"successor binding")
         nr=execution["RightId"]
+        check(eqid(opening_call["request"]["tripId"],next_trip["Id"]) and
+              eqid(opening_call["request"]["rightId"],nr) and opening_call["request"]["confirmed"] is True and
+              eqid(load_line["rightId"],nr) and num(load_line["quantity"])==3 and
+              num(delivery_call["request"]["quantity"])==3,"successor opening/load/delivery request scope")
+        opened=at(moved["openings"],"StockLocationId",next_trip["VehicleLocationId"])
+        check(opened["SnapshotCode"].startswith("APP03-A-VEHICLE-") and
+              opened["BaseQuantity"]==opened["CostAmount"]==0,"explicit zero successor opening")
         check(eqid(binding["BindingId"],b2["extras"]["binding"]) and eqid(binding["OriginTripId"],s["trip"])
               and eqid(binding["DestinationTripId"],next_trip["Id"]) and eqid(binding["OrderLineId"],s["aLine"])
               and eqid(binding["ConfirmSourceId"],s["aConfirm"]) and eqid(transfer["OriginalRightId"],s["aRight"])
@@ -361,7 +388,7 @@ def verify(root, mode):
         metric(end,"ar-a","VND","relatedId",a["Id"],54000)
         ui=end["extras"]["ownerUi"]
         check(ui["metric"]=="ar-a" and eqid(ui["delivery"],a["Id"]) and a["Id"].lower() in ui["rowText"].lower()
-              and "54.000 VND" in ui["valueText"],"actual A owner drilldown")
+              and ui["valueText"].removeprefix("Giá trị").strip()=="54.000 VND","actual A owner drilldown")
     return d["runId"]
 
 

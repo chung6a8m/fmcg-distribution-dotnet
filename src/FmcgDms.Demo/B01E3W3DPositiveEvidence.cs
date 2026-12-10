@@ -100,7 +100,9 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 ["APP03_RECONCILER_TOKEN"]=host.FinanceCredentials[prefix+"RECONCILER"],
                 ["APP03_OWNER_TOKEN"]=host.FinanceCredentials[prefix+"OWNER"],
                 ["APP03_OPS_TOKEN"]=host.CloseCredentials![prefix+"OPS"],
-                ["APP03_PEER_OPS_TOKEN"]=host.CloseCredentials[a?"PEER_OPS":"OPS"]
+                ["APP03_PEER_OPS_TOKEN"]=host.CloseCredentials[a?"PEER_OPS":"OPS"],
+                ["APP03_PEER_SOURCE_TOKEN"]=a?host.PeerToken:host.SourceToken,
+                ["APP03_PEER_RECEIVER_TOKEN"]=a?host.PeerToken:host.ReceiverToken
             };
             foreach(var item in env)info.Environment[item.Key]=item.Value;
             using var process=Process.Start(info)??throw new InvalidOperationException("W3D positive Chromium unavailable.");
@@ -139,6 +141,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 WHERE TenantId=@Tenant AND (Id=@Trip OR Code='DEV-20261124-A') ORDER BY Id
                 """,
             ["balances"]="SELECT StockLocationId,OnHandBaseQuantity,OnHandCostAmount FROM dbo.PhysicalStockBalance WHERE TenantId=@Tenant AND SkuId=@Sku ORDER BY StockLocationId",
+            ["openings"]="SELECT * FROM dbo.PhysicalStockOpening WHERE TenantId=@Tenant AND SkuId=@Sku ORDER BY StockLocationId",
             ["pool"]="SELECT * FROM dbo.StockPool WHERE TenantId=@Tenant AND StockLocationId=@Warehouse AND SkuId=@Sku",
             ["rights"]="SELECT * FROM dbo.StockRight WHERE TenantId=@Tenant AND SkuId=@Sku ORDER BY Id",
             ["loads"]="""
