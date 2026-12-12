@@ -234,6 +234,28 @@ def instant(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def verify_close_identity(raw, run, trip):
+    identities = raw.get("identities")
+    check(isinstance(identities, list) and len(identities) == 2, "exact close actor context inventory")
+    for x, (role, actor, route, selected) in zip(identities, (
+        ("RECONCILER", "app03-d4-reconciler", "/work/finance", None),
+        ("OPS", "app05-tenant-ops", "/work/trip-close", trip),
+    )):
+        check(isinstance(x, dict) and x.get("role") == role and x.get("actorId") == actor
+              and x.get("tenantId") == "tenant-a" and x.get("sessionId") == run
+              and x.get("businessDate") == "2026-11-23" and x.get("sessionHttpStatus") == 200
+              and x.get("permission") is True and x.get("route") == route
+              and "selectedTrip" in x and x["selectedTrip"] == selected, "actual close role/session/route")
+    ready = raw.get("ready")
+    cl = raw.get("close")
+    check(isinstance(ready, dict) and ready.get("canClose") is True and ready.get("state") == "READY"
+          and ready.get("work") == [] and isinstance(ready.get("revision"), str) and bool(ready["revision"])
+          and isinstance(cl, dict) and isinstance(cl.get("request"), dict)
+          and cl["request"].get("expectedRevision") == ready["revision"]
+          and isinstance(cl.get("response"), dict) and cl["response"].get("closedBy") == "app05-tenant-ops"
+          and raw.get("stage") == "closure-recovered", "actual close readiness and signed outcome")
+
+
 def verify_close(d, root):
     f, c, n = d["finance"], d["close"], d["nextDay"]
     check(c["subject"] == f["subject"], "closure same subject")
@@ -262,6 +284,7 @@ def verify_close(d, root):
           and raw["tenant"] == "tenant-a" and UUID(raw["trip"]) == UUID(f["subject"]["trip"])
           and UUID(raw["sourceLine"]) == UUID(f["sourceLineId"]) and UUID(raw["delivery"]) == UUID(f["deliveryId"]),
           "close browser scope")
+    verify_close_identity(raw, d["runId"], raw["trip"])
     cases = ElementTree.parse(browser_dir / "junit.xml").findall(".//testcase")
     check(len(cases) == 1 and "reconcile and close the original W3D trip" in cases[0].get("name","")
           and not any(cases[0].find(k) is not None for k in ("failure","error","skipped")), "close Chromium JUnit")

@@ -181,12 +181,17 @@ class TransferFaultRaceTests(unittest.TestCase):
         after["transfer"]=[dict(OriginalRightId=right,SuccessorRightId=child,Returned=3,NeverLoaded=0)]
         after["transferLots"]=[dict(OriginalRightId=right,SuccessorRightId=child,LotId=lot_id,Returned=3,NeverLoaded=0)]
         proof=dict(tenant=tenant,actor="app05-tenant-ops",origin=trip,destination=destination,path="/transfer-held",
-                   request=req,faultStatus=500,expectedFaultSqlNumber=51926,before=before,rolledBack=copy.deepcopy(before),
+                   request=req,faultStatus=500,expectedFaultSqlNumber=51926,
+                   faultWitness=dict(kind="OWNED_SQL_SEQUENCE_TRIGGER_V1",runId="a"*32,tenant=tenant,
+                       actor="app05-tenant-ops",commandId=command,sequence="dbo.W3DTransferFault_"+UUID(command).hex,
+                       trigger="dbo.TR_W3DTransferFault_"+UUID(command).hex,triggerPresent=1,
+                       beforeValue=None,afterValue=1,removed=True),
+                   before=before,rolledBack=copy.deepcopy(before),
                    sqlBefore=sql,sqlRollback=copy.deepcopy(sql),
                    gate="APP02:EVENT:"+hashlib.sha256((tenant+"\x00APP05:app05-tenant-ops\x00"+UUID(command).hex).encode()).hexdigest().upper(),
                    holderSpid=64,waiters=[65,66],race=race,committed=committed,sqlCommitted=after,
                    revoked=1,restored=1,denied=403,afterRevoked=copy.deepcopy(committed),sqlAfterRevoked=copy.deepcopy(after))
-        browser=dict(tenant=tenant,trip=trip,nextTrip=destination,aLine=line,aRight=right,
+        browser=dict(runId="a"*32,tenant=tenant,trip=trip,nextTrip=destination,aLine=line,aRight=right,
                      calls=[dict(path="/transfer-held",request=req,response=response)],
                      extras=dict(transferRace=copy.deepcopy(race),transferLostAckRecovered=True,
                                  transferHistory=[dict(kind="A_TRANSFER_HELD",status="APPLIED",
@@ -196,6 +201,27 @@ class TransferFaultRaceTests(unittest.TestCase):
     def test_two_tenant_directed_race(self):
         verify_transfer_proof(*self.fixture())
         verify_transfer_proof(*self.fixture("tenant-b"))
+
+    def test_http_500_alone_is_not_fault_evidence(self):
+        p,b=self.fixture()
+        del p["transferProof"]["faultWitness"]
+        with self.assertRaises(SystemExit):
+            verify_transfer_proof(p,b)
+
+    def test_missing_or_wrong_trigger_observation(self):
+        for key, value in (("afterValue", None), ("afterValue", 2), ("afterValue", True),
+                           ("beforeValue", 1), ("triggerPresent", 0), ("removed", False),
+                           ("commandId", uid(999)), ("tenant", "tenant-b"), ("runId", "b"*32),
+                           ("sequence", "dbo.other"), ("trigger", "dbo.other"), ("actor", "other")):
+            with self.subTest(key=key, value=value):
+                p,b=self.fixture()
+                p["transferProof"]["faultWitness"][key]=value
+                with self.assertRaises(SystemExit):
+                    verify_transfer_proof(p,b)
+        p,b=self.fixture()
+        del p["transferProof"]["faultWitness"]["beforeValue"]
+        with self.assertRaises(SystemExit):
+            verify_transfer_proof(p,b)
 
     def test_no_rollback_proof(self):
         p,b=self.fixture()

@@ -234,6 +234,17 @@ def verify_transfer_proof(p, b):
           "transfer fault scope and exact original envelope")
     check(proof["faultStatus"]==500 and proof["expectedFaultSqlNumber"]==51926,
           "controlled transfer precommit fault HTTP")
+    witness = proof.get("faultWitness")
+    command = UUID(req["commandId"])
+    check(isinstance(witness, dict) and witness.get("kind") == "OWNED_SQL_SEQUENCE_TRIGGER_V1"
+          and witness.get("runId") == b["runId"] and witness.get("tenant") == b["tenant"]
+          and witness.get("actor") == "app05-tenant-ops" and witness.get("commandId") == str(command)
+          and witness.get("sequence") == "dbo.W3DTransferFault_" + command.hex
+          and witness.get("trigger") == "dbo.TR_W3DTransferFault_" + command.hex
+          and type(witness.get("triggerPresent")) is int and witness["triggerPresent"] == 1
+          and "beforeValue" in witness and witness["beforeValue"] is None
+          and type(witness.get("afterValue")) is int and witness["afterValue"] == 1
+          and witness.get("removed") is True, "observed exact precommit trigger firing and cleanup")
     before=transfer_index(proof["before"])
     check(before==transfer_index(proof["rolledBack"]) and proof["sqlBefore"]==proof["sqlRollback"],
           "transfer precommit rollback SQL")
@@ -371,6 +382,12 @@ def verify(root, mode):
     for k,p in phases.items():
         verify_boundary_replay(p,browsers[k],mixed)
         verify_transfer_proof(p,browsers[k])
+        if p["phase"] == "day2-deliver":
+            raw_fault = json.loads((root / p["phase"] / p["subject"]["tenant"] /
+                                    "transfer-fault-witness.json").read_text(encoding="utf-8"))
+            check(raw_fault == dict(faultStatus=p["transferProof"]["faultStatus"],
+                                    witness=p["transferProof"]["faultWitness"]),
+                  "standalone observed fault witness")
         verify_downstream_roles(p,browsers[k])
     clock_names=["day1-cutoff","nextday","day2-cutoff"] if mixed else ["day1-cutoff","nextday"]
     check([c["name"] for c in d["clocks"]]==clock_names,"clock inventory")

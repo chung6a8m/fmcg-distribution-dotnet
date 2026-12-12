@@ -278,27 +278,73 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
         await using var db=new SqlConnection(run.Connection(s.Tenant));
         var before=await TransferState();
         var sqlBefore=await Snapshot(s,ct);
+        // Sequence consumption survives transaction rollback. Use a fresh,
+        // command-specific scratch sequence referenced only by the exact trigger
+        // branch immediately before THROW. This observes actual trigger firing
+        // rather than treating any HTTP 500 as the expected SQL fault.
+        Require(DemoRun.Tenants.Contains(s.Tenant),"owned tenant");
+        string sequence="dbo.W3DTransferFault_"+command.ToString("N");
+        string trigger="dbo.TR_W3DTransferFault_"+command.ToString("N");
+        string createSequence=$"CREATE SEQUENCE {sequence} AS int START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 NO CYCLE NO CACHE;";
         string statement=$"""
-            CREATE TRIGGER dbo.TR_W3DTransferFault ON dbo.App05ASuccessorCommand AFTER INSERT AS
+            CREATE TRIGGER {trigger} ON dbo.App05ASuccessorCommand AFTER INSERT AS
             BEGIN
                 SET NOCOUNT ON;
-                IF EXISTS(SELECT 1 FROM inserted WHERE TenantId=N'{s.Tenant}' AND CommandId='{command:D}')
+                IF EXISTS(SELECT 1 FROM inserted WHERE TenantId=N'{s.Tenant}' AND ActorId=N'{actor}' AND CommandId='{command:D}')
+                BEGIN
+                    DECLARE @fired int;
+                    SET @fired=NEXT VALUE FOR {sequence};
                     THROW 51926,'W3D synthetic successor precommit fault.',1;
+                END;
             END;
             """;
-        Require(DemoRun.Tenants.Contains(s.Tenant),"owned tenant");
-        await db.ExecuteAsync(new CommandDefinition(OwnedSql+" EXEC(@Statement);",
-            new {scope.Tenant,scope.Name,scope.Nonce,Statement=statement},cancellationToken:ct));
-        int faultStatus;
-        try{faultStatus=(await Post(host,token,path,input,ct)).Status;}
+        var faultScope=new {scope.Tenant,scope.Name,scope.Nonce,Sequence=sequence,Trigger=trigger};
+        await db.OpenAsync(ct);
+        await using(var install=(SqlTransaction)await db.BeginTransactionAsync(ct))
+        {
+            await db.ExecuteAsync(new CommandDefinition(OwnedSql+" EXEC(@CreateSequence); EXEC(@Statement);",
+                new {scope.Tenant,scope.Name,scope.Nonce,CreateSequence=createSequence,Statement=statement},
+                transaction:install,cancellationToken:ct));
+            await install.CommitAsync(ct);
+        }
+        Task<int?> ReadFiring(CancellationToken token) => db.QuerySingleAsync<int?>(new CommandDefinition(
+            OwnedSql+" SELECT CONVERT(int,last_used_value) FROM sys.sequences WHERE object_id=OBJECT_ID(@Sequence,N'SO');",
+            faultScope,cancellationToken:token));
+        int faultStatus=0,triggerPresent=0;
+        int? beforeValue=null,afterValue=null;
+        bool removed=false;
+        try
+        {
+            triggerPresent=await db.QuerySingleAsync<int>(new CommandDefinition(OwnedSql+"""
+                SELECT COUNT(*) FROM sys.triggers WHERE object_id=OBJECT_ID(@Trigger,N'TR')
+                    AND parent_id=OBJECT_ID(N'dbo.App05ASuccessorCommand') AND is_disabled=0;
+                """,faultScope,cancellationToken:ct));
+            beforeValue=await ReadFiring(ct);
+            Require(triggerPresent==1 && beforeValue is null,"exact unused fault trigger witness");
+            faultStatus=(await Post(host,token,path,input,ct)).Status;
+            afterValue=await ReadFiring(ct);
+        }
         finally
         {
             using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await db.ExecuteAsync(new CommandDefinition(OwnedSql+" DROP TRIGGER dbo.TR_W3DTransferFault;",scope,cancellationToken:cleanup.Token));
+            await db.ExecuteAsync(new CommandDefinition(OwnedSql+$" DROP TRIGGER {trigger}; DROP SEQUENCE {sequence};",
+                faultScope,cancellationToken:cleanup.Token));
+            removed=await db.QuerySingleAsync<int>(new CommandDefinition(OwnedSql+"""
+                SELECT CASE WHEN OBJECT_ID(@Trigger,N'TR') IS NULL AND OBJECT_ID(@Sequence,N'SO') IS NULL
+                    THEN 1 ELSE 0 END;
+                """,faultScope,cancellationToken:cleanup.Token))==1;
+            // Keep the observation even when the HTTP request or assertion fails.
+            await File.WriteAllTextAsync(Path.Combine(folder,"transfer-fault-witness.json"),
+                JsonSerializer.Serialize(new {faultStatus,witness=new {kind="OWNED_SQL_SEQUENCE_TRIGGER_V1",
+                    runId=run.Id,s.Tenant,actor,commandId=command,sequence,trigger,triggerPresent,beforeValue,afterValue,removed}},Json),
+                CancellationToken.None);
         }
+        var faultWitness=new {kind="OWNED_SQL_SEQUENCE_TRIGGER_V1",runId=run.Id,s.Tenant,actor,
+            commandId=command,sequence,trigger,triggerPresent,beforeValue,afterValue,removed};
         var rolledBack=await TransferState();
         var sqlRollback=await Snapshot(s,ct);
-        Require(faultStatus==500 && before.SequenceEqual(rolledBack) &&
+        Require(faultStatus==500 && triggerPresent==1 && beforeValue is null && afterValue==1 && removed &&
+            before.SequenceEqual(rolledBack) &&
             JsonElement.DeepEquals(sqlBefore,sqlRollback),"transfer fault rolls back all protected effects");
 
         // Hold only the original command identity gate; both browser dispatches
@@ -375,7 +421,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             JsonElement.DeepEquals(sqlCommitted,sqlAfterRevoked),"revoked original transfer has no effects");
         await File.WriteAllTextAsync(Path.Combine(folder,"transfer-restored"),"READY",ct);
         return new {s.Tenant,origin=s.Trip,destination=successor,actor,path,request=input,faultStatus,
-            expectedFaultSqlNumber=51926,before,rolledBack,sqlBefore,sqlRollback,gate,holderSpid=owner,waiters,
+            expectedFaultSqlNumber=51926,faultWitness,before,rolledBack,sqlBefore,sqlRollback,gate,holderSpid=owner,waiters,
             race,committed,sqlCommitted,revoked,restored,denied,afterRevoked,sqlAfterRevoked};
     }
 

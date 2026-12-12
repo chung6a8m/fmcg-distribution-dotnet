@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify_b01e3_w3d_slice import TABLES, TENANTS, verify_finance, verify_mismatch_close
+from verify_b01e3_w3d_slice import TABLES, TENANTS, verify_finance, verify_mismatch_close, verify_close_identity
 
 
 def uid(n):
@@ -102,6 +102,49 @@ class FinanceRawGateTests(unittest.TestCase):
             encoding="utf-8")
         with self.assertRaises(SystemExit):
             self.verify()
+
+
+class CloseIdentityTests(unittest.TestCase):
+    def fixture(self):
+        run, trip = "a"*32, uid(1)
+        identities = [
+            dict(role=role, actorId=actor, route=route, selectedTrip=selected,
+                 tenantId="tenant-a", sessionId=run, businessDate="2026-11-23",
+                 sessionHttpStatus=200, permission=True)
+            for role, actor, route, selected in (
+                ("RECONCILER", "app03-d4-reconciler", "/work/finance", None),
+                ("OPS", "app05-tenant-ops", "/work/trip-close", trip))
+        ]
+        return dict(identities=identities, stage="closure-recovered",
+                    ready=dict(canClose=True, state="READY", work=[], revision="r1"),
+                    close=dict(request=dict(expectedRevision="r1"),
+                               response=dict(closedBy="app05-tenant-ops"))), run, trip
+
+    def test_distinct_signed_actor_scopes(self):
+        verify_close_identity(*self.fixture())
+
+    def test_missing_or_wrong_actor_scope(self):
+        for key, value in (("actorId", "app03-d4-reconciler"), ("tenantId", "tenant-b"),
+                           ("sessionId", "b"*32), ("permission", False), ("sessionHttpStatus", 403),
+                           ("businessDate", "2026-11-24"), ("route", "/work/finance"),
+                           ("selectedTrip", uid(99))):
+            with self.subTest(key=key):
+                raw, run, trip = self.fixture()
+                raw["identities"][1][key] = value
+                with self.assertRaises(SystemExit):
+                    verify_close_identity(raw, run, trip)
+        raw, run, trip = self.fixture()
+        del raw["identities"]
+        with self.assertRaises(SystemExit):
+            verify_close_identity(raw, run, trip)
+
+    def test_revision_and_closed_by(self):
+        for field, value in (("expectedRevision", "r2"), ("closedBy", "app03-d4-reconciler")):
+            with self.subTest(field=field):
+                raw, run, trip = self.fixture()
+                raw["close"]["request" if field == "expectedRevision" else "response"][field] = value
+                with self.assertRaises(SystemExit):
+                    verify_close_identity(raw, run, trip)
 
 
 class MismatchCloseTests(unittest.TestCase):
