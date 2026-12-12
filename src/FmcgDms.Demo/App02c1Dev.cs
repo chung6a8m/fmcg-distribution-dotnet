@@ -398,6 +398,7 @@ internal static class App02c1Dev
                     ["CHECKER"] = Sign("tenant-a", "checker", App03FinanceBootstrap.AccountingActor("checker")),
                     ["PEER_CASHIER"] = Sign("tenant-b", "cashier", App03SettlementBootstrap.Cashier),
                     ["PEER_ACCOUNTANT"] = Sign("tenant-b", "accountant", App03FinanceBootstrap.AccountingActor("accountant")),
+                    ["PEER_RECONCILER"] = Sign("tenant-b", "reconciler", App03FinanceBootstrap.AccountingActor("reconciler")),
                     ["REFUND_CHECKER"] = Sign("tenant-a", "finance", App03FinanceBootstrap.RefundChecker),
                     ["OWNER"] = Sign("tenant-a", "owner", App03FinanceBootstrap.Owner),
                     ["PEER_OWNER"] = Sign("tenant-b", "owner", App03FinanceBootstrap.Owner)
