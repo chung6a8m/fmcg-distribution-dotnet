@@ -1,6 +1,6 @@
 import { writeFile, readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
-import { expect, test, type Page, type Locator, type BrowserContext } from '@playwright/test'
+import { expect, test, type Page, type Locator, type BrowserContext, type Request } from '@playwright/test'
 import { auth } from '../e2e-app03-7/return-refund'
 import { app, accounting, c3, c4, d3, get, type Preview, type Closure, type ClosureHistory, type Work } from '../e2e-app05-2/fixture'
 
@@ -18,6 +18,8 @@ test('W3D positive persistent operational journey', async ({ browser, request })
   const reads: Record<string, unknown>={}
   const extras: Record<string, unknown>={}
   const contexts: BrowserContext[]=[]
+  const closeReadTasks: Promise<void>[]=[]
+  let phaseStatus='INCOMPLETE'
   const identities: unknown[]=[]
   const recoveries: {path:string; kind:string; role:string; request:object; httpStatus:number; response:unknown}[]=[]
   const actors: Record<string,string>={SOURCE:'c1-dev-sales',RECEIVER:tenant==='tenant-a'?'f05-receiver':'c1-dev-sales',CASHIER:'app03-cashier',ACCOUNTANT:'app03-d4-accountant',RECONCILER:'app03-d4-reconciler',OPS:'app05-tenant-ops',OWNER:'app03-owner'}
@@ -25,7 +27,7 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     await writeFile(join(folder,'browser.json'),JSON.stringify({runId,tenant,mode,phase,trip,nextTrip,delivery,
       sourceLine,aOrder,aLine,aConfirm,aRight,calls,reads,extras,identities,recoveries,status},null,2))
   }
-  async function openRole(role:string,path:string) {
+  async function openRole(role:string,path:string,beforeNavigate?: (page:Page)=>void) {
     // Each actor has its own browser storage; the durable DEV host, nonce and DB remain the same.
     const isolated=await browser.newContext({baseURL:process.env.APP02C1_WEB_URL!,serviceWorkers:'block'})
     contexts.push(isolated)
@@ -48,6 +50,7 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     expect(permissions[required[role]],'live role '+role).toBe(true)
     await expect(page.getByText(tenant+' · '+actors[role],{exact:true})).toBeVisible()
     await expect(page.getByRole('navigation',{name:'Công việc DEV'})).toBeVisible()
+    beforeNavigate?.(page)
     await page.goto('/work/'+path)
     await expect(page.getByText(tenant+' · '+actors[role],{exact:true})).toBeVisible()
     const requested=new URL('/work/'+path,process.env.APP02C1_WEB_URL!)
@@ -158,6 +161,36 @@ test('W3D positive persistent operational journey', async ({ browser, request })
       expect(await command(page,accounting+'/'+del+'/'+suffix,label)).toMatchObject({sourceLineId:line,status})
     }
   }
+  // Passive witness of the actual Ops browser reads, not the independent
+  // request-context preview/history probes. Keep only scoped response fields.
+  function observeCloseReads(page:Page,path:string,records:Record<string,unknown>[]) {
+    const pending=new Map<Request,Record<string,unknown>>()
+    const start=performance.now()
+    const elapsed=()=>Math.round(performance.now()-start)
+    page.on('request',r=>{
+      const route=new URL(r.url()).pathname
+      if(r.method()!=='GET'||(route!==path&&route!==path+'/closure')) return
+      const record:Record<string,unknown>={path:route,startedMs:elapsed()}
+      pending.set(r,record)
+      records.push(record)
+    })
+    page.on('requestfailed',r=>{
+      const record=pending.get(r)
+      if(record) Object.assign(record,{failed:true,finishedMs:elapsed()})
+    })
+    page.on('response',r=>{
+      const record=pending.get(r.request())
+      if(!record) return
+      Object.assign(record,{httpStatus:r.status(),responseMs:elapsed()})
+      if(r.status()!==200) return
+      closeReadTasks.push(r.json().then(body=>{
+        record.body=record.path===path
+          ? {tripId:body.tripId,revision:body.revision,state:body.state,canAssign:body.canAssign,
+             canClose:body.canClose,work:body.work?.map((w:Work)=>({sourceKind:w.sourceKind,sourceId:w.sourceId}))}
+          : {closureId:body.closure===null?null:body.closure?.closureId,currentOpenWorkCount:body.currentOpenWorkCount}
+      }).catch(()=>{record.bodyUnavailable=true}))
+    })
+  }
   async function close(t:string,del:string,line:string,day:string,remaining:boolean) {
     const financePage=await openRole('RECONCILER','finance')
     await financePage.getByLabel('Từ (gồm)').fill(day+'T00:00:00+07:00')
@@ -167,20 +200,50 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     expect(report.report.status).toBe('RECONCILED_OK')
     expect(report.lines).toEqual([expect.objectContaining({sourceLineId:line,deliveryId:del,status:'RECONCILED_OK'})])
     const path=app+'/'+t
-    const ops=await openRole('OPS','trip-close?trip='+t)
+    const closeUi:Record<string,unknown>={trip:t,source:remaining?aLine:null,stage:'opening-ops'}
+    const browserReads:Record<string,unknown>[]=[]
+    closeUi.browserReads=browserReads
+    extras.closeUi=closeUi
+    await save('INCOMPLETE')
+    const ops=await openRole('OPS','trip-close?trip='+t,page=>observeCloseReads(page,path,browserReads))
+    const selected=ops.getByRole('combobox',{name:'Chuyến',exact:true})
+    closeUi.stage='await-selected-trip'
+    await expect(selected).toHaveValue(t)
+    closeUi.selectedTrip=await selected.inputValue()
     let ready=await preview(t)
+    closeUi.previewRevision=ready.revision
+    await save('INCOMPLETE')
     if(remaining) {
       expect(ready).toMatchObject({state:'NEEDS_ASSIGNMENT',canClose:false,aLines:[expect.objectContaining({orderLineId:aLine,remaining:3,held:3})]})
       expect(ready.work).toEqual([expect.objectContaining({sourceKind:'A_REMAINDER',sourceId:aLine})])
-      const row=ops.locator('[data-source-id="'+aLine+'"]')
-      await row.getByRole('button',{name:'Giao việc',exact:true}).press('Enter')
-      await row.getByLabel('Người phụ trách').selectOption('app05-assignee')
+      const row=ops.locator('[data-source-id="'+aLine+'"][data-source-kind="A_REMAINDER"]')
+      const assignmentButton=row.getByRole('button',{name:'Giao việc',exact:true})
+      closeUi.stage='await-assignment-button'
+      await save('INCOMPLETE')
+      await expect(assignmentButton).toBeVisible()
+      await expect(assignmentButton).toBeEnabled()
+      closeUi.assignment={sourceId:await row.getAttribute('data-source-id'),sourceKind:await row.getAttribute('data-source-kind'),
+        revision:ready.revision,buttonVisible:true,buttonEnabled:true}
+      closeUi.stage='assignment-button-ready'
+      await save('INCOMPLETE')
+      await assignmentButton.press('Enter')
+      closeUi.stage='await-assignment-form'
+      const form=row.getByRole('form',{name:/^Giao việc · /})
+      await expect(form).toBeVisible()
+      const assignee=form.getByLabel('Người phụ trách')
+      await expect(assignee).toBeVisible()
+      await expect(assignee).toBeEnabled()
+      closeUi.stage='assignment-form-visible'
+      Object.assign(closeUi.assignment as object,{formVisible:true})
+      await save('INCOMPLETE')
+      await assignee.selectOption('app05-assignee')
       await row.getByLabel('Hạn xử lý (ICT)').fill('2026-11-24T12:00')
       await row.getByLabel('Hành động tiếp theo').fill('Xếp chuyến kế nhiệm 3 EA')
       await row.getByLabel('Lý do').fill('Bàn giao ca DEV W3D')
       const assignment=await command(ops,path+'/follow-ups','Lưu giao việc',row)
       extras.followUpId=assignment.followUpId
       const original=calls[calls.length-1].request as Record<string,unknown>
+      expect(original).toMatchObject({sourceKind:'A_REMAINDER',sourceId:aLine,expectedRevision:ready.revision})
       expect(await recover(path+'/follow-ups','replay','OPS',original,200)).toEqual(assignment)
       expect(await recover(path+'/follow-ups','conflict','OPS',{...original,nextAction:'Khác nội dung gốc'},409)).toMatchObject({code:'COMMAND_PAYLOAD_CONFLICT'})
       await recover(path+'/follow-ups','wrong-role','RECEIVER',original,403)
@@ -190,8 +253,26 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     } else expect(ready).toMatchObject({state:'READY',work:[]})
     expect(ready.canClose).toBe(true)
     reads.ready=ready
-    await ops.getByRole('button',{name:'Đóng chuyến',exact:true}).press('Enter')
-    const closure:Closure=await command(ops,path+'/close','Xác nhận đóng chuyến',ops.getByRole('dialog',{name:'Xác nhận đóng chuyến'}))
+    closeUi.previewRevision=ready.revision
+    closeUi.stage='await-close-button'
+    await save('INCOMPLETE')
+    const closeButton=ops.getByRole('button',{name:'Đóng chuyến',exact:true})
+    await expect(closeButton).toBeVisible()
+    await expect(closeButton).toBeEnabled()
+    closeUi.close={revision:ready.revision,buttonVisible:true,buttonEnabled:true}
+    closeUi.stage='close-button-ready'
+    await save('INCOMPLETE')
+    await closeButton.press('Enter')
+    closeUi.stage='await-close-dialog'
+    const dialog=ops.getByRole('dialog',{name:'Xác nhận đóng chuyến'})
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByRole('button',{name:'Xác nhận đóng chuyến',exact:true})).toBeEnabled()
+    Object.assign(closeUi.close as object,{dialogVisible:true})
+    closeUi.stage='close-dialog-visible'
+    await save('INCOMPLETE')
+    const closure:Closure=await command(ops,path+'/close','Xác nhận đóng chuyến',dialog)
+    expect(calls[calls.length-1].request).toMatchObject({expectedRevision:ready.revision})
+    closeUi.stage='close-outcome-observed'
     expect(closure).toMatchObject({tripId:t,status:remaining?'CLOSED_WITH_OPEN_CASES':'CLOSED',openWorkCount:remaining?1:0})
     const original=calls[calls.length-1]
     expect(await recover(path+'/close','replay','OPS',original.request as object,200)).toEqual(closure)
@@ -298,8 +379,18 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     expect(reads.original).toMatchObject({closure:{tripId:trip,status:'CLOSED_WITH_OPEN_CASES'},currentOpenWorkCount:0})
   } else if(phase==='day2-close'&&mixed) await close(nextTrip,delivery,sourceLine,'2026-11-24',false)
   else throw new Error('Unexpected W3D positive phase')
-  await save('PASS')
+  phaseStatus='PASS'
+  await save(phaseStatus)
   } finally {
-    for(const isolated of contexts) await isolated.close()
+    try {
+      for(const isolated of contexts) await isolated.close()
+    } finally {
+      // Closing contexts settles pending read bodies; retain observations on
+      // both success and assertion failure without resending any GET/POST.
+      if(extras.closeUi) {
+        await Promise.allSettled(closeReadTasks)
+        await save(phaseStatus)
+      }
+    }
   }
 })
