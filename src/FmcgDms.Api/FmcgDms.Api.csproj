@@ -8,6 +8,8 @@
     <PackageReference Include="Dapper" />
     <PackageReference Include="FluentMigrator.Runner.SqlServer" />
     <PackageReference Include="Microsoft.Data.SqlClient" />
+    <!-- Issue #244: service the independent DEV dependency graph too. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
   </ItemGroup>
