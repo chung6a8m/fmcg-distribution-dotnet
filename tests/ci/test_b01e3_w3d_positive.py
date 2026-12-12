@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify_b01e3_w3d_positive import verify_successor_journal, verify_boundary_replay, REPLAY_TABLES, TENANTS
+from verify_b01e3_w3d_positive import verify_successor_journal, verify_boundary_replay, REPLAY_TABLES, TENANTS, verify_downstream_roles, verify_transfer_proof, TRANSFER_TABLES
 
 
 def uid(n):
@@ -124,3 +124,40 @@ class BoundaryReplayTests(unittest.TestCase):
         p["replayProof"]["request"] = dict(commandId=uid(99))
         with self.assertRaises(SystemExit):
             verify_boundary_replay(p,b,m)
+
+
+class LiveRevocationTests(unittest.TestCase):
+    def fixture(self):
+        state = [dict(tenant=t,table=n,rows=0,sha256="a"*64) for t in TENANTS for n in sorted(TRANSFER_TABLES)]
+        body = dict(commandId=uid(2))
+        b = dict(tenant="tenant-b",calls=[dict(path="/finance/reconcile",request=body)])
+        proof = dict(tenant="tenant-b",phase="day2-close",actor="app03-d4-reconciler",
+                     role="reconciler",path="/finance/reconcile",request=body,revoked=1,restored=1,denied=403,
+                     before=state,after=copy.deepcopy(state),sqlBefore={"rows":[]},sqlAfter={"rows":[]})
+        return dict(phase="day2-close",liveRevocations=[proof]),b
+
+    def test_live_revocation(self):
+        verify_downstream_roles(*self.fixture())
+
+    def test_live_revocation_not_restored(self):
+        p,b=self.fixture()
+        p["liveRevocations"][0]["restored"]=0
+        with self.assertRaises(SystemExit):
+            verify_downstream_roles(p,b)
+
+    def test_live_revocation_wrong_outcome(self):
+        p,b=self.fixture()
+        p["liveRevocations"][0]["denied"]=200
+        with self.assertRaises(SystemExit):
+            verify_downstream_roles(p,b)
+
+    def test_live_revocation_peer_effect(self):
+        p,b=self.fixture()
+        p["liveRevocations"][0]["after"][0]["rows"]=1
+        with self.assertRaises(SystemExit):
+            verify_downstream_roles(p,b)
+
+    def test_missing_transfer_proof_on_successor(self):
+        with self.assertRaises(TypeError):
+            verify_transfer_proof(dict(phase="day2-deliver",transferProof=None),
+                                  dict(calls=[dict(path="/transfer-held",request={})]))

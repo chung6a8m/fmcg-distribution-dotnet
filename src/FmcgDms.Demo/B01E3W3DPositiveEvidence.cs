@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Dapper;
 using Microsoft.Data.SqlClient;
@@ -76,6 +78,8 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
         JsonElement browser=default;
         bool pass=false;
         object? replayProof=null;
+        object? transferProof=null;
+        var liveRevocations=new List<object>();
         string path=Directory.CreateDirectory(Path.Combine(folder,phase,s.Tenant)).FullName;
         try
         {
@@ -123,7 +127,12 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             };
             foreach(var item in env)info.Environment[item.Key]=item.Value;
             using var process=Process.Start(info)??throw new InvalidOperationException("W3D positive Chromium unavailable.");
-            try{await process.WaitForExitAsync(ct);}
+            try
+            {
+                if(phase=="day2-deliver" && Mixed)
+                    transferProof=await CoordinateTransfer(host,s,successor,path,process,ct);
+                await process.WaitForExitAsync(ct);
+            }
             finally{if(!process.HasExited){process.Kill(entireProcessTree:true);await process.WaitForExitAsync();}}
             // Preserve incomplete browser receipt before the SQL snapshot and owned cleanup.
             string receiptPath=Path.Combine(path,"browser.json");
@@ -135,6 +144,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
                 &&browser.GetProperty("phase").GetString()==phase&&browser.GetProperty("tenant").GetString()==s.Tenant
                 &&browser.GetProperty("mode").GetString()==mode&&browser.GetProperty("trip").GetGuid()==s.Trip,"browser identity");
             replayProof=await VerifyBoundaryReplay(host,s,phase,browser,ct);
+            await VerifyDownstreamRoles(host,s,phase,browser,liveRevocations,ct);
             pass=true;
         }
         finally
@@ -143,7 +153,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             var after=await Snapshot(s,CancellationToken.None);
             var peerAfter=await Snapshot(peer,CancellationToken.None);
             phases.Add(new{phase,subject=s,before,after,peerBefore,peerAfter,
-                browser=browser.ValueKind==JsonValueKind.Undefined?(JsonElement?)null:browser,replayProof,pass});
+                browser=browser.ValueKind==JsonValueKind.Undefined?(JsonElement?)null:browser,replayProof,transferProof,liveRevocations,pass});
             Require(JsonElement.DeepEquals(peerBefore,peerAfter),"peer changed during "+phase+"/"+s.Tenant);
         }
     }
@@ -187,6 +197,233 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             && result.GetProperty("replayed").GetBoolean(),"unload original receipt");
         return new {s.Tenant,phase,role=close?"OPS":"RECEIVER",path,request=input,
             httpStatus=(int)response.StatusCode,response=result,before,after};
+    }
+
+    // Reuse the existing APP-05 scratch fault/assignment pattern. Every
+    // mutation is scoped to the verified owned DB, and restored in finally.
+    private const string OwnedSql = """
+        IF DB_NAME()<>@Name OR NOT EXISTS(SELECT 1 FROM dbo.LocalDemoOwner WHERE RunId=@Nonce)
+            OR NOT EXISTS(SELECT 1 FROM dbo.App00ScratchMarker WHERE Nonce=@Nonce)
+            OR NOT EXISTS(SELECT 1 FROM dbo.LocalApp03Session WHERE RunId=@Nonce AND TenantId=@Tenant)
+            THROW 51925,'W3D evidence scope mismatch.',1;
+        """;
+    private static readonly string[] TransferTables=[.. ReplayTables,
+        "App05ASuccessorCommand","App05ASuccessor","App05AHeldTransfer","App05AHeldTransferLot",
+        "App05AHeldExecution","AReservation","F03Lot","F03LotHold","F03LotLoad","F03LotIssue",
+        "TripManifest","TripManifestLine","StockPool","PhysicalStockMovement","CashReceipt",
+        "CashHandoverOffer","CashHandoverAcceptance","ReceivableOpenItem","SaleDelivery"];
+    private async Task<DevF01Evidence.TableState[]> TransferState()
+    {
+        foreach(var tenant in DemoRun.Tenants) await run.Verify(tenant,app03Session:true);
+        return await DevF01Evidence.Capture(run,TransferTables);
+    }
+
+    private static async Task<JsonElement> AwaitCheckpoint(string folder,string name,Process child,CancellationToken ct)
+    {
+        string file=Path.Combine(folder,name+".json");
+        while(!File.Exists(file) && !child.HasExited) await Task.Delay(50,ct);
+        Require(File.Exists(file),"missing "+name);
+        return JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(file,ct),Json);
+    }
+
+    private static async Task<(int Status,JsonElement Body)> Post(App03DevHost host,string token,string path,
+        JsonElement body,CancellationToken ct)
+    {
+        using var request=new HttpRequestMessage(HttpMethod.Post,host.WebUrl+path);
+        request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",token);
+        request.Content=JsonContent.Create(body,options:Json);
+        using var response=await host.Client.SendAsync(request,ct);
+        string raw=await response.Content.ReadAsStringAsync(ct);
+        JsonElement value=JsonSerializer.SerializeToElement<object?>(null,Json);
+        if(!string.IsNullOrWhiteSpace(raw))
+        {
+            try{value=JsonSerializer.Deserialize<JsonElement>(raw,Json);}
+            catch(JsonException){ /* Status only for framework error pages; do not retain raw HTML. */ }
+        }
+        return ((int)response.StatusCode,value);
+    }
+
+    private async Task<object> CoordinateTransfer(App03DevHost host,Subject s,Guid successor,string folder,
+        Process child,CancellationToken ct)
+    {
+        var intent=await AwaitCheckpoint(folder,"transfer-intent",child,ct);
+        string path="/api/synthetic/app05/trip-close/trips/"+s.Trip.ToString("D")+"/a-remainders/"+s.ALine.ToString("D")+"/transfer-held";
+        var input=intent.GetProperty("request");
+        Guid command=input.GetProperty("commandId").GetGuid();
+        Require(intent.GetProperty("path").GetString()==path && command!=Guid.Empty &&
+            input.GetProperty("destinationTripId").GetGuid()==successor &&
+            input.GetProperty("confirmSourceId").GetGuid()==s.AConfirm &&
+            input.GetProperty("originalRightId").GetGuid()==s.ARight,"exact owned transfer intent");
+        const string actor="app05-tenant-ops";
+        string token=host.CloseCredentials![s.Tenant=="tenant-a"?"OPS":"PEER_OPS"];
+        var scope=new {s.Tenant,Name=run.Name(s.Tenant),Nonce=run.Id,Actor=actor,Trip=successor};
+        await run.Verify(s.Tenant,app03Session:true);
+        await using var db=new SqlConnection(run.Connection(s.Tenant));
+        var before=await TransferState();
+        var sqlBefore=await Snapshot(s,ct);
+        string statement=$"""
+            CREATE TRIGGER dbo.TR_W3DTransferFault ON dbo.App05ASuccessorCommand AFTER INSERT AS
+            BEGIN
+                SET NOCOUNT ON;
+                IF EXISTS(SELECT 1 FROM inserted WHERE TenantId=N'{s.Tenant}' AND CommandId='{command:D}')
+                    THROW 51926,'W3D synthetic successor precommit fault.',1;
+            END;
+            """;
+        Require(DemoRun.Tenants.Contains(s.Tenant),"owned tenant");
+        await db.ExecuteAsync(new CommandDefinition(OwnedSql+" EXEC(@Statement);",
+            new {scope.Tenant,scope.Name,scope.Nonce,Statement=statement},cancellationToken:ct));
+        int faultStatus;
+        try{faultStatus=(await Post(host,token,path,input,ct)).Status;}
+        finally
+        {
+            using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await db.ExecuteAsync(new CommandDefinition(OwnedSql+" DROP TRIGGER dbo.TR_W3DTransferFault;",scope,cancellationToken:cleanup.Token));
+        }
+        var rolledBack=await TransferState();
+        var sqlRollback=await Snapshot(s,ct);
+        Require(faultStatus==500 && before.SequenceEqual(rolledBack) &&
+            JsonElement.DeepEquals(sqlBefore,sqlRollback),"transfer fault rolls back all protected effects");
+
+        // Hold only the original command identity gate; both browser dispatches
+        // must be observed as distinct SQL waiters before release.
+        string gate="APP02:EVENT:"+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            s.Tenant+"\0APP05:"+actor+"\0"+command.ToString("N"))));
+        await using var holderDb=new SqlConnection(run.Connection(s.Tenant));
+        await holderDb.OpenAsync(ct);
+        await using var holder=(SqlTransaction)await holderDb.BeginTransactionAsync(System.Data.IsolationLevel.Serializable,ct);
+        int owner=await holderDb.ExecuteScalarAsync<int>(new CommandDefinition("SELECT @@SPID",transaction:holder,cancellationToken:ct));
+        int acquired=await holderDb.ExecuteScalarAsync<int>(new CommandDefinition("""
+            DECLARE @result int;
+            EXEC @result=sys.sp_getapplock @Resource=@Key,@LockMode='Exclusive',
+                @LockOwner='Transaction',@LockTimeout=0;
+            SELECT @result;
+            """,new{Key=gate},holder,cancellationToken:ct));
+        Require(acquired>=0,"transfer race gate acquired");
+        int[] waiters=[];
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(folder,"transfer-ready"),"READY",ct);
+            var watch=Stopwatch.StartNew();
+            while(watch.Elapsed<TimeSpan.FromSeconds(3))
+            {
+                waiters=(await db.QueryAsync<int>(new CommandDefinition("""
+                    SELECT DISTINCT CONVERT(int,w.request_session_id)
+                    FROM sys.dm_tran_locks w JOIN sys.dm_tran_locks g
+                      ON g.resource_type=w.resource_type AND g.resource_database_id=w.resource_database_id
+                      AND g.resource_associated_entity_id=w.resource_associated_entity_id
+                      AND g.resource_description=w.resource_description
+                    WHERE g.request_session_id=@Owner AND w.request_session_id<>@Owner
+                      AND w.resource_type=N'APPLICATION' AND w.resource_database_id=DB_ID()
+                      AND w.request_owner_type=N'TRANSACTION' AND w.request_mode=N'X'
+                      AND w.request_status=N'WAIT' AND g.request_owner_type=N'TRANSACTION'
+                      AND g.request_mode=N'X' AND g.request_status=N'GRANT'
+                    """,new{Owner=owner},commandTimeout:2,cancellationToken:ct))).Order().ToArray();
+                if(waiters.Length==2)break;
+                await Task.Delay(50,ct);
+            }
+            Require(waiters.Length==2,"two distinct directed transfer waiters");
+        }
+        finally{await holder.RollbackAsync(CancellationToken.None);}
+        var race=await AwaitCheckpoint(folder,"transfer-committed",child,ct);
+        Require(race.GetProperty("path").GetString()==path &&
+            JsonElement.DeepEquals(race.GetProperty("request"),input),"race original envelope");
+        var committed=await TransferState();
+        var sqlCommitted=await Snapshot(s,ct);
+        Require(before.Where(x=>x.Tenant!=s.Tenant).SequenceEqual(committed.Where(x=>x.Tenant!=s.Tenant)),
+            "transfer race peer unchanged");
+        int revoked=0,restored=0,denied=0;
+        try
+        {
+            revoked=await db.ExecuteAsync(new CommandDefinition(OwnedSql+"""
+                UPDATE dbo.App05TripOperator SET IsActive=0
+                WHERE TenantId=@Tenant AND TripId=@Trip AND ActorId=@Actor AND IsActive=1;
+                """,scope,cancellationToken:ct));
+            Require(revoked==1,"revoke exact successor assignment");
+            denied=(await Post(host,token,path,input,ct)).Status;
+        }
+        finally
+        {
+            if(revoked==1)
+            {
+                using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                restored=await db.ExecuteAsync(new CommandDefinition(OwnedSql+"""
+                    UPDATE dbo.App05TripOperator SET IsActive=1
+                    WHERE TenantId=@Tenant AND TripId=@Trip AND ActorId=@Actor AND IsActive=0;
+                    """,scope,cancellationToken:cleanup.Token));
+            }
+        }
+        var afterRevoked=await TransferState();
+        var sqlAfterRevoked=await Snapshot(s,ct);
+        Require(denied==403 && restored==1 && committed.SequenceEqual(afterRevoked) &&
+            JsonElement.DeepEquals(sqlCommitted,sqlAfterRevoked),"revoked original transfer has no effects");
+        await File.WriteAllTextAsync(Path.Combine(folder,"transfer-restored"),"READY",ct);
+        return new {s.Tenant,origin=s.Trip,destination=successor,actor,path,request=input,faultStatus,
+            expectedFaultSqlNumber=51926,before,rolledBack,sqlBefore,sqlRollback,gate,holderSpid=owner,waiters,
+            race,committed,sqlCommitted,revoked,restored,denied,afterRevoked,sqlAfterRevoked};
+    }
+
+    private async Task VerifyDownstreamRoles(App03DevHost host,Subject s,string phase,JsonElement browser,
+        List<object> proofs,CancellationToken ct)
+    {
+        bool a=s.Tenant=="tenant-a";
+        string prefix=a?"":"PEER_";
+        // Use the exact original browser envelope while the current persisted
+        // grant is inactive. No business mutation or substitute identity.
+        if(phase=="day1-settle")
+        {
+            await Probe("/accept","app03-cashier","cashier",a?host.CashierToken:host.FinanceCredentials!["PEER_CASHIER"],false);
+            await Probe("/post","app03-d4-accountant","accountant",host.FinanceCredentials![prefix+"ACCOUNTANT"],true);
+        }
+        else if(phase=="day2-deliver")
+        {
+            await Probe("/load",a?"f05-receiver":"c1-dev-sales","warehouse",a?host.ReceiverToken:host.PeerToken,false);
+            await Probe("/deliver","c1-dev-sales","sales",a?host.SourceToken:host.PeerToken,false);
+            await Probe("/post","app03-d4-accountant","accountant",host.FinanceCredentials![prefix+"ACCOUNTANT"],true);
+        }
+        else if(phase.EndsWith("-close",StringComparison.Ordinal))
+            await Probe("/reconcile","app03-d4-reconciler","reconciler",host.FinanceCredentials![prefix+"RECONCILER"],true);
+
+        async Task Probe(string suffix,string actor,string role,string token,bool finance)
+        {
+            var original=browser.GetProperty("calls").EnumerateArray()
+                .Single(x=>x.GetProperty("path").GetString()!.EndsWith(suffix,StringComparison.Ordinal));
+            string path=original.GetProperty("path").GetString()!;
+            var input=original.GetProperty("request");
+            var before=await TransferState();
+            var sqlBefore=await Snapshot(s,ct);
+            await run.Verify(s.Tenant,app03Session:true);
+            await using var db=new SqlConnection(run.Connection(s.Tenant));
+            var scope=new{s.Tenant,Name=run.Name(s.Tenant),Nonce=run.Id,Actor=actor,Role=role};
+            string update=finance?"""
+                UPDATE d4app.ActorRole SET IsActive=@Active WHERE ActorId=@Actor AND RoleCode=@Role AND IsActive=@Old;
+                """:"""
+                UPDATE dbo.App02ActorRoleGrant SET IsActive=@Active WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode=@Role AND IsActive=@Old;
+                """;
+            int revoked=0,restored=0,denied=0;
+            try
+            {
+                revoked=await Set(false,true,ct);
+                Require(revoked==1,"revoke exact downstream role "+role);
+                denied=(await Post(host,token,path,input,ct)).Status;
+            }
+            finally
+            {
+                if(revoked==1)
+                {
+                    using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    restored=await Set(true,false,cleanup.Token);
+                }
+            }
+            var after=await TransferState();
+            var sqlAfter=await Snapshot(s,ct);
+            Require(denied==403 && restored==1 && before.SequenceEqual(after) &&
+                JsonElement.DeepEquals(sqlBefore,sqlAfter),"revoked downstream command no effect "+role);
+            proofs.Add(new{s.Tenant,phase,actor,role,path,request=input,revoked,restored,denied,before,after,sqlBefore,sqlAfter});
+
+            Task<int> Set(bool active,bool old,CancellationToken tokenCt)=>db.ExecuteAsync(new CommandDefinition(
+                OwnedSql+update,new{scope.Tenant,scope.Name,scope.Nonce,scope.Actor,scope.Role,Active=active,Old=old},
+                cancellationToken:tokenCt));
+        }
     }
 
     private async Task<JsonElement> Snapshot(Subject s,CancellationToken ct)
@@ -239,6 +476,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             ["binding"]="SELECT * FROM dbo.App05ASuccessor WHERE TenantId=@Tenant AND OrderLineId=@ALine ORDER BY BindingId",
             ["transfer"]="SELECT * FROM dbo.App05AHeldTransfer WHERE TenantId=@Tenant AND OriginalRightId=@ARight ORDER BY SuccessorRightId",
             ["execution"]="SELECT * FROM dbo.App05AHeldExecution WHERE TenantId=@Tenant AND OriginalRightId=@ARight ORDER BY RightId",
+            ["transferLots"]="SELECT * FROM dbo.App05AHeldTransferLot WHERE TenantId=@Tenant AND OriginalRightId=@ARight ORDER BY SuccessorRightId,LotId",
             ["closure"]="""
                 SELECT c.* FROM dbo.App05TripClosure c JOIN dbo.Trip t ON t.TenantId=c.TenantId AND t.Id=c.TripId
                 WHERE c.TenantId=@Tenant AND (c.TripId=@Trip OR t.Code=@SuccessorCode) ORDER BY c.TripId

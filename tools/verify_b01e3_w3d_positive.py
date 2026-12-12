@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import hashlib
 from pathlib import Path
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -200,6 +201,99 @@ def verify_boundary_replay(p, b, mixed):
           and before == proof["after"], "boundary replay protected SQL")
 
 
+TRANSFER_TABLES = REPLAY_TABLES | {
+    "App05ASuccessorCommand","App05ASuccessor","App05AHeldTransfer","App05AHeldTransferLot",
+    "App05AHeldExecution","AReservation","F03Lot","F03LotHold","F03LotLoad","F03LotIssue",
+    "TripManifest","TripManifestLine","StockPool","PhysicalStockMovement","CashReceipt",
+    "CashHandoverOffer","CashHandoverAcceptance","ReceivableOpenItem","SaleDelivery"
+}
+
+
+def transfer_index(rows):
+    keyed = {(r["tenant"],r["table"]):(r["rows"],r["sha256"]) for r in rows}
+    check(len(rows)==len(keyed)==len(TENANTS)*len(TRANSFER_TABLES)
+          and set(keyed)=={(t,n) for t in TENANTS for n in TRANSFER_TABLES}
+          and all(type(n) is int and n>=0 and re.fullmatch("[0-9A-Fa-f]{64}",h) for n,h in keyed.values()),
+          "downstream exact protected table inventory")
+    return keyed
+
+
+def verify_transfer_proof(p, b):
+    proof=p["transferProof"]
+    if p["phase"]!="day2-deliver":
+        check(proof is None,"transfer proof only on mixed successor")
+        return
+    original=call(b,"/transfer-held")
+    req=original["request"]
+    check(proof["tenant"]==b["tenant"] and proof["actor"]=="app05-tenant-ops"
+          and eqid(proof["origin"],b["trip"]) and eqid(proof["destination"],b["nextTrip"])
+          and proof["path"]==original["path"] and proof["request"]==req,
+          "transfer fault scope and exact original envelope")
+    check(proof["faultStatus"]==500 and proof["expectedFaultSqlNumber"]==51926,
+          "controlled transfer precommit fault HTTP")
+    before=transfer_index(proof["before"])
+    check(before==transfer_index(proof["rolledBack"]) and proof["sqlBefore"]==proof["sqlRollback"],
+          "transfer precommit rollback SQL")
+    gate="APP02:EVENT:"+hashlib.sha256((b["tenant"]+"\x00APP05:app05-tenant-ops\x00"+UUID(req["commandId"]).hex).encode()).hexdigest().upper()
+    waiters=proof["waiters"]
+    check(proof["gate"]==gate and type(proof["holderSpid"]) is int and proof["holderSpid"]>0
+          and len(waiters)==len(set(waiters))==2 and proof["holderSpid"] not in waiters
+          and all(type(x) is int and x>0 for x in waiters),"directed concurrent SQL waiters")
+    race=proof["race"]
+    check(race==b["extras"]["transferRace"] and race["path"]==original["path"] and race["request"]==req
+          and race["receipts"]==[dict(httpStatus=200,response=original["response"])]*2,
+          "two original same-ID committed race responses")
+    check(b["extras"]["transferLostAckRecovered"] is True and len(b["extras"]["transferHistory"])==1,
+          "browser lost ACK and original recovery")
+    h=b["extras"]["transferHistory"][0]
+    check(h["kind"]=="A_TRANSFER_HELD" and h["status"]=="APPLIED"
+          and eqid(h["tripId"],b["trip"]) and eqid(h["sourceId"],b["aLine"])
+          and eqid(h["commandId"],req["commandId"]),"durable original history")
+    committed=transfer_index(proof["committed"])
+    t=b["tenant"]
+    check(all(before[k]==committed[k] for k in before if k[0]!=t),"transfer race peer unchanged")
+    for table in ("App05ASuccessorCommand","App05AHeldTransfer","App05AHeldTransferLot"):
+        check(committed[t,table][0]==before[t,table][0]+1,"one race effect "+table)
+    a,z=proof["sqlBefore"],proof["sqlCommitted"]
+    check(len(a["successorCommands"])==1 and len(z["successorCommands"])==2 and not a["transfer"] and not a["transferLots"]
+          and len(z["transfer"])==len(z["transferLots"])==1 and not z["execution"],"exact committed pending transfer inventory")
+    for field in ("confirm","closure","deliveries","ledger","pool","balances","rights","binding"):
+        check(a[field]==z[field],"transfer race protected "+field)
+    row=z["transfer"][0]; lot=z["transferLots"][0]
+    rid=original["response"]["successorRightId"]
+    check(eqid(row["SuccessorRightId"],rid) and eqid(lot["SuccessorRightId"],rid)
+          and eqid(row["OriginalRightId"],b["aRight"]) and eqid(lot["OriginalRightId"],b["aRight"])
+          and row["Returned"]==lot["Returned"]==3 and row["NeverLoaded"]==lot["NeverLoaded"]==0,
+          "single source-bound transfer and lot")
+    check(z["transfer"]==p["after"]["transfer"] and z["transferLots"]==p["after"]["transferLots"],
+          "transfer immutable through successor delivery")
+    check(proof["revoked"]==proof["restored"]==1 and proof["denied"]==403
+          and committed==transfer_index(proof["afterRevoked"]) and z==proof["sqlAfterRevoked"],
+          "live destination revocation after committed lost ACK")
+
+
+def verify_downstream_roles(p, b):
+    phase=p["phase"]
+    expected={
+        "day1-settle":[("accept","app03-cashier","cashier"),("post","app03-d4-accountant","accountant")],
+        "day1-close":[("reconcile","app03-d4-reconciler","reconciler")],
+        "nextday-read":[],
+        "day2-deliver":[("load","f05-receiver" if b["tenant"]=="tenant-a" else "c1-dev-sales","warehouse"),
+                        ("deliver","c1-dev-sales","sales"),("post","app03-d4-accountant","accountant")],
+        "day2-close":[("reconcile","app03-d4-reconciler","reconciler")]
+    }[phase]
+    proofs=p["liveRevocations"]
+    check(len(proofs)==len(expected),"exact current-role revocation inventory")
+    for proof,(suffix,actor,role) in zip(proofs,expected):
+        original=call(b,"/"+suffix)
+        check(proof["tenant"]==b["tenant"] and proof["phase"]==phase and proof["actor"]==actor
+              and proof["role"]==role and proof["path"]==original["path"] and proof["request"]==original["request"],
+              "current-role revocation original envelope")
+        check(proof["revoked"]==proof["restored"]==1 and proof["denied"]==403
+              and transfer_index(proof["before"])==transfer_index(proof["after"])
+              and proof["sqlBefore"]==proof["sqlAfter"],"current-role denial no effects")
+
+
 def recovery_matrix(b, suffix, changed, expected_code):
     original=call(b,suffix)
     rs=[x for x in b["recoveries"] if x["path"]==original["path"]]
@@ -267,7 +361,10 @@ def verify(root, mode):
     check([(p["subject"]["tenant"],p["phase"]) for p in d["phases"]]==phase_keys,"exact phase inventory/order")
     phases={(p["subject"]["tenant"],p["phase"]):p for p in d["phases"]}
     browsers={k:browser_receipt(p,root,mode,d["runId"]) for k,p in phases.items()}
-    for k,p in phases.items(): verify_boundary_replay(p,browsers[k],mixed)
+    for k,p in phases.items():
+        verify_boundary_replay(p,browsers[k],mixed)
+        verify_transfer_proof(p,browsers[k])
+        verify_downstream_roles(p,browsers[k])
     clock_names=["day1-cutoff","nextday","day2-cutoff"] if mixed else ["day1-cutoff","nextday"]
     check([c["name"] for c in d["clocks"]]==clock_names,"clock inventory")
     clocks={c["name"]:c for c in d["clocks"]}

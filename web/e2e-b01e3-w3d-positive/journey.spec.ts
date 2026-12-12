@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises'
+import { writeFile, readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, type Page, type Locator, type BrowserContext } from '@playwright/test'
 import { auth } from '../e2e-app03-7/return-refund'
@@ -92,6 +92,62 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     expect(await recover(path,'conflict',role,{...(original.request as object),...changed},409)).toMatchObject({status:'CONFLICT'})
     await recover(path,'wrong-role','OPS',original.request as object,403)
     await recover(path,'peer-tenant',role==='SOURCE'?'PEER_SOURCE':'PEER_RECEIVER',original.request as object,403)
+  }
+  async function checkpoint(name:string,data:unknown) {
+    const file=join(folder,name+'.json')
+    await writeFile(file+'.tmp',JSON.stringify(data))
+    await rename(file+'.tmp',file)
+  }
+  async function waitSignal(name:string) {
+    await expect.poll(async()=>{
+      try{return await readFile(join(folder,name),'utf8')}catch{return ''}
+    },{timeout:20_000}).toBe('READY')
+  }
+  async function transferWithRecovery(page:Page,path:string,form:Locator,source:Locator) {
+    // Capture the actual UI envelope before forwarding; the parent arms a
+    // scoped SQL rollback and observes two directed waiters in this owned DB.
+    const pattern='**'+path
+    let done!:()=>void, failed!:(error:unknown)=>void
+    const dispatched=new Promise<void>((resolve,reject)=>{done=resolve;failed=reject})
+    await page.route(pattern,async route=>{
+      try {
+        const original=route.request().postDataJSON() as Record<string,unknown>
+        await checkpoint('transfer-intent',{path,request:original})
+        await waitSignal('transfer-ready')
+        const [first,second]=await Promise.all([
+          route.fetch(),
+          request.post(path,{headers:auth('OPS'),data:original})
+        ])
+        const receipts=await Promise.all([first,second].map(async result=>({
+          httpStatus:result.status(),response:await result.json()
+        })))
+        expect(receipts.map(x=>x.httpStatus)).toEqual([200,200])
+        expect(receipts[0].response).toEqual(receipts[1].response)
+        extras.transferRace={path,request:original,receipts}
+        await save('INCOMPLETE')
+        // The upstream response has committed. Deliberately withhold it
+        // from the browser; the real UI must retain its original intent.
+        await route.abort('failed')
+        done()
+      }catch(error){
+        await route.abort('failed').catch(()=>{})
+        failed(error)
+      }
+    },{times:1})
+    await form.getByRole('button',{name:'Chuyển HELD',exact:true}).click()
+    await dispatched
+    await expect(source.getByText('Chưa xác nhận được kết quả. Có thể gửi lại cùng yêu cầu.')).toBeVisible()
+    const race=extras.transferRace as {path:string;request:Record<string,unknown>;receipts:{httpStatus:number;response:unknown}[]}
+    const found=await get<any[]>(request,app+'/commands?commandId='+String(race.request.commandId),'OPS')
+    expect(found).toEqual([expect.objectContaining({kind:'A_TRANSFER_HELD',tripId:trip,sourceId:aLine,status:'APPLIED'})])
+    extras.transferHistory=found
+    await checkpoint('transfer-committed',race)
+    await waitSignal('transfer-restored')
+    const result=await command(page,path,'Gửi lại yêu cầu kế nhiệm',source)
+    expect(calls[calls.length-1].request).toEqual(race.request)
+    expect(result).toEqual(race.receipts[0].response)
+    extras.transferLostAckRecovered=true
+    return result
   }
   const preview=(t:string)=>get<Preview>(request,app+'/'+t)
   const history=(t:string)=>get<ClosureHistory>(request,app+'/'+t+'/closure')
@@ -207,7 +263,7 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     await transferForm.getByLabel('Phần đã xếp').selectOption(binding)
     await transferForm.getByLabel('Quyền giữ gốc').selectOption(aRight)
     await transferForm.getByLabel('Lượng chuyển HELD (EA)').fill('3')
-    const transfer=await command(ops,path+'/transfer-held','Chuyển HELD',transferForm)
+    const transfer=await transferWithRecovery(ops,path+'/transfer-held',transferForm,row)
     expect(transfer).toMatchObject({quantity:3,returned:3})
     extras.successorRight=transfer.successorRightId
     await successorRecovery(path+'/transfer-held',calls[calls.length-1].request as Record<string,unknown>,transfer)
