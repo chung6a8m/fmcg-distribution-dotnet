@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify_b01e3_w3d_positive import verify_successor_journal
+from verify_b01e3_w3d_positive import verify_successor_journal, verify_boundary_replay, REPLAY_TABLES, TENANTS
 
 
 def uid(n):
@@ -80,3 +80,47 @@ class SuccessorJournalTests(unittest.TestCase):
         a[2]["recoveries"][0]["response"]=dict(outcome="APPLIED",quantity=99)
         with self.assertRaises(SystemExit):
             verify_successor_journal(*a)
+
+
+class BoundaryReplayTests(unittest.TestCase):
+    def fixture(self, close=False):
+        phase = "day1-close" if close else "day1-settle"
+        path = "/close" if close else "/unload"
+        role = "OPS" if close else "RECEIVER"
+        request = dict(commandId=uid(1))
+        response = dict(closureId=uid(2)) if close else dict(sourceId=uid(2), replayed=False)
+        replayed = response.copy() if close else dict(response,replayed=True)
+        original = dict(path=path, request=request,response=response,httpStatus=200)
+        replay = dict(path=path,kind="replay",role=role,request=request,response=replayed,httpStatus=200)
+        state = [dict(tenant=t, table=n, rows=1, sha256="a"*64) for t in TENANTS for n in sorted(REPLAY_TABLES)]
+        proof = dict(tenant="tenant-a",phase=phase,role=role,path=path,request=request,
+                     response=replayed.copy(),httpStatus=200,before=state,after=copy.deepcopy(state))
+        return dict(phase=phase,replayProof=proof),dict(tenant="tenant-a",calls=[original],recoveries=[replay]),False
+
+    def test_both_boundary_replay_types(self):
+        verify_boundary_replay(*self.fixture())
+        verify_boundary_replay(*self.fixture(close=True))
+
+    def test_missing_browser_replay(self):
+        p,b,m = self.fixture()
+        b["recoveries"] = []
+        with self.assertRaises(SystemExit):
+            verify_boundary_replay(p,b,m)
+
+    def test_wrong_replay_outcome(self):
+        p,b,m = self.fixture(close=True)
+        b["recoveries"][0]["response"] = dict(closureId=uid(99))
+        with self.assertRaises(SystemExit):
+            verify_boundary_replay(p,b,m)
+
+    def test_independent_replay_sql_changed(self):
+        p,b,m = self.fixture()
+        p["replayProof"]["after"][0]["rows"] += 1
+        with self.assertRaises(SystemExit):
+            verify_boundary_replay(p,b,m)
+
+    def test_independent_replay_wrong_request(self):
+        p,b,m = self.fixture()
+        p["replayProof"]["request"] = dict(commandId=uid(99))
+        with self.assertRaises(SystemExit):
+            verify_boundary_replay(p,b,m)

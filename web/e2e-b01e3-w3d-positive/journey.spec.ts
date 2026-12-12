@@ -231,6 +231,8 @@ test('W3D positive persistent operational journey', async ({ browser, request })
     await operationalRecovery(c4+'/deliver','SOURCE',{quantity:'2'})
     const warehouse=await openRole('RECEIVER','settlement?trip='+nextTrip)
     expect(await command(warehouse,d3+'/unload','Bàn giao để đối soát')).toMatchObject({status:'APPLIED'})
+    const unloaded=calls[calls.length-1]
+    expect(await recover(d3+'/unload','replay','RECEIVER',unloaded.request as object,200)).toEqual({...unloaded.response,replayed:true})
     const work=(await preview(nextTrip)).work.filter((row:Work)=>row.sourceKind==='D4_RECONCILIATION')
     expect(work).toHaveLength(1)
     extras.successorDelivery=work[0].relatedId!

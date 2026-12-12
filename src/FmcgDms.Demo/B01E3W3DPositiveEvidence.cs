@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Dapper;
 using Microsoft.Data.SqlClient;
@@ -73,6 +75,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
         var peerBefore=await Snapshot(peer,ct);
         JsonElement browser=default;
         bool pass=false;
+        object? replayProof=null;
         string path=Directory.CreateDirectory(Path.Combine(folder,phase,s.Tenant)).FullName;
         try
         {
@@ -131,6 +134,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             Require(browser.GetProperty("status").GetString()=="PASS"&&browser.GetProperty("runId").GetString()==run.Id
                 &&browser.GetProperty("phase").GetString()==phase&&browser.GetProperty("tenant").GetString()==s.Tenant
                 &&browser.GetProperty("mode").GetString()==mode&&browser.GetProperty("trip").GetGuid()==s.Trip,"browser identity");
+            replayProof=await VerifyBoundaryReplay(host,s,phase,browser,ct);
             pass=true;
         }
         finally
@@ -139,9 +143,50 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
             var after=await Snapshot(s,CancellationToken.None);
             var peerAfter=await Snapshot(peer,CancellationToken.None);
             phases.Add(new{phase,subject=s,before,after,peerBefore,peerAfter,
-                browser=browser.ValueKind==JsonValueKind.Undefined?(JsonElement?)null:browser,pass});
+                browser=browser.ValueKind==JsonValueKind.Undefined?(JsonElement?)null:browser,replayProof,pass});
             Require(JsonElement.DeepEquals(peerBefore,peerAfter),"peer changed during "+phase+"/"+s.Tenant);
         }
+    }
+
+    // Re-observe the same original browser command at the completed phase
+    // boundary; the two SQL images bracket this independent replay only.
+    private static readonly string[] ReplayTables=[
+        "BusinessCommand","BusinessSource","BusinessSourceLine","LedgerEffect","Trip",
+        "D3TripUnload","D3TripUnloadLine","D3BQuotaRelease","App05TripClosure",
+        "App05TripCloseRejection","PhysicalStockBalance","StockRight","App03LotUnload"];
+    private async Task<DevF01Evidence.TableState[]> ReplayState()
+    {
+        foreach(var tenant in DemoRun.Tenants) await run.Verify(tenant,app03Session:true);
+        return await DevF01Evidence.Capture(run,ReplayTables);
+    }
+
+    private async Task<object?> VerifyBoundaryReplay(App03DevHost host,Subject s,string phase,
+        JsonElement browser,CancellationToken ct)
+    {
+        if(phase=="nextday-read")return null;
+        bool close=phase.EndsWith("-close",StringComparison.Ordinal);
+        string suffix=close?"/close":"/unload";
+        var call=browser.GetProperty("calls").EnumerateArray()
+            .Single(x=>x.GetProperty("path").GetString()!.EndsWith(suffix,StringComparison.Ordinal));
+        string path=call.GetProperty("path").GetString()!;
+        var input=call.GetProperty("request");
+        var prior=call.GetProperty("response");
+        bool a=s.Tenant=="tenant-a";
+        string token=close?host.CloseCredentials![a?"OPS":"PEER_OPS"]:a?host.ReceiverToken:host.PeerToken;
+        var before=await ReplayState();
+        using var request=new HttpRequestMessage(HttpMethod.Post,host.WebUrl+path);
+        request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",token);
+        request.Content=JsonContent.Create(input,options:Json);
+        using var response=await host.Client.SendAsync(request,ct);
+        var result=await response.Content.ReadFromJsonAsync<JsonElement>(Json,ct);
+        var after=await ReplayState();
+        Require(response.IsSuccessStatusCode && (int)response.StatusCode==200 &&
+            before.SequenceEqual(after),"independent replay changed protected rows");
+        if(close)Require(JsonElement.DeepEquals(prior,result),"close original receipt");
+        else Require(prior.GetProperty("sourceId").GetGuid()==result.GetProperty("sourceId").GetGuid()
+            && result.GetProperty("replayed").GetBoolean(),"unload original receipt");
+        return new {s.Tenant,phase,role=close?"OPS":"RECEIVER",path,request=input,
+            httpStatus=(int)response.StatusCode,response=result,before,after};
     }
 
     private async Task<JsonElement> Snapshot(Subject s,CancellationToken ct)

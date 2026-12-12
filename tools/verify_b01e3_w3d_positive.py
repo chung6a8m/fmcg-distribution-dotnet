@@ -1,6 +1,7 @@
 """Independent raw acceptance gate for W3D positive journeys (synthetic DEV only)."""
 import json
 import os
+import re
 from pathlib import Path
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -155,6 +156,50 @@ def call(b, suffix):
     return one([x for x in b["calls"] if x["path"].endswith(suffix)], "browser "+suffix)
 
 
+REPLAY_TABLES = {
+    "BusinessCommand","BusinessSource","BusinessSourceLine","LedgerEffect","Trip",
+    "D3TripUnload","D3TripUnloadLine","D3BQuotaRelease","App05TripClosure",
+    "App05TripCloseRejection","PhysicalStockBalance","StockRight","App03LotUnload"
+}
+
+
+def verify_boundary_replay(p, b, mixed):
+    phase = p["phase"]
+    inventory = {
+        "day1-settle": [("unload", ["replay"])],
+        "day1-close": ([("follow-ups", ["replay","conflict","wrong-role","peer-tenant"])] if mixed else []) + [("close", ["replay"])],
+        "day2-deliver": [(k, ["replay","conflict","wrong-role","peer-tenant"]) for k in
+                         ("assign-successor","transfer-held","open-a-vehicle","load","deliver")] + [("unload", ["replay"])],
+        "day2-close": [("close", ["replay"])],
+        "nextday-read": []
+    }[phase]
+    expected = [(call(b, "/"+suffix)["path"], kind) for suffix, kinds in inventory for kind in kinds]
+    check([(x["path"], x["kind"]) for x in b["recoveries"]] == expected, "exact phase recovery inventory")
+    proof = p["replayProof"]
+    if phase == "nextday-read":
+        check(proof is None, "read-only phase has no replay")
+        return
+    close = phase.endswith("-close")
+    original = call(b, "/close" if close else "/unload")
+    replay = one([x for x in b["recoveries"] if x["path"] == original["path"]], "boundary browser replay")
+    expected_outcome = original["response"] if close else dict(original["response"], replayed=True)
+    role = "OPS" if close else "RECEIVER"
+    check(original["httpStatus"] == 200 and (close or original["response"]["replayed"] is False)
+          and replay["role"] == role and replay["httpStatus"] == 200
+          and replay["request"] == original["request"] and replay["response"] == expected_outcome,
+          "original browser replay outcome")
+    check(proof["tenant"] == b["tenant"] and proof["phase"] == phase and proof["role"] == role
+          and proof["path"] == original["path"] and proof["request"] == original["request"]
+          and proof["httpStatus"] == 200 and proof["response"] == expected_outcome,
+          "independent original replay envelope/outcome")
+    before = proof["before"]
+    check(len(before) == len(TENANTS)*len(REPLAY_TABLES)
+          and {(r["tenant"], r["table"]) for r in before} == {(t,n) for t in TENANTS for n in REPLAY_TABLES}
+          and all(type(r["rows"]) is int and r["rows"] >= 0
+                  and re.fullmatch("[0-9A-Fa-f]{64}", r["sha256"]) for r in before)
+          and before == proof["after"], "boundary replay protected SQL")
+
+
 def recovery_matrix(b, suffix, changed, expected_code):
     original=call(b,suffix)
     rs=[x for x in b["recoveries"] if x["path"]==original["path"]]
@@ -222,6 +267,7 @@ def verify(root, mode):
     check([(p["subject"]["tenant"],p["phase"]) for p in d["phases"]]==phase_keys,"exact phase inventory/order")
     phases={(p["subject"]["tenant"],p["phase"]):p for p in d["phases"]}
     browsers={k:browser_receipt(p,root,mode,d["runId"]) for k,p in phases.items()}
+    for k,p in phases.items(): verify_boundary_replay(p,browsers[k],mixed)
     clock_names=["day1-cutoff","nextday","day2-cutoff"] if mixed else ["day1-cutoff","nextday"]
     check([c["name"] for c in d["clocks"]]==clock_names,"clock inventory")
     clocks={c["name"]:c for c in d["clocks"]}
