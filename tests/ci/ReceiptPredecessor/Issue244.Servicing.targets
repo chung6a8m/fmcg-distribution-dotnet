@@ -1,0 +1,9 @@
+<Project>
+  <!-- Scoped to the pinned historical API project, never the current checkout.
+       Historical sources stay byte-identical; this is a serviced dependency build. -->
+  <ItemGroup Condition="'$(Issue244PredecessorApi)' != '' and '$(MSBuildProjectFullPath)' == '$(Issue244PredecessorApi)'">
+    <PackageVersion Update="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+  </ItemGroup>
+</Project>

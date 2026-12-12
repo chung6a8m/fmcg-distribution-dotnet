@@ -1,6 +1,6 @@
 # Issue #244 — December 2026 .NET security servicing
 
-Status: SOURCE_CANDIDATE / CI AND INDEPENDENT REVIEW PENDING. Base: `8325902605a0539347e0d5973d99c1e88b46da80`. Scope is nonproduction servicing only; no merge authorization, physical PREPROD or production acceptance.
+Status: SOURCE_FIXED / FINAL HEAD CI AND RAW REVIEW PENDING. Base: `8325902605a0539347e0d5973d99c1e88b46da80`. Scope is nonproduction servicing only; no merge authorization, physical PREPROD or production acceptance.
 
 ## Observed baseline failure
 
@@ -27,3 +27,11 @@ Advance the existing .NET 10.0.15 framework package pins to 10.0.16 together; ex
 5. Only after independent review, complete final-HEAD Full CI and separate Owner merge approval, merge and verify exact main Full CI/raw evidence. Then integrate qualified main into #243 and requalify all original W3D gates. Do not close Issue #244 until main qualification is recorded.
 
 No historical results, physical/production gates or Owner acceptance are advanced by this candidate. Local .NET SDK and complete hosted execution are not available in the authoring session; no restore, test, or OCI PASS is claimed yet.
+
+## Independent review of 80bcd5a53ef4c71406e35cbb3a36d43bd1b12f5e
+
+- F245-01 (P1): original B.2 audit passed 23/28 projects; APP-00A all four execution workers failed restore with NU1903 Bcl.Cryptography 10.0.2 in DEV API and its consumers. B.3, B.5 and B.7 succeeded. [Core log](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/48610661725/job/149382514336), [B.2 audit log](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/48610661500/job/149382968579). Explicitly reference Bcl.Cryptography in DEV API with the existing central 10.0.16 pin; all five affected graphs must resolve 10.0.16. No broad transitive pinning.
+- F245-02 (P2): the audit did not require Bcl.Cryptography in DEV consumers and did not bind the vulnerable-only report to the requested project. Require the explicit resolved patch, bind both reports, reject report problems, add focused regression tests.
+- F245-03 (P1, source-confirmed prospective blocker): three pinned historical predecessor sources still have old central pins and no Bcl reference. Rebuilding their exact old dependency graphs under current audit would risk NU1903. Scope the MSBuild servicing overlay only to their historical DEV API project in hosted scratch CI. Keep all three prior SHAs, source identity/loaded assembly equality, migration profiles, two-tenant SQL, replay and recovery assertions. Record `HISTORICAL_SOURCE_SERVICED_DEPENDENCIES` with overlay SHA-256, resolved inventories and original-source cleanliness; do not call this byte-identical historical dependency or binary reproduction. Original historical receipts retain their original provenance. This is a limited change in build inputs, requiring explicit review/Owner acceptance before merge; no waiver, suppression or skipped test.
+
+Requalification: verify the complete 28-project inventory, B.2 images, original APP-00A predecessor scenarios and each new source-bound servicing receipt on final HEAD. No old CI result is carried forward as final HEAD PASS.

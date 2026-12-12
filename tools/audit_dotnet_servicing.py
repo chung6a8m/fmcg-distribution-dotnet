@@ -24,6 +24,15 @@ IDENTITY_PROJECTS = {
     "src/FmcgDms.Preprod.Api/FmcgDms.Preprod.Api.csproj",
 }
 
+DEV_PROJECTS = {
+    "src/FmcgDms.Api/FmcgDms.Api.csproj",
+    "src/FmcgDms.Demo/FmcgDms.Demo.csproj",
+    "tests/FmcgDms.Api.Tests/FmcgDms.Api.Tests.csproj",
+    "tests/FmcgDms.B01B.Verifier/FmcgDms.B01B.Verifier.csproj",
+    "tests/ci/ReceiptPredecessor/ReceiptPredecessor.csproj",
+}
+REQUIRED_PROJECTS = IDENTITY_PROJECTS | DEV_PROJECTS
+
 
 def run(args, env=None):
     return subprocess.run(args, cwd=ROOT, env=env, text=True,
@@ -49,12 +58,23 @@ def packages(report):
                     yield package
 
 
-def verify_inventory(report, project):
-    if len(report.get("projects", [])) != 1 or not report["projects"][0].get("frameworks"):
-        raise ValueError("Expected inventory for one project with resolved frameworks")
+def verify_project(report, project):
+    if report.get("problems"):
+        raise ValueError("NuGet report contains problems")
+    if report.get("version") != 1 or len(report.get("projects", [])) != 1:
+        raise ValueError("Expected versioned report for exactly one project")
     listed = report["projects"][0]
     if Path(listed["path"]).resolve() != (ROOT / project).resolve():
         raise ValueError("Inventory refers to a different project")
+    if listed.get("problems"):
+        raise ValueError("NuGet project report contains problems")
+    return listed
+
+
+def verify_inventory(report, project):
+    listed = verify_project(report, project)
+    if not listed.get("frameworks"):
+        raise ValueError("Expected inventory with resolved frameworks")
     observed = {}
     for package in packages(report):
         name = package["id"].lower()
@@ -63,15 +83,15 @@ def verify_inventory(report, project):
         if name in AFFECTED:
             if (re.fullmatch(r"10\.0\.\d+", version) and int(version.split(".")[-1]) < 16) or version == "11.0.0":
                 raise ValueError(f"Unserviced {name} {version}")
-    if project in IDENTITY_PROJECTS:
-        for name in PROTECTED:
-            if observed.get(name) != {EXPECTED_PATCH}:
-                raise ValueError(f"Expected {name} {EXPECTED_PATCH} in {project}")
+    required = PROTECTED if project in IDENTITY_PROJECTS else (
+        {"microsoft.bcl.cryptography"} if project in DEV_PROJECTS else set())
+    for name in required:
+        if observed.get(name) != {EXPECTED_PATCH}:
+            raise ValueError(f"Expected {name} {EXPECTED_PATCH} in {project}")
 
 
-def verify_vulnerability_report(report):
-    if report.get("problems"):
-        raise ValueError("NuGet vulnerability report contains problems")
+def verify_vulnerability_report(report, project):
+    verify_project(report, project)
     for package in packages(report):
         if package.get("vulnerabilities"):
             raise ValueError(f"Vulnerable resolved package: {package['id']}")
@@ -105,7 +125,7 @@ def main():
                 raise ValueError(f"Missing serviced runtime {runtime}")
         projects = capture(["git", "ls-files", "-z", "--", "*.csproj"], OUT / "projects.txt").split("\0")
         projects = sorted(p for p in projects if p)
-        if not projects or not IDENTITY_PROJECTS.issubset(projects):
+        if not projects or not REQUIRED_PROJECTS.issubset(projects):
             raise ValueError("Missing tracked project inventory")
         for i, project in enumerate(projects, 1):
             item = {"project": project, "status": "FAIL", "files": {}}
@@ -132,7 +152,7 @@ def main():
                     item["files"][filename] = str(target.relative_to(OUT))
                     report = json.loads(raw)
                     if options:
-                        verify_vulnerability_report(report)
+                        verify_vulnerability_report(report, project)
                     else:
                         verify_inventory(report, project)
                 item["status"] = "PASS"

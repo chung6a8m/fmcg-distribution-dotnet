@@ -45,7 +45,9 @@ jobs:
           ISSUE244_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           NUGET_PACKAGES: ${{ runner.temp }}/issue244-nuget-${{ github.run_id }}-${{ github.run_attempt }}
           NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/issue244-http-${{ github.run_id }}-${{ github.run_attempt }}
-        run: python3 -B tools/audit_dotnet_servicing.py
+        run: |
+          python3 -B -m unittest discover -s tests/ci -p test_dotnet_servicing_audit.py -v
+          python3 -B tools/audit_dotnet_servicing.py
       - name: Build isolated PREPROD API and Worker
         run: |
           dotnet restore src/FmcgDms.Preprod.Api/FmcgDms.Preprod.Api.csproj
