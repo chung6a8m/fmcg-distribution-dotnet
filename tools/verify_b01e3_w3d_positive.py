@@ -160,7 +160,9 @@ def call(b, suffix):
 REPLAY_TABLES = {
     "BusinessCommand","BusinessSource","BusinessSourceLine","LedgerEffect","Trip",
     "D3TripUnload","D3TripUnloadLine","D3BQuotaRelease","App05TripClosure",
-    "App05TripCloseRejection","PhysicalStockBalance","StockRight","App03LotUnload"
+    "App05TripCloseRejection","PhysicalStockBalance","StockRight","App03LotUnload",
+    "d4accounting.Receipt","d4accounting.Posting","d4accounting.Journal",
+    "d4app.AccountingReport","d4app.AccountingReportLine","d4app.AccountingCase","d4app.AccountingCorrection"
 }
 
 
@@ -223,6 +225,7 @@ def verify_transfer_proof(p, b):
     if p["phase"]!="day2-deliver":
         check(proof is None,"transfer proof only on mixed successor")
         return
+    check(isinstance(proof,dict),"missing mixed successor transfer proof")
     original=call(b,"/transfer-held")
     req=original["request"]
     check(proof["tenant"]==b["tenant"] and proof["actor"]=="app05-tenant-ops"
@@ -252,8 +255,11 @@ def verify_transfer_proof(p, b):
     committed=transfer_index(proof["committed"])
     t=b["tenant"]
     check(all(before[k]==committed[k] for k in before if k[0]!=t),"transfer race peer unchanged")
-    for table in ("App05ASuccessorCommand","App05AHeldTransfer","App05AHeldTransferLot"):
+    changed={"App05ASuccessorCommand","App05AHeldTransfer","App05AHeldTransferLot"}
+    for table in changed:
         check(committed[t,table][0]==before[t,table][0]+1,"one race effect "+table)
+    check(all(before[k]==committed[k] for k in before if k[0]==t and k[1] not in changed),
+          "transfer race no unrelated effects")
     a,z=proof["sqlBefore"],proof["sqlCommitted"]
     check(len(a["successorCommands"])==1 and len(z["successorCommands"])==2 and not a["transfer"] and not a["transferLots"]
           and len(z["transfer"])==len(z["transferLots"])==1 and not z["execution"],"exact committed pending transfer inventory")
@@ -265,8 +271,9 @@ def verify_transfer_proof(p, b):
           and eqid(row["OriginalRightId"],b["aRight"]) and eqid(lot["OriginalRightId"],b["aRight"])
           and row["Returned"]==lot["Returned"]==3 and row["NeverLoaded"]==lot["NeverLoaded"]==0,
           "single source-bound transfer and lot")
-    check(z["transfer"]==p["after"]["transfer"] and z["transferLots"]==p["after"]["transferLots"],
-          "transfer immutable through successor delivery")
+    check(z["transfer"]==p["after"]["transfer"] and z["transferLots"]==p["after"]["transferLots"]
+          and z["successorCommands"]==p["after"]["successorCommands"],
+          "transfer and original journal immutable through successor delivery")
     check(proof["revoked"]==proof["restored"]==1 and proof["denied"]==403
           and committed==transfer_index(proof["afterRevoked"]) and z==proof["sqlAfterRevoked"],
           "live destination revocation after committed lost ACK")

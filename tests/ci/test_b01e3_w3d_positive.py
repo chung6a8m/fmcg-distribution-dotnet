@@ -158,6 +158,67 @@ class LiveRevocationTests(unittest.TestCase):
             verify_downstream_roles(p,b)
 
     def test_missing_transfer_proof_on_successor(self):
-        with self.assertRaises(TypeError):
-            verify_transfer_proof(dict(phase="day2-deliver",transferProof=None),
-                                  dict(calls=[dict(path="/transfer-held",request={})]))
+        with self.assertRaises(SystemExit):
+            verify_transfer_proof(dict(phase="day2-deliver",transferProof=None),{})
+
+
+class TransferFaultRaceTests(unittest.TestCase):
+    def fixture(self, tenant="tenant-a"):
+        import hashlib
+        trip, destination, line, right, child, command, binding, lot_id=map(uid,range(100,108))
+        req=dict(commandId=command,destinationTripId=destination,originalRightId=right)
+        response=dict(successorRightId=child,bindingId=binding,quantity=3,returned=3,neverLoaded=0)
+        race=dict(path="/transfer-held",request=req,receipts=[dict(httpStatus=200,response=response)]*2)
+        before=[dict(tenant=t,table=n,rows=0,sha256="a"*64) for t in TENANTS for n in sorted(TRANSFER_TABLES)]
+        committed=copy.deepcopy(before)
+        for row in committed:
+            if row["tenant"]==tenant and row["table"] in {"App05ASuccessorCommand","App05AHeldTransfer","App05AHeldTransferLot"}:
+                row.update(rows=1,sha256="b"*64)
+        sql={key:[] for key in ("confirm","closure","deliveries","ledger","pool","balances","rights","binding","transfer","transferLots","execution")}
+        sql["successorCommands"]=[dict(CommandId=uid(10))]
+        after=copy.deepcopy(sql)
+        after["successorCommands"].append(dict(CommandId=command))
+        after["transfer"]=[dict(OriginalRightId=right,SuccessorRightId=child,Returned=3,NeverLoaded=0)]
+        after["transferLots"]=[dict(OriginalRightId=right,SuccessorRightId=child,LotId=lot_id,Returned=3,NeverLoaded=0)]
+        proof=dict(tenant=tenant,actor="app05-tenant-ops",origin=trip,destination=destination,path="/transfer-held",
+                   request=req,faultStatus=500,expectedFaultSqlNumber=51926,before=before,rolledBack=copy.deepcopy(before),
+                   sqlBefore=sql,sqlRollback=copy.deepcopy(sql),
+                   gate="APP02:EVENT:"+hashlib.sha256((tenant+"\x00APP05:app05-tenant-ops\x00"+UUID(command).hex).encode()).hexdigest().upper(),
+                   holderSpid=64,waiters=[65,66],race=race,committed=committed,sqlCommitted=after,
+                   revoked=1,restored=1,denied=403,afterRevoked=copy.deepcopy(committed),sqlAfterRevoked=copy.deepcopy(after))
+        browser=dict(tenant=tenant,trip=trip,nextTrip=destination,aLine=line,aRight=right,
+                     calls=[dict(path="/transfer-held",request=req,response=response)],
+                     extras=dict(transferRace=copy.deepcopy(race),transferLostAckRecovered=True,
+                                 transferHistory=[dict(kind="A_TRANSFER_HELD",status="APPLIED",
+                                                       tripId=trip,sourceId=line,commandId=command)]))
+        return dict(phase="day2-deliver",transferProof=proof,after=copy.deepcopy(after)),browser
+
+    def test_two_tenant_directed_race(self):
+        verify_transfer_proof(*self.fixture())
+        verify_transfer_proof(*self.fixture("tenant-b"))
+
+    def test_no_rollback_proof(self):
+        p,b=self.fixture()
+        p["transferProof"]["rolledBack"][0]["rows"]=1
+        with self.assertRaises(SystemExit):
+            verify_transfer_proof(p,b)
+
+    def test_same_waiter_cannot_substitute(self):
+        p,b=self.fixture()
+        p["transferProof"]["waiters"]=[65,65]
+        with self.assertRaises(SystemExit):
+            verify_transfer_proof(p,b)
+
+    def test_extra_transfer_effect(self):
+        p,b=self.fixture()
+        for row in p["transferProof"]["committed"]:
+            if row["tenant"]=="tenant-a" and row["table"]=="App05AHeldTransfer":
+                row["rows"]=2
+        with self.assertRaises(SystemExit):
+            verify_transfer_proof(p,b)
+
+    def test_lost_ack_not_recovered(self):
+        p,b=self.fixture()
+        b["extras"]["transferLostAckRecovered"]=False
+        with self.assertRaises(SystemExit):
+            verify_transfer_proof(p,b)

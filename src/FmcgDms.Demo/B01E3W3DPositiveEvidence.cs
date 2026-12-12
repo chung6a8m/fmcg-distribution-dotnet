@@ -164,10 +164,31 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
         "BusinessCommand","BusinessSource","BusinessSourceLine","LedgerEffect","Trip",
         "D3TripUnload","D3TripUnloadLine","D3BQuotaRelease","App05TripClosure",
         "App05TripCloseRejection","PhysicalStockBalance","StockRight","App03LotUnload"];
-    private async Task<DevF01Evidence.TableState[]> ReplayState()
+    private Task<DevF01Evidence.TableState[]> ReplayState()=>ProtectedState(ReplayTables);
+
+    // D4 lives outside dbo. Capture all relevant accounting tables, including
+    // journal/report headers, so a denied/replayed command cannot hide effects.
+    private async Task<DevF01Evidence.TableState[]> ProtectedState(string[] tables)
     {
         foreach(var tenant in DemoRun.Tenants) await run.Verify(tenant,app03Session:true);
-        return await DevF01Evidence.Capture(run,ReplayTables);
+        var result=(await DevF01Evidence.Capture(run,tables)).ToList();
+        foreach(var tenant in DemoRun.Tenants)
+        {
+            await using var db=new SqlConnection(run.Connection(tenant));
+            foreach(var (schema,table) in new (string,string)[] {
+                ("d4accounting","Receipt"),("d4accounting","Posting"),("d4accounting","Journal"),
+                ("d4app","AccountingReport"),("d4app","AccountingReportLine"),("d4app","AccountingCase"),
+                ("d4app","AccountingCorrection") })
+            {
+                var rows=(await db.QueryAsync<string>($"""
+                    SELECT (SELECT source.* FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES)
+                    FROM [{schema}].[{table}] source
+                    """)).Order(StringComparer.Ordinal).ToArray();
+                result.Add(new(tenant,schema+"."+table,rows.LongLength,
+                    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(rows))))));
+            }
+        }
+        return result.ToArray();
     }
 
     private async Task<object?> VerifyBoundaryReplay(App03DevHost host,Subject s,string phase,
@@ -212,11 +233,7 @@ internal sealed class B01E3W3DPositiveEvidence(DemoRun run,string folder,string 
         "App05AHeldExecution","AReservation","F03Lot","F03LotHold","F03LotLoad","F03LotIssue",
         "TripManifest","TripManifestLine","StockPool","PhysicalStockMovement","CashReceipt",
         "CashHandoverOffer","CashHandoverAcceptance","ReceivableOpenItem","SaleDelivery"];
-    private async Task<DevF01Evidence.TableState[]> TransferState()
-    {
-        foreach(var tenant in DemoRun.Tenants) await run.Verify(tenant,app03Session:true);
-        return await DevF01Evidence.Capture(run,TransferTables);
-    }
+    private Task<DevF01Evidence.TableState[]> TransferState()=>ProtectedState(TransferTables);
 
     private static async Task<JsonElement> AwaitCheckpoint(string folder,string name,Process child,CancellationToken ct)
     {
