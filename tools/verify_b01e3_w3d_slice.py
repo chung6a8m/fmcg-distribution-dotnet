@@ -40,6 +40,39 @@ def index(rows):
     return keyed
 
 
+def verify_mismatch_close(proof, journey, ready):
+    check(proof["tenant"] == "tenant-b" and proof["trip"] == journey["subject"]["trip"]
+          and proof["actor"] == "app05-tenant-ops", "mismatch close scope")
+    check(proof["path"] == "/api/synthetic/app05/trip-close/trips/" + proof["trip"] + "/close",
+          "mismatch close path")
+    req = proof["request"]
+    check(set(req) == {"commandId", "expectedRevision"} and UUID(req["commandId"]).int != 0
+          and req["expectedRevision"] == ready["body"]["revision"]
+          and ready["body"]["canClose"] is False, "mismatch close original envelope")
+    check(any(x["code"] == "CASH_OFFER_PENDING" for x in ready["body"]["blockers"]),
+          "mismatch cash blocker")
+    expected = {"status": 409, "body": {"code": "TRIP_CLOSE_NOT_READY"}}
+    check(proof["rejected"] == proof["replay"] == expected, "mismatch close actual rejection and replay")
+    check(proof["journalBefore"] == [] and len(proof["journal"]) == 1
+          and proof["journal"] == proof["replayJournal"], "immutable close rejection journal")
+    row = proof["journal"][0]
+    check(row["TenantId"] == proof["tenant"] and row["ActorId"] == proof["actor"]
+          and UUID(row["TripId"]) == UUID(proof["trip"]) and UUID(row["CommandId"]) == UUID(req["commandId"])
+          and row["Code"] == "TRIP_CLOSE_NOT_READY"
+          and re.fullmatch("[0-9A-Fa-f]{64}", row["PayloadHash"]) is not None, "close rejection identity")
+    check(index(proof["before"]) == index(journey["afterReadiness"]) == index(proof["rejectedState"])
+          == index(proof["replayState"]), "mismatch close protected SQL")
+    finance_tables = {"d4accounting.Receipt", "d4accounting.Posting", "d4accounting.Journal",
+                      "d4app.AccountingReport", "d4app.AccountingReportLine", "d4app.AccountingCase",
+                      "d4app.AccountingCorrection"}
+    before = proof["financeBefore"]
+    check(len(before) == 2 * len(finance_tables)
+          and {(r["tenant"], r["table"]) for r in before} == {(t, n) for t in TENANTS for n in finance_tables}
+          and all(type(r["rows"]) is int and r["rows"] >= 0
+                  and re.fullmatch("[0-9A-Fa-f]{64}", r["sha256"]) for r in before)
+          and before == proof["financeAfter"], "mismatch close protected finance")
+
+
 def verify(d, parent):
     check(d["schema"] == "B01E3_W3D_HANDOFF_SLICE_V3" and
           d["status"] == "SLICE_COMPLETE" and d["integratedAcceptance"] == "NOT_VERIFIED"
@@ -110,6 +143,8 @@ def verify(d, parent):
         ready = observations[t, "readiness"]["response"]
         check(ready["status"] == 200 and ready["body"]["tripId"] == trip
               and ready["body"]["canClose"] is False, "closure still blocked")
+        if not exact:
+            verify_mismatch_close(d["mismatchClose"], j, ready)
 
 
 def verify_finance(d, root):

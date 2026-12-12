@@ -35,6 +35,7 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
     private object? finance;
     private object? close;
     private object? nextDay;
+    private object? mismatchClose;
 
     internal async Task<App03DevHost> Execute(App03DevHost host, Subject[] subjects,
         Func<App03DevHost, bool, Task<(App03DevHost Host, DateTime Before, DateTime Published, DateTime Retry, DateTime SameDay)>> transition,
@@ -107,6 +108,7 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
                 && !readiness.Body.GetProperty("canClose").GetBoolean(), "closure readiness before finance");
             var afterReadiness = await Capture(ct);
             Require(replayed.SequenceEqual(afterReadiness), "readiness mutated business state");
+            if (!exact) mismatchClose = await RejectMismatchClose(host, s, opsToken, readiness, afterReadiness, ct);
             journeys.Add(new { subject = s, before, after, start, committed, replayed, afterReadiness, exact });
         }
         var positive = subjects.Single(s => s.Tenant == "tenant-a");
@@ -137,6 +139,47 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
             original, afterNext, originalClosure };
         finished = true;
         return host;
+    }
+
+    // A readiness read alone does not prove a rejected closure.
+    private async Task<object> RejectMismatchClose(App03DevHost host, Subject s, string token,
+        Reply readiness, DevF01Evidence.TableState[] before, CancellationToken ct)
+    {
+        const string actor = "app05-tenant-ops";
+        string path = "/api/synthetic/app05/trip-close/trips/" + s.Trip.ToString("D") + "/close";
+        string revision = readiness.Body.GetProperty("revision").GetString()
+            ?? throw new InvalidOperationException("Missing W3D close revision.");
+        var input = new { commandId = Guid.NewGuid(), expectedRevision = revision };
+        DevF01Evidence.TableState[] financeBefore = [.. await CapturePeerFinance(ct, "tenant-a"),
+            .. await CapturePeerFinance(ct, "tenant-b")];
+        await run.Verify(s.Tenant, app03Session: true);
+        await using var db = new SqlConnection(run.Connection(s.Tenant));
+        var args = new { s.Tenant, s.Trip, Actor = actor, input.commandId };
+        const string journalSql = """
+            SELECT TenantId,TripId,ActorId,CommandId,Code,CONVERT(varchar(64),PayloadHash,2) PayloadHash
+            FROM dbo.App05TripCloseRejection WHERE TenantId=@Tenant AND ActorId=@Actor AND CommandId=@CommandId
+            """;
+        var journalBefore = await ReadRows(db, journalSql, args, ct);
+        Require(journalBefore.GetArrayLength() == 0, "fresh mismatch close command");
+        var rejected = await Send(host, token, path, ct, input);
+        Require(rejected.Status == 409 && rejected.Body.GetProperty("code").GetString() == "TRIP_CLOSE_NOT_READY",
+            "actual mismatch closure must be rejected");
+        var journal = await ReadRows(db, journalSql, args, ct);
+        Require(journal.GetArrayLength() == 1 && journal[0].GetProperty("TripId").GetGuid() == s.Trip &&
+            journal[0].GetProperty("CommandId").GetGuid() == input.commandId &&
+            journal[0].GetProperty("Code").GetString() == "TRIP_CLOSE_NOT_READY", "durable mismatch closure rejection");
+        var rejectedState = await Capture(ct);
+        var replay = await Send(host, token, path, ct, input);
+        var replayJournal = await ReadRows(db, journalSql, args, ct);
+        var replayState = await Capture(ct);
+        DevF01Evidence.TableState[] financeAfter = [.. await CapturePeerFinance(ct, "tenant-a"),
+            .. await CapturePeerFinance(ct, "tenant-b")];
+        Require(replay.Status == 409 && JsonElement.DeepEquals(rejected.Body, replay.Body) &&
+            JsonElement.DeepEquals(journal, replayJournal) && before.SequenceEqual(rejectedState) &&
+            rejectedState.SequenceEqual(replayState) && financeBefore.SequenceEqual(financeAfter),
+            "mismatch closure/replay changed protected state");
+        return new { s.Tenant, s.Trip, actor, path, request = input, rejected, replay,
+            journalBefore, journal, replayJournal, before, rejectedState, replayState, financeBefore, financeAfter };
     }
 
     // The first downstream browser slice posts only the original exact-cash
@@ -355,9 +398,8 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
             await ReadRows(db, "SELECT * FROM d4accounting.Journal WHERE SourceLineId=@SourceLineId ORDER BY Id", args, ct));
     }
 
-    private async Task<DevF01Evidence.TableState[]> CapturePeerFinance(CancellationToken ct)
+    private async Task<DevF01Evidence.TableState[]> CapturePeerFinance(CancellationToken ct, string tenant = "tenant-b")
     {
-        const string tenant = "tenant-b";
         await run.Verify(tenant, app03Session: true);
         await using var db = new SqlConnection(run.Connection(tenant));
         var result = new List<DevF01Evidence.TableState>();
@@ -453,7 +495,7 @@ internal sealed class B01E3W3DIntegratedEvidence(DemoRun run, string folder, str
             workflowRunId = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
             workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
             runId = run.Id, status = finished && completed && removed ? "SLICE_COMPLETE" : "INCOMPLETE_OR_FAILED",
-            integratedAcceptance = "NOT_VERIFIED", removed, failureType, journeys, observations, finance, close, nextDay, processes, stops, databases
+            integratedAcceptance = "NOT_VERIFIED", removed, failureType, journeys, observations, finance, close, nextDay, mismatchClose, processes, stops, databases
         }, Json));
 
     private static void Require(bool condition, string message)

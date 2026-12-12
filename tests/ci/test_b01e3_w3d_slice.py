@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify_b01e3_w3d_slice import TABLES, TENANTS, verify_finance
+from verify_b01e3_w3d_slice import TABLES, TENANTS, verify_finance, verify_mismatch_close
 
 
 def uid(n):
@@ -102,3 +102,55 @@ class FinanceRawGateTests(unittest.TestCase):
             encoding="utf-8")
         with self.assertRaises(SystemExit):
             self.verify()
+
+
+class MismatchCloseTests(unittest.TestCase):
+    def fixture(self):
+        trip, command = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"
+        state = [dict(tenant=t, table=n, rows=0, sha256="a"*64)
+                 for t in sorted(TENANTS) for n in sorted(TABLES)]
+        finance = [dict(tenant=t, table=n, rows=0, sha256="b"*64)
+                   for t in sorted(TENANTS) for n in (
+                       "d4accounting.Receipt", "d4accounting.Posting", "d4accounting.Journal",
+                       "d4app.AccountingReport", "d4app.AccountingReportLine", "d4app.AccountingCase",
+                       "d4app.AccountingCorrection")]
+        ready = dict(body=dict(revision="C"*64, canClose=False, blockers=[dict(code="CASH_OFFER_PENDING")]))
+        journey = dict(subject=dict(trip=trip), afterReadiness=state)
+        row = dict(TenantId="tenant-b", TripId=trip, ActorId="app05-tenant-ops", CommandId=command,
+                   Code="TRIP_CLOSE_NOT_READY", PayloadHash="D"*64)
+        response = dict(status=409, body=dict(code="TRIP_CLOSE_NOT_READY"))
+        proof = dict(tenant="tenant-b", trip=trip, actor="app05-tenant-ops",
+                     path="/api/synthetic/app05/trip-close/trips/"+trip+"/close",
+                     request=dict(commandId=command, expectedRevision="C"*64), rejected=response,
+                     replay=response.copy(), journalBefore=[], journal=[row], replayJournal=[row.copy()],
+                     before=state, rejectedState=[r.copy() for r in state],
+                     replayState=[r.copy() for r in state], financeBefore=finance,
+                     financeAfter=[r.copy() for r in finance])
+        return proof, journey, ready
+
+    def test_actual_mismatch_close(self):
+        verify_mismatch_close(*self.fixture())
+
+    def test_readiness_alone_does_not_prove_rejection(self):
+        proof, journey, ready = self.fixture()
+        proof["rejected"] = dict(status=200, body={})
+        with self.assertRaises(SystemExit):
+            verify_mismatch_close(proof, journey, ready)
+
+    def test_missing_rejection_journal(self):
+        proof, journey, ready = self.fixture()
+        proof["journal"] = []
+        with self.assertRaises(SystemExit):
+            verify_mismatch_close(proof, journey, ready)
+
+    def test_rejected_close_effect(self):
+        proof, journey, ready = self.fixture()
+        proof["replayState"][0]["rows"] = 1
+        with self.assertRaises(SystemExit):
+            verify_mismatch_close(proof, journey, ready)
+
+    def test_rejected_close_finance_effect(self):
+        proof, journey, ready = self.fixture()
+        proof["financeAfter"][0]["rows"] = 1
+        with self.assertRaises(SystemExit):
+            verify_mismatch_close(proof, journey, ready)
