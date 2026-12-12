@@ -6,6 +6,8 @@
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
     <PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    <!-- Issue #244: resolve the vulnerable transitive dependency to the serviced version. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <EmbeddedResource Include="Migrations/*.sql" />
   </ItemGroup>
 </Project>

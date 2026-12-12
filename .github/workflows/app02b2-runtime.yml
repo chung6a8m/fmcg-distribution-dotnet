@@ -37,9 +37,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.404'
+          dotnet-version: '10.0.405'
       - name: Verify pinned SDK
-        run: test "$(dotnet --version)" = '10.0.404'
+        run: test "$(dotnet --version)" = '10.0.405'
+      - name: Audit all tracked .NET projects and record resolved package inventory
+        env:
+          ISSUE244_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          NUGET_PACKAGES: ${{ runner.temp }}/issue244-nuget-${{ github.run_id }}-${{ github.run_attempt }}
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/issue244-http-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          python3 -B -m unittest discover -s tests/ci -p test_dotnet_servicing_audit.py -v
+          python3 -B tools/audit_dotnet_servicing.py
       - name: Build isolated PREPROD API and Worker
         run: |
           dotnet restore src/FmcgDms.Preprod.Api/FmcgDms.Preprod.Api.csproj
@@ -90,6 +98,18 @@ jobs:
           TLS_KEY_FILE: /tmp/fixture.key
           VAULT_API_TOKEN_FILE: /tmp/api.token
           VAULT_WORKER_TOKEN_FILE: /tmp/worker.token
+      - name: Verify built API and Worker runtime servicing
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults/issue244-nuget
+          for role in api worker; do
+            image="fmcg-preprod-b2-$role"
+            docker image inspect "$image" --format '{{.Id}}' > "TestResults/issue244-nuget/$role-image-id.txt"
+            docker run --rm --network none --entrypoint dotnet "$image" --list-runtimes | tee "TestResults/issue244-nuget/$role-runtimes.txt"
+            grep -Eq '^Microsoft.NETCore.App 10\.0\.16 ' "TestResults/issue244-nuget/$role-runtimes.txt"
+            grep -Eq '^Microsoft.AspNetCore.App 10\.0\.16 ' "TestResults/issue244-nuget/$role-runtimes.txt"
+          done
       - name: RUNTIME-01 actual OCI process fail-closed probes (CI only)
         run: bash scripts/Verify-App02B2CiContainers.sh
         env:

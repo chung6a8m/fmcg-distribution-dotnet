@@ -40,14 +40,14 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.404'
+          dotnet-version: '10.0.405'
       - name: Assert exact source HEAD
         shell: bash
         env:
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
-          test "$(dotnet --version)" = '10.0.404'
+          test "$(dotnet --version)" = '10.0.405'
       - name: Build and run fail-closed B.7 contract tests
         run: |
           dotnet restore tests/FmcgDms.Preprod.Recovery.Tests/FmcgDms.Preprod.Recovery.Tests.csproj
