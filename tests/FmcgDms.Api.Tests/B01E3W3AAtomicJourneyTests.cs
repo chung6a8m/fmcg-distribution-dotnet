@@ -67,7 +67,13 @@ public sealed partial class B01BCommandJourneyTests
     public Task W3C_case_and_exact_accept_are_mutually_exclusive(string tenant) =>
         VerifyW3AOwnedJourney(tenant, raceOnly: true);
 
-    private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly)
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public Task B01E4_ordinary_quota_competes_across_trips_without_consuming_A_hold(string tenant) =>
+        VerifyW3AOwnedJourney(tenant, raceOnly: false, ownerQuotaRaceOnly: true);
+
+    private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly, bool ownerQuotaRaceOnly = false)
     {
         await using var scratch = new SqlScratchFixture();
         await scratch.InitializeAsync();
@@ -157,12 +163,18 @@ public sealed partial class B01BCommandJourneyTests
             // The original D2 selection may be perfectly valid yet lack W1
             // provenance for THIS trip. A real other-trip W1 command must not
             // be usable to sell from the current vehicle.
-            var (otherTrip, _) = await PrepareTrip(db, tenant, "W3A-OTHER", new DateTime(2026, 11, 23));
+            var (otherTrip, otherVehicle) = await PrepareTrip(db, tenant, "W3A-OTHER", new DateTime(2026, 11, 23));
             Guid otherSelection = Applied(await c1.SelectAddress(sales,
                 new(Guid.NewGuid(), customer, null, null, null,
                     new C1Address("VN", "HN", "DEV", "02 W3A", "Other receiver")), ct));
             Guid otherShipTo = Applied(await c1.BindB01E3Address(sales,
                 new B01E3AddressInput(Guid.NewGuid(), otherTrip, customer, otherSelection, null), ct));
+            if (ownerQuotaRaceOnly)
+            {
+                await VerifyB01E4QuotaCompetition(scratch, commands, db, tenant, cs, peer,
+                    sales, wh, customer, selection, warehouse, sku, trip, vehicle, otherTrip, otherVehicle);
+                return;
+            }
             Guid quotaSource = Applied(await commands.GrantOwnerB01Quota(wh,
                 new B01OwnerQuotaInput(Guid.NewGuid(), trip, warehouse, sku, 5), ct));
             Guid right = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
@@ -471,7 +483,7 @@ public sealed partial class B01BCommandJourneyTests
         }
         finally
         {
-            if (!raceOnly)
+            if (!raceOnly && !ownerQuotaRaceOnly)
                 await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3a-" + tenant,
                 new { schema = "B01E3_W3A_ATOMIC_CASH_SQL_V1", sourceHeadSha = FailureDiagnostics.Sha(
                     Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
