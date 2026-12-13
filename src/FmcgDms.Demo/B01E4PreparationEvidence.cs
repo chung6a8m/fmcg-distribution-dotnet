@@ -33,6 +33,8 @@ internal static class B01E4PreparationEvidence
     ];
     private sealed record DatabaseIdentity(string Name, int DatabaseId, DateTime CreatedAt,
         string RunId, string TenantId, string CreatedSource, string Mode);
+    private sealed record CutoffProof(DateTime Before, DateTime After, DateTime Retry,
+        DevF01Evidence.TableState[] BeforeBusiness, DevF01Evidence.TableState[] AfterBusiness);
     private sealed record Denial(string Tenant, string Route, int Status);
     private sealed record Stage(string Phase, DateTime ClockUtc, string WebOrigin, int ApiPid, int VitePid,
         DatabaseIdentity[] BeforeDatabases, DatabaseIdentity[] AfterDatabases,
@@ -64,6 +66,7 @@ internal static class B01E4PreparationEvidence
         var morning = App03DayBootstrap.Clock(firstDay);
         var cutoff = morning.AddHours(1);
         bool passed = false, removed = false;
+        CutoffProof? cutoffProof = null;
 
         try
         {
@@ -84,12 +87,17 @@ internal static class B01E4PreparationEvidence
             await Reject("qualification-resume", "qualification-only authority",
                 () => App03DevSession.Run("Resume", root, source, run.Id, _ => Task.CompletedTask,
                     successor: true, ownerB01WarehouseQualification: true));
-            Require(await ReadClock() == morning, "Denied operation changed clock.");
+            var beforeClock = await ReadClock();
+            Require(beforeClock == morning, "Denied operation changed clock.");
             await App03DevSessionEvidence.RunScript(script, run.Id, ct, "AdvanceTrialCutoff", "-BusinessDate", firstDay.ToString("yyyy-MM-dd"));
-            Require(await ReadClock() == cutoff, "Cutoff did not advance by exactly one hour.");
+            var afterClock = await ReadClock();
+            Require(afterClock == cutoff, "Cutoff did not advance by exactly one hour.");
             await App03DevSessionEvidence.RunScript(script, run.Id, ct, "AdvanceTrialCutoff", "-BusinessDate", firstDay.ToString("yyyy-MM-dd"));
-            Require(await ReadClock() == cutoff, "Same-date cutoff retry changed clock.");
-            Require(beforeCutoff.SequenceEqual(await DevF01Evidence.Capture(run, ProtectedTables)),
+            var retryClock = await ReadClock();
+            Require(retryClock == cutoff, "Same-date cutoff retry changed clock.");
+            var afterCutoff = await DevF01Evidence.Capture(run, ProtectedTables);
+            cutoffProof = new(beforeClock, afterClock, retryClock, beforeCutoff, afterCutoff);
+            Require(beforeCutoff.SequenceEqual(afterCutoff),
                 "Cutoff or denied operation changed protected business rows.");
             await Phase("resume-cutoff", "Resume", cutoff);
             Require(stages[0].AfterBusiness.SequenceEqual(stages[1].BeforeBusiness),
@@ -126,7 +134,7 @@ internal static class B01E4PreparationEvidence
                     workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     status = passed && removed ? "PREPARATION_VERIFIED" : "INCOMPLETE_OR_FAILED",
                     ownerLotWriteAdmission = "DISABLED", physicalOwnerTrial = "NOT_VERIFIED",
-                    stages, rejections, removed
+                    stages, rejections, cutoffProof, removed
                 }, Json));
             }
         }
@@ -256,8 +264,10 @@ internal static class B01E4PreparationEvidence
             var dbAfter = await Databases();
             Require(dbBefore.SequenceEqual(dbAfter) && after.SequenceEqual(await DevF01Evidence.Capture(run, ProtectedTables)),
                 "Stop changed owned databases or protected business rows.");
-            stages.Add(new(phase, clock, host.WebUrl, host.ApiPid, host.VitePid, dbBefore, dbAfter,
-                businessBefore, after, denials.ToArray(), old.ToArray(), api.HasExited, vite.HasExited, noQualification));
+            var stage = new Stage(phase, clock, host.WebUrl, host.ApiPid, host.VitePid, dbBefore, dbAfter,
+                businessBefore, after, denials.ToArray(), old.ToArray(), api.HasExited, vite.HasExited, noQualification);
+            stages.Add(stage);
+            await File.WriteAllTextAsync(Path.Combine(output, phase + "-sql.json"), JsonSerializer.Serialize(stage, Json), ct);
         }
     }
 
