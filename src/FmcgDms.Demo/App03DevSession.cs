@@ -211,7 +211,16 @@ internal sealed class App03DevSession
         if (operation == "Remove")
         {
             var metadata = await session.Read();
-            if (metadata.Ready) await session.VerifyBindings(metadata, requireExactSource: false);
+            if (metadata.Ready)
+            {
+                // Preserve the existing missing-ready-tenant rejection before any
+                // connection to either tenant or owned-resource removal.
+                foreach (string tenant in DemoRun.Tenants)
+                    if (!await session.RunId.Exists(tenant))
+                        throw new InvalidOperationException(
+                            $"Ready APP-03 session is missing {tenant}; Remove requires both databases. Manifest retained.");
+                await session.VerifyBindings(metadata, requireExactSource: false);
+            }
             await session.RunId.Remove(app03Session: true, allowUnbound: !metadata.Ready);
             File.Delete(session.ClockPath);
             File.Delete(session.ClockPath + ".pending");
@@ -258,7 +267,7 @@ internal sealed class App03DevSession
 
     internal async Task MarkReady()
     {
-        if (OwnerTrialPreparation is not null)
+        if (OwnerTrialPreparation is { } mode)
         {
             // Only fresh Start reaches this branch. Publish Ready after BOTH
             // nonce-owned databases carry the matching preparation marker.
@@ -266,7 +275,7 @@ internal sealed class App03DevSession
             {
                 await RunId.Verify(tenant, app03Session: true);
                 await App03OwnerTrialPreparation.Install(RunId.Connection(tenant), RunId.Id,
-                    tenant, source, OwnerTrialPreparation);
+                    tenant, source, mode);
             }
         }
         await Write(expected with { WebPort = WebPort, Ready = true });
@@ -498,6 +507,7 @@ internal sealed class App03DevSession
             throw new InvalidOperationException("APP-03 session manifest does not exist.");
         if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint))
             throw new InvalidOperationException("APP-03 session directory cannot be a reparse point.");
+        App03OwnerTrialPreparation.RequireRegularPaths(manifestPath, manifestPath + ".pending", ClockPath, ClockPath + ".pending");
         var loaded = JsonSerializer.Deserialize<Manifest>(await File.ReadAllTextAsync(manifestPath));
         if (loaded is null || string.IsNullOrWhiteSpace(loaded.CreatedSource)
             || loaded.WebPort is < 1024 or > 65535 or App02c1Dev.ApiPort
@@ -511,8 +521,6 @@ internal sealed class App03DevSession
                 WebPort = loaded.WebPort, Seed = loaded.Seed, ClockUtc = loaded.ClockUtc,
                 Profile = loaded.Profile, Schema = loaded.Schema, OwnerTrialPreparation = loaded.OwnerTrialPreparation })
             throw new InvalidOperationException("APP-03 session manifest does not match its run, bindings, profile, schema, seed or clock.");
-        if (loaded.OwnerTrialPreparation is not null)
-            App03OwnerTrialPreparation.RequireRegularPaths(manifestPath, manifestPath + ".pending", ClockPath, ClockPath + ".pending");
         return loaded;
     }
 
