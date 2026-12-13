@@ -1,5 +1,7 @@
 # APP-00A — Phân loại PR tài liệu
 
+**Current planning priority (30/11/2026):** [OWN-REL-01..05 / RD-05](../decisions/owner-reliability-debt-2026-11-30.md) parks DOC-CI-02D acceptance/measurement and further optimization as open Reliability Debt, not an unrelated DEV prerequisite. DOC-CI-02C source is merged (#173); no change to existing routing, required checks, allowlist or 02D exit criteria. Resume on a concrete routing regression or explicitly prioritized acceptance window; do not claim 02D closed.
+
 Ngày yêu cầu: **25/11/2026**, mục 6 của chuỗi cải tiến CI, trên main
 `bcdc5f54dc51e7201ce265fcb900b582ebdc8500` sau PR #148. Phạm vi:
 **SYNTHETIC_NONPRODUCTION / CI**. Biên nhận thực thi của candidate cuối nằm

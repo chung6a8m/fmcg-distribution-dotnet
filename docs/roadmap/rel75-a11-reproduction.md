@@ -1,5 +1,7 @@
 # REL-75.4 — Deterministic A11-09 reproduction (28/11/2026)
 
+**Current planning priority (30/11/2026):** [OWN-REL-01..05 / RD-02](../decisions/owner-reliability-debt-2026-11-30.md) parks unfinished official reproduction/closeout and #180 as open Reliability Debt, not a prerequisite to unrelated DEV work. Preserve 59/60 official observations, all failures, .6A/B/C scoped receipts and the original G75 gates. Actual unsafe/unknown recovery behavior blocks affected acceptance; no change to original oracle, required checks or experiment contract. The sequencing below is historical and applies when the investigation track resumes.
+
 **Status:** SOURCE_MERGED / MAIN_FULL_VERIFIED / OFFICIAL_MATRIX_INCOMPLETE / CLOSEOUT_BLOCKED. Owner authorized REL-75.4 on main **fcd914247c52ec05d69e3111d15a1cfb02101a0c** after [REL-75.3 investigation closeout](https://github.com/chung6a8m/fmcg-distribution-dotnet/issues/75#issuecomment-7221415264). R75-02/R75-03, LAB-E04 diagnostic/reproduction scope only. Refs #75 and #68; no issue closure or runtime remediation.
 
 ## Evidence and hypotheses

@@ -1,5 +1,7 @@
 # CI — Bootstrap LocalDB theo diagnostics
 
+**Current planning priority (30/11/2026):** [OWN-REL-01..05 / RD-01 and RD-02](../decisions/owner-reliability-debt-2026-11-30.md) parks unresolved REL-75.5/native bootstrap investigation and official closeout as open Reliability Debt for independent DEV continuation. This changes scheduling only, not R75-01 or G75-02 disposition, native root-cause requirements, prior scoped closeouts, SQL tests or required gates. No automatic new matrix or default environment change. Resume on the decision's concrete triggers.
+
 Ngày triển khai: **25/11/2026**. Owner yêu cầu mục 4 của kế hoạch giảm thời gian chờ CI, trên `main` sau PR #146: `ac2ca0d5f0f28b14cb7bc186ae3b8628b7a9bc59`.
 
 **Phạm vi:** cải tiến điều phối và diagnostics của LocalDB trên GitHub-hosted `windows-2022`. Source ở trạng thái `SOURCE_REVIEW`; biên nhận CI của HEAD cuối nằm trong PR triển khai. Nguyên nhân bên trong engine/Windows của lỗi lịch sử vẫn `INVESTIGATION_BLOCKED`. Đây không phải closeout toàn bộ LAB-E03 hoặc #75.
