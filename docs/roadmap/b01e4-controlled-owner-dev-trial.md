@@ -36,20 +36,44 @@ New two-tenant service/SQL regression: use owned synthetic databases and ordinar
 
 Frozen result per tenant: one applied, one rejected without right/source; physical 10 / VND 120000 unchanged; pool allocated 8, free 2; A3 EARLY unchanged; winner B5 EARLY1/LATE4; loser no right; no load/sale/AR/financial effect. Compare winner/loser before and after, 20 independent SQL cells per observation, 80 per tenant; null is not zero. Bind command journal and original source/right, check exact replay/conflict and unchanged peer digest. The concurrent calls are not proof of deterministic overlap or a particular lock wait.
 
-Required APP-00A core SQL gate checks exactly two receipts, distinct tenant/nonce, candidate source/checkout/run/attempt, expected literal cells and journal/hold/replay/peer facts. Python mutant tests exercise fail-closed verification. No PASS is claimed until hosted execution and raw review.
+Required APP-00A core SQL gate checks exactly two receipts, distinct tenant/nonce, candidate source/checkout/run/attempt, expected literal cells and journal/hold/replay/peer facts. Python mutant tests exercise fail-closed verification. Hosted APP-00A run [49125006978](https://github.com/chung6a8m/fmcg-distribution-dotnet/actions/runs/49125006978) on earlier PR HEAD `955a945f`: core SQL 861/861 tests, zero skipped, and quota raw gate 160/160 cells. This is prior-source hosted execution evidence, not final-HEAD raw acceptance. B.7 run 49125006952 failed LocalDB InstanceStartFailed before backup/restore; retain the failure and require exact final-HEAD Full CI.
 
 ## Admission remains blocked
 
 - Existing owner qualification is constrained to internal evidence runner (observer, exact run, successor profile); do not expose that flag as a trial switch or accept inherited environment authority.
 - W3C maker/checker grants and trip assignments in the evidence runner are scratch-only. Implement separately governed product role provisioning; no implicit checker or reuse of fixture grants. W2.01–03 cash rules remain unchanged.
-- W3D cutoff helper is test-only; design an explicit DEV-only clock action, with stopped session, exact source, owned bindings, durable manifest-first publication, retry and bounded monotonic cutoff. Do not expose controlled-fault hooks.
-- Implement persisted explicit opt-in for a fresh disposable session: profile, source, run, nonce, both tenant databases and current day; deny default/legacy/mismatched/old-day writes; bind Resume, Stop and NextDay without widening permissions. Review profile migration and ownership; no live database conversion or fallback to a test route.
+- W3D cutoff helper stays test-only. A separate preparation-only bounded DEV cutoff action is now a source candidate (see below); exact-HEAD qualification remains required.
+- Preparation-only fresh opt-in metadata and lifecycle are now a source candidate. Actual admission, old-day business write negatives, product role provisioning, and positive Owner journey remain blocked. No live database conversion or fallback to a test route.
 - Complete ordinary public/UI negative coverage, role switching, recovery, separate raw evidence and exact-HEAD Full CI. Review and merge only once source gates are satisfied; separately verify main before laptop acceptance. Actual physical Owner trial is not established by CI.
 
 ## Safe preflight (candidate only)
 
 `pwsh -NoProfile -File scripts/Run-App03Dev.ps1 -Action CheckOwnerTrial`
 
-Reports exact checked-out source, clean-source/Windows indicators and explicit BLOCKED reasons, returns nonzero. It is not a readiness certificate and performs no build, LocalDB start, session creation or mutation. No Start trial command is authorized yet. Do not enable internal qualification flags manually.
+Reports exact checked-out source, clean-source/Windows indicators and explicit BLOCKED reasons, returns nonzero. It is not a readiness certificate and performs no build, LocalDB start, session creation or mutation. No admitted Start trial command is authorized yet. The preparation-only Start option below is not an admission command. Do not enable internal qualification flags manually.
 
 No business tree, policy, CI timeout, oracle or required predecessor gate relaxation. Do not close #246 or claim OWNER_TRIAL_READY based on this slice.
+
+
+## Second source slice: persistent preparation only and bounded DEV cutoff
+
+Status: SOURCE_CANDIDATE / PREPARATION_ONLY / OWNER_LOT_WRITE_DISABLED.
+
+The new explicit `-OwnerTrialPreparation CashOnlyB|MixedAB` option uses a fresh APP-05 successor DEV session and records the chosen scenario and creating SHA in the session manifest and both nonce-owned databases (`LocalApp03OwnerTrialPreparation`, installed only during fresh Start). This marker does not enable any product permission. Existing ordinary sessions have no marker; a marked database cannot be resumed as an unmarked session. Ready is published only after both markers exist. Resume verifies exact creating SHA, mode and ownership, rejects qualification-only authority, and preserves data and origin. Remove retains the existing owned-database fences and is allowed for cleanup on a different source. Source-bound preparation intentionally does not support cross-SHA Resume or upgrade in this slice.
+
+Preparation candidate commands (for qualification, not Owner acceptance):
+
+```powershell
+pwsh -NoProfile -File scripts/Run-App03Dev.ps1 -Action Start -OwnerTrialPreparation CashOnlyB
+# Or create a separate fresh MixedAB preparation session.
+pwsh -NoProfile -File scripts/Run-App03Dev.ps1 -Action Stop -RunId <run-id>
+pwsh -NoProfile -File scripts/Run-App03Dev.ps1 -Action AdvanceTrialCutoff -RunId <run-id> -BusinessDate 2026-11-23
+pwsh -NoProfile -File scripts/Run-App03Dev.ps1 -Action Resume -RunId <run-id>
+# Stop before NextDay or Remove.
+```
+
+Cutoff accepts only the current supported fixture date, stopped owned preparation, exact clean creating source, and 09:00 -> 10:00 ICT (02:00 -> 03:00 UTC). Same-date retry is idempotent; publish manifest first, then the clock file; Resume converges the published clock. No arbitrary clock change, test-only fault switch or business posting. Existing NextDay semantics remain intact.
+
+Required APP-00A app03 gate: `VerifyB01E4Preparation` and independent `verify_b01e4_preparation.py`. Two separate modes, three lifecycle stages each, two distinct tenant DBs per mode, 72 direct restricted-route denials, old credentials rejected on each restart, unchanged protected rows across probes and same-day cutoff/Resume, eight negative lifecycle witnesses per mode, stable DB identity and owned cleanup. Start/Resume exercise the same session entry point with a test observer (not the interactive clipboard or browser UI); Stop, cutoff and NextDay use the actual PowerShell script. No test-only Owner authority enabled. Raw inventory and mutation tests enforce scope, mode, source/run/attempt, dates, routes, SQL digests and cleanup. The counts describe the required oracle, not execution results. Windows C#/PowerShell and final candidate hosted CI have not yet been verified.
+
+Remaining admission blockers: complete applicable ordinary-lane negative matrix and cross-operation races, product CASE role provisioning, exact final-source hosted qualification and independent raw review, actual ordinary role/UI cash-only and mixed integrated journeys including lost-ACK recovery, and separate Owner physical laptop acceptance. Do not merge or close #246 on preparation evidence alone.
