@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
+using FmcgDms.Api.Persistence;
 
 namespace FmcgDms.Api.Authentication;
 
@@ -58,6 +59,13 @@ public static class SyntheticAuth
                                 || !string.Equals(actor, subject, StringComparison.Ordinal)
                                 || string.IsNullOrWhiteSpace(tenant))
                                 context.Fail("Bound synthetic actor and tenant required.");
+                            // Preparation identities are deliberately not business bearer
+                            // roles. Authenticate them only at the read-only session entry.
+                            var roles=principal?.FindAll("synthetic_role").Select(c=>c.Value).ToArray() ?? [];
+                            if (roles.Any(App03TrialCaseIdentity.IsPurpose) &&
+                                (roles.Length!=1 || !HttpMethods.IsGet(context.Request.Method) ||
+                                 !string.Equals(context.Request.Path.Value,"/api/synthetic/app03/session",StringComparison.Ordinal)))
+                                context.Fail("Trial CASE preparation identity is restricted to session verification.");
                             return Task.CompletedTask;
                         }
                     }

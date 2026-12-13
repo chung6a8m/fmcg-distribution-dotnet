@@ -8,7 +8,7 @@ internal sealed record App03DevHost(HttpClient Client, string WebUrl, string Sou
     string PeerToken, string FinanceToken, string ExpiredToken, string ReceiverToken, string CashierToken, string QaToken, IReadOnlyDictionary<string, string>? FinanceCredentials = null,
     IReadOnlyDictionary<string, string>? CloseCredentials = null,
     string? CommercialCheckerToken = null, string? PeerCommercialCheckerToken = null,
-    string? PeerReceiverToken = null);
+    string? PeerReceiverToken = null, Func<string, Task<string?>>? TrialCaseCredential = null);
 
 internal sealed class App03DevSession
 {
