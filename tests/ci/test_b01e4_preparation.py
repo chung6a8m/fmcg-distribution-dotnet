@@ -42,6 +42,16 @@ class PreparationGateTests(unittest.TestCase):
                 revokedRetryDenied=True,revocationPersisted=True))
         self.receipt = dict(schema="B01E4_PREPARATION_LIFECYCLE_V1", mode="CashOnlyB",
             caseProofs=proofs,
+            signedCases=[dict(tenant=p["tenant"],tripId=p["tripId"],
+                maker=dict(tenantId=p["tenant"],sessionId=self.folder.name,actorId=p["grants"][0]["actorId"],
+                           trialCasePreparation=dict(tripId=p["tripId"],roleCode="cashier_supervisor",mode="CashOnlyB",admission="DISABLED"),
+                           returnRole=None,**{k:False for k in ("sales","warehouse","cashDiscrepancyWork","ownerBLotWarehouse","ownerBAddressBinding","ownerBCashProposal","ownerBCashChecker")}),
+                checker=dict(tenantId=p["tenant"],sessionId=self.folder.name,actorId=p["grants"][1]["actorId"],
+                           trialCasePreparation=dict(tripId=p["tripId"],roleCode="case_checker",mode="CashOnlyB",admission="DISABLED"),
+                           returnRole=None,**{k:False for k in ("sales","warehouse","cashDiscrepancyWork","ownerBLotWarehouse","ownerBAddressBinding","ownerBCashProposal","ownerBCashChecker")}),
+                makerGuards=[401]*4,checkerGuards=[401]*4,peerTripDenied=True,unknownTripDenied=True,
+                revokedStatus=403,revokedIssueDenied=True,oldTokenStatuses=[401]*2,oldDayIssueDenied=True)
+                for p in proofs],
             runId=self.folder.name, source=self.source, sourceHeadSha=self.head,
             workflowRunId="1", workflowAttempt="2", status="PREPARATION_VERIFIED",
             ownerLotWriteAdmission="DISABLED", physicalOwnerTrial="NOT_VERIFIED",
@@ -50,7 +60,8 @@ class PreparationGateTests(unittest.TestCase):
                              retry=gate.PHASES[1][1], beforeBusiness=copy.deepcopy(facts),
                              afterBusiness=copy.deepcopy(facts)),
             stages=[dict(phase=phase, clockUtc=clock, webOrigin="http://127.0.0.1:12345",
-                         apiPid=10+i, vitePid=20+i, beforeDatabases=copy.deepcopy(dbs),
+                         apiPid=10+i, vitePid=20+i,apiStartUtcTicks=100+100*i,viteStartUtcTicks=110+100*i,
+                         apiExitUtcTicks=140+100*i,viteExitUtcTicks=150+100*i,beforeDatabases=copy.deepcopy(dbs),
                          afterDatabases=copy.deepcopy(dbs), beforeBusiness=copy.deepcopy(facts),
                          afterBusiness=copy.deepcopy(facts), denials=copy.deepcopy(denials),
                          oldCredentialStatuses=[401]*4 if i else [], apiExited=True,
@@ -62,9 +73,14 @@ class PreparationGateTests(unittest.TestCase):
             path.write_text(json.dumps(value), encoding="utf-8")
         write(self.folder / "preparation-review.json", self.receipt)
         write(self.folder / "case-role-provision.json", self.receipt["caseProofs"])
+        write(self.folder / "signed-case-identity.json",self.receipt["signedCases"])
         for stage in self.receipt["stages"]:
             write(self.folder / (stage["phase"] + "-sql.json"), stage)
             write(self.folder / (stage["phase"] + "-denials.json"), stage["denials"])
+            facts=[dict(tenant=t,table=table,rows=0,sha256="D"*64) for t in gate.TENANTS for table in
+                ("B01E3CashDiscrepancy","B01E3CashDiscrepancyAction","B01E3CashDiscrepancyRecount",
+                 "CashHandoverOffer","CashHandoverAcceptance","CashierCountEvidence")]
+            write(self.folder/(stage["phase"]+"-case-guard-sql.json"),dict(before=facts,after=facts))
         return gate.verify(self.folder, self.source, self.head, "1", "2")
 
     def test_valid_fixture(self):
@@ -81,7 +97,7 @@ class PreparationGateTests(unittest.TestCase):
             lambda r: r["stages"][1].update(clockUtc=gate.PHASES[0][1]),
             lambda r: r["stages"][1].update(oldCredentialStatuses=[200]*4),
             lambda r: r["stages"][1].update(noQualificationCredentials=False),
-            lambda r: r["stages"][1].update(apiPid=r["stages"][0]["apiPid"]),
+            lambda r: r["stages"][1].update(apiStartUtcTicks=r["stages"][0]["apiStartUtcTicks"]),
             lambda r: r["stages"][2]["afterDatabases"][0].update(mode="MixedAB"),
             lambda r: r["stages"][0]["denials"][0].update(status=200),
             lambda r: r["stages"][1]["denials"].pop(),
@@ -93,6 +109,10 @@ class PreparationGateTests(unittest.TestCase):
             lambda r: r["caseProofs"][0]["scopes"][0].update(isActive=False),
             lambda r: r["caseProofs"][0]["afterReplay"][0].update(rows=9),
             lambda r: r["caseProofs"][0].update(revocationPersisted=False),
+            lambda r: r["signedCases"][0]["maker"].update(cashDiscrepancyWork=True),
+            lambda r: r["signedCases"][0]["checkerGuards"].__setitem__(0,200),
+            lambda r: r["signedCases"][1].update(revokedStatus=200),
+            lambda r: r["signedCases"][1].update(oldTokenStatuses=[401,200]),
         ]
         original = copy.deepcopy(self.receipt)
         for i, mutate in enumerate(mutations):

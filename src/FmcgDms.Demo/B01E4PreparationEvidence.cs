@@ -8,7 +8,7 @@ using Microsoft.Data.SqlClient;
 
 namespace FmcgDms.Demo;
 
-// Preparation lifecycle only: does not admit Owner lot writes or provision CASE roles.
+// Preparation lifecycle, explicit role provisioning and signed identity only; no Owner lot or CASE writes.
 internal static class B01E4PreparationEvidence
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
@@ -41,7 +41,11 @@ internal static class B01E4PreparationEvidence
     private sealed record CaseProvisionProof(string Tenant, Guid TripId, CaseGrant[] Grants, CaseScope[] Scopes,
         DevF01Evidence.TableState[] Before, DevF01Evidence.TableState[] After,
         DevF01Evidence.TableState[] AfterReplay, bool RevokedRetryDenied, bool RevocationPersisted);
+    private sealed record SignedCaseProof(string Tenant, Guid TripId, JsonElement Maker, JsonElement Checker,
+        int[] MakerGuards, int[] CheckerGuards, bool PeerTripDenied, bool UnknownTripDenied,
+        int RevokedStatus, bool RevokedIssueDenied, int[] OldTokenStatuses, bool OldDayIssueDenied);
     private sealed record Stage(string Phase, DateTime ClockUtc, string WebOrigin, int ApiPid, int VitePid,
+        long ApiStartUtcTicks, long ViteStartUtcTicks, long ApiExitUtcTicks, long ViteExitUtcTicks,
         DatabaseIdentity[] BeforeDatabases, DatabaseIdentity[] AfterDatabases,
         DevF01Evidence.TableState[] BeforeBusiness, DevF01Evidence.TableState[] AfterBusiness,
         Denial[] Denials, int[] OldCredentialStatuses, bool ApiExited, bool ViteExited, bool NoQualificationCredentials);
@@ -73,6 +77,12 @@ internal static class B01E4PreparationEvidence
         bool passed = false, removed = false;
         CutoffProof? cutoffProof = null;
         var caseProofs = new List<CaseProvisionProof>();
+        var signedCases = new List<SignedCaseProof>();
+        var caseTokens = new Dictionary<string,(string Maker,string Checker)>();
+        string[] caseGuardRoutes = ["/api/synthetic/app03/handoff","/api/synthetic/app03/owner-overview",
+            "/api/synthetic/app02d3/offer","/api/synthetic/app02d3/accept"];
+        var caseGuardTables = new[] { "B01E3CashDiscrepancy", "B01E3CashDiscrepancyAction", "B01E3CashDiscrepancyRecount",
+            "CashHandoverOffer","CashHandoverAcceptance","CashierCountEvidence" };
         var roleTables = new[] { "App02ActorRoleGrant", "App05TripOperator" };
 
         try
@@ -145,17 +155,7 @@ internal static class B01E4PreparationEvidence
                     "-CaseTenant", tenant, "-CaseTrip", trip.ToString("D"));
                 var replay = await DevF01Evidence.Capture(run, roleTables);
                 Require(after.SequenceEqual(replay), "CASE provisioning replay changed grant rows.");
-                // Scratch-only revocation fixture; the product action must not repair it.
-                Require(await db.ExecuteAsync(new CommandDefinition("""
-                    UPDATE dbo.App02ActorRoleGrant SET IsActive=0
-                    WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
-                    """, args, cancellationToken:ct)) == 1, "Expected exactly one checker grant to revoke.");
-                var revoked = await DevF01Evidence.Capture(run, roleTables);
-                await Reject("revoked-case-" + tenant, "no automatic repair",
-                    () => App03DevSession.ProvisionTrialCaseRoles(source, run.Id, tenant, trip));
-                var afterRevoked = await DevF01Evidence.Capture(run, roleTables);
-                Require(revoked.SequenceEqual(afterRevoked), "Denied provisioning restored or changed a revoked grant.");
-                caseProofs.Add(new(tenant,trip,grants,scopes,before,after,replay,true,false));
+                caseProofs.Add(new(tenant,trip,grants,scopes,before,after,replay,false,false));
             }
             var beforeClock = await ReadClock();
             Require(beforeClock == morning, "Denied operation changed clock.");
@@ -172,6 +172,16 @@ internal static class B01E4PreparationEvidence
             await Phase("resume-cutoff", "Resume", cutoff);
             Require(stages[0].AfterBusiness.SequenceEqual(stages[1].BeforeBusiness),
                 "Same-day Resume changed protected business rows.");
+            for (int i=0;i<caseProofs.Count;i++)
+            {
+                var proof=caseProofs[i];
+                var revoked=await DevF01Evidence.Capture(run,roleTables);
+                await Reject("revoked-case-"+proof.Tenant,"no automatic repair",
+                    ()=>App03DevSession.ProvisionTrialCaseRoles(source,run.Id,proof.Tenant,proof.TripId));
+                var afterRevoked=await DevF01Evidence.Capture(run,roleTables);
+                Require(revoked.SequenceEqual(afterRevoked),"Denied provisioning restored or changed a revoked grant.");
+                caseProofs[i]=proof with {RevokedRetryDenied=true};
+            }
             await App03DevSessionEvidence.RunScript(script, run.Id, ct, "NextDay", "-BusinessDate", firstDay.AddDays(1).ToString("yyyy-MM-dd"));
             await Phase("next-day", "Resume", App03DayBootstrap.Clock(firstDay.AddDays(1)));
             for (int i = 0; i < caseProofs.Count; i++)
@@ -191,11 +201,14 @@ internal static class B01E4PreparationEvidence
             }
             await File.WriteAllTextAsync(Path.Combine(output,"case-role-provision.json"),
                 JsonSerializer.Serialize(caseProofs,Json),ct);
+            await File.WriteAllTextAsync(Path.Combine(output,"signed-case-identity.json"),
+                JsonSerializer.Serialize(signedCases,Json),ct);
             Require(stages.Select(s => s.WebOrigin).Distinct().Count() == 1, "Preparation origin changed.");
             for (int i = 1; i < stages.Count; i++)
             {
-                Require(stages[i - 1].ApiPid != stages[i].ApiPid && stages[i - 1].VitePid != stages[i].VitePid,
-                    "Resume did not replace the host processes.");
+                Require(Math.Min(stages[i].ApiStartUtcTicks,stages[i].ViteStartUtcTicks)
+                    >= Math.Max(stages[i-1].ApiExitUtcTicks,stages[i-1].ViteExitUtcTicks),
+                    "Resume did not start after both prior instances exited.");
                 Require(stages[0].AfterDatabases.SequenceEqual(stages[i].BeforeDatabases)
                     && stages[0].AfterDatabases.SequenceEqual(stages[i].AfterDatabases), "Preparation database identity changed.");
             }
@@ -221,7 +234,7 @@ internal static class B01E4PreparationEvidence
                     workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     status = passed && removed ? "PREPARATION_VERIFIED" : "INCOMPLETE_OR_FAILED",
                     ownerLotWriteAdmission = "DISABLED", physicalOwnerTrial = "NOT_VERIFIED",
-                    stages, rejections, cutoffProof, caseProofs, removed
+                    stages, rejections, cutoffProof, caseProofs, signedCases, removed
                 }, Json));
             }
         }
@@ -303,11 +316,32 @@ internal static class B01E4PreparationEvidence
             return (int)response.StatusCode;
         }
 
+        async Task<JsonElement> CaseIdentity(App03DevHost host,string token,string tenant,Guid trip,string actor,string role)
+        {
+            using var request=new HttpRequestMessage(HttpMethod.Get,host.WebUrl+"/api/synthetic/app03/session");
+            request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",token);
+            using var response=await host.Client.SendAsync(request,ct);
+            Require(response.StatusCode==HttpStatusCode.OK,"Signed preparation identity denied.");
+            using var doc=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            var body=doc.RootElement.Clone();
+            var identity=body.GetProperty("trialCasePreparation");
+            Require(body.GetProperty("tenantId").GetString()==tenant && body.GetProperty("actorId").GetString()==actor
+                && body.GetProperty("sessionId").GetString()==run.Id && identity.GetProperty("tripId").GetGuid()==trip
+                && identity.GetProperty("roleCode").GetString()==role && identity.GetProperty("mode").GetString()==mode
+                && identity.GetProperty("admission").GetString()=="DISABLED"
+                && !body.GetProperty("sales").GetBoolean() && !body.GetProperty("warehouse").GetBoolean()
+                && !body.GetProperty("cashDiscrepancyWork").GetBoolean()
+                && !body.GetProperty("ownerBLotWarehouse").GetBoolean(),"Signed preparation identity scope differs.");
+            return body;
+        }
+
         async Task Phase(string phase, string operation, DateTime expectedClock)
         {
             var host = await Open(operation);
             using var api = Process.GetProcessById(host.ApiPid);
             using var vite = Process.GetProcessById(host.VitePid);
+            long apiStart=api.StartTime.ToUniversalTime().Ticks, viteStart=vite.StartTime.ToUniversalTime().Ticks;
+            Require(!api.HasExited && !vite.HasExited && api.Id!=vite.Id,"Preparation host instance missing.");
             var clock = await ReadClock();
             Require(clock == expectedClock, "Preparation phase clock differs.");
             var dbBefore = await Databases();
@@ -348,6 +382,62 @@ internal static class B01E4PreparationEvidence
                     Require(status == 404, "Preparation exposed a restricted route: " + route);
                 }
             }
+            var issue=host.TrialCaseCredential ?? throw new InvalidOperationException("Preparation role selector missing.");
+            var caseBefore=await DevF01Evidence.Capture(run,caseGuardTables);
+            if (phase=="resume-cutoff")
+            {
+                foreach (var proof in caseProofs)
+                {
+                    string tenant=proof.Tenant; Guid trip=proof.TripId;
+                    string peer=tenant=="tenant-a"?"tenant-b":"tenant-a";
+                    string makerChoice=$"case-maker {tenant} {trip:D}",checkerChoice=$"case-checker {tenant} {trip:D}";
+                    string maker=await issue(makerChoice)??throw new InvalidOperationException("Maker identity not issued.");
+                    string checker=await issue(checkerChoice)??throw new InvalidOperationException("Checker identity not issued.");
+                    caseTokens.Add(tenant,(maker,checker));
+                    var makerIdentity=await CaseIdentity(host,maker,tenant,trip,App03TrialCaseRoles.Maker(trip),"cashier_supervisor");
+                    var checkerIdentity=await CaseIdentity(host,checker,tenant,trip,App03TrialCaseRoles.Checker(trip),"case_checker");
+                    var makerGuards=new List<int>(); var checkerGuards=new List<int>();
+                    foreach (string path in caseGuardRoutes)
+                    {
+                        bool post=path.Contains("/app02d3/",StringComparison.Ordinal);
+                        makerGuards.Add(await Status(host,maker,path,post));
+                        checkerGuards.Add(await Status(host,checker,path,post));
+                    }
+                    Require(makerGuards.All(x=>x==401)&&checkerGuards.All(x=>x==401),"Preparation role accepted a business route.");
+                    bool peerDenied=await issue($"case-maker {peer} {trip:D}") is null;
+                    bool unknownDenied=await issue($"case-checker {tenant} {Guid.NewGuid():D}") is null;
+                    Require(peerDenied&&unknownDenied,"Selector issued out-of-scope credential.");
+                    // Scratch test only: prove existing signed checker loses access immediately.
+                    await using var db=new SqlConnection(run.Connection(tenant));
+                    Require(await db.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                        WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
+                        """,new {Tenant=tenant,Checker=App03TrialCaseRoles.Checker(trip)},cancellationToken:ct))==1,
+                        "Expected one live checker grant.");
+                    int revokedStatus=await Status(host,checker,"/api/synthetic/app03/session",false);
+                    bool revokedIssueDenied=await issue(checkerChoice) is null;
+                    Require(revokedStatus==403&&revokedIssueDenied,"Revoked identity still accepted.");
+                    signedCases.Add(new(tenant,trip,makerIdentity,checkerIdentity,makerGuards.ToArray(),checkerGuards.ToArray(),
+                        peerDenied,unknownDenied,revokedStatus,revokedIssueDenied,[],false));
+                }
+            }
+            if (phase=="next-day")
+            {
+                for(int i=0;i<signedCases.Count;i++)
+                {
+                    var proof=signedCases[i];
+                    var tokens=caseTokens[proof.Tenant];
+                    int[] statuses=[await Status(host,tokens.Maker,"/api/synthetic/app03/session",false),
+                        await Status(host,tokens.Checker,"/api/synthetic/app03/session",false)];
+                    bool oldDayDenied=await issue($"case-maker {proof.Tenant} {proof.TripId:D}") is null;
+                    Require(statuses.All(s=>s==401)&&oldDayDenied,"Old CASE identity accepted.");
+                    signedCases[i]=proof with {OldTokenStatuses=statuses,OldDayIssueDenied=oldDayDenied};
+                }
+            }
+            var caseAfter=await DevF01Evidence.Capture(run,caseGuardTables);
+            Require(caseBefore.SequenceEqual(caseAfter),"Signed preparation probes changed CASE or cash evidence.");
+            await File.WriteAllTextAsync(Path.Combine(output,phase+"-case-guard-sql.json"),
+                JsonSerializer.Serialize(new {before=caseBefore,after=caseAfter},Json),ct);
             var after = await DevF01Evidence.Capture(run, ProtectedTables);
             Require(businessBefore.SequenceEqual(after), "Containment probes changed protected business rows.");
             await Stop();
@@ -356,7 +446,8 @@ internal static class B01E4PreparationEvidence
             var businessAfterStop = await DevF01Evidence.Capture(run, ProtectedTables);
             Require(dbBefore.SequenceEqual(dbAfter) && after.SequenceEqual(businessAfterStop),
                 "Stop changed owned databases or protected business rows.");
-            var stage = new Stage(phase, clock, host.WebUrl, host.ApiPid, host.VitePid, dbBefore, dbAfter,
+            var stage = new Stage(phase, clock, host.WebUrl, host.ApiPid, host.VitePid,
+                apiStart,viteStart,api.ExitTime.ToUniversalTime().Ticks,vite.ExitTime.ToUniversalTime().Ticks,dbBefore, dbAfter,
                 businessBefore, after, denials.ToArray(), old.ToArray(), api.HasExited, vite.HasExited, noQualification);
             stages.Add(stage);
             await File.WriteAllTextAsync(Path.Combine(output, phase + "-sql.json"), JsonSerializer.Serialize(stage, Json), ct);

@@ -46,17 +46,25 @@ def verify(folder, source, head, run_id, attempt):
     need([s["phase"] for s in stages] == [p for p, _ in PHASES], "phase inventory")
     first = stages[0]
     need(re.fullmatch(r"http://127\.0\.0\.1:\d+", first["webOrigin"]), "non-loopback origin")
+    from verify_b01e3_w3b import verify_process_instances
+    try:
+        verify_process_instances(stages, stages)
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from exc
+    case_tables={"B01E3CashDiscrepancy","B01E3CashDiscrepancyAction","B01E3CashDiscrepancyRecount",
+                 "CashHandoverOffer","CashHandoverAcceptance","CashierCountEvidence"}
     for i, ((phase, clock), stage) in enumerate(zip(PHASES, stages)):
+        guard=read(folder/(phase+"-case-guard-sql.json"))
+        need(guard["before"]==guard["after"],"CASE guard SQL changed")
+        facts=index(guard["before"],lambda row:(row["tenant"],row["table"]),
+                    {(tenant,table) for tenant in TENANTS for table in case_tables})
+        need(all(type(r["rows"]) is int and r["rows"]>=0 and re.fullmatch(r"[0-9a-fA-F]{64}",r["sha256"])
+                 for r in facts.values()),"CASE guard SQL inventory")
         need(stage == read(folder / (phase + "-sql.json")), "raw stage differs")
         need(stage["clockUtc"] == clock and stage["webOrigin"] == first["webOrigin"]
              and stage["apiExited"] is True and stage["viteExited"] is True
              and stage["noQualificationCredentials"] is True, "lifecycle mismatch")
         need(stage["oldCredentialStatuses"] == ([401] * 4 if i else []), "old credentials")
-        for key in ("apiPid", "vitePid"):
-            need(type(stage[key]) is int and stage[key] > 0, "bad PID")
-            if i:
-                need(stage[key] != stages[i - 1][key], "host not replaced")
-        need(stage["apiPid"] != stage["vitePid"], "host PIDs overlap")
         need(stage["beforeDatabases"] == stage["afterDatabases"] == first["afterDatabases"],
              "database identity changed")
         dbs = index(stage["afterDatabases"], lambda row: row["tenantId"], TENANTS)
@@ -119,6 +127,23 @@ def verify(folder, source, head, run_id, attempt):
         need(proof["revokedRetryDenied"] is True and proof["revocationPersisted"] is True,
              "CASE revocation not preserved")
     need(len({p["tripId"] for p in proofs}) == 2, "same CASE trip across tenants")
+    signed=receipt["signedCases"]
+    need(signed==read(folder/"signed-case-identity.json"),"signed CASE proof differs")
+    for tenant,p in index(signed,lambda row:row["tenant"],TENANTS).items():
+        trip=by_tenant[tenant]["tripId"]
+        need(p["tripId"]==trip,"signed CASE trip provenance")
+        for label,role in (("maker","cashier_supervisor"),("checker","case_checker")):
+            body=p[label]
+            need(body["tenantId"]==tenant and body["sessionId"]==nonce
+                 and body["actorId"]=="trial-case-"+label+"-"+trip.replace("-","")
+                 and body["trialCasePreparation"]==dict(tripId=trip,roleCode=role,mode=mode,admission="DISABLED")
+                 and body["returnRole"] is None and all(body[k] is False for k in
+                    ("sales","warehouse","cashDiscrepancyWork","ownerBLotWarehouse","ownerBAddressBinding",
+                     "ownerBCashProposal","ownerBCashChecker"))
+                 and p[label+"Guards"]==[401]*4,"signed role or guard mismatch")
+        need(p["peerTripDenied"] is True and p["unknownTripDenied"] is True
+             and p["revokedStatus"]==403 and p["revokedIssueDenied"] is True
+             and p["oldTokenStatuses"]==[401,401] and p["oldDayIssueDenied"] is True,"signed denial inventory")
     return nonce
 
 
