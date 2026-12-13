@@ -25,6 +25,22 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
                  rightId=None, tripId=None, granted=None),
         ]
         hold = dict(rightId=g(9), lotId=g(10), code="EARLY", quantity=3)
+        negatives=[]
+        specs=[
+            ("zero","before-race","REJECTED","QUANTITY_INVALID"),
+            ("fractional","before-race","REJECTED","B01B_QUOTA_NOT_ELIGIBLE"),
+            ("excess-free","before-race","REJECTED","B01B_QUOTA_NOT_ELIGIBLE"),
+            ("unknown-sku","before-race","REJECTED","B01B_QUOTA_NOT_ELIGIBLE"),
+            ("old-day","before-race","REJECTED","APP03_B_TRIP_DAY_CLOSED"),
+            ("wrong-role","before-race","DENIED","AUTHORIZATION_DENIED"),
+            ("unassigned-trip","before-race","DENIED","AUTHORIZATION_DENIED"),
+            ("missing-opening","after-race","REJECTED","PHYSICAL_OPENING_REQUIRED"),
+            ("unconfirmed-opening","after-race","REJECTED","B01B_VEHICLE_CONFIRMATION_REQUIRED"),
+        ]
+        for i,(label,phase,status,reason) in enumerate(specs):
+            expected=gate.BEFORE if phase=="before-race" else gate.WINNER
+            negatives.append(dict(label=label,phase=phase,status=status,reason=reason,commandId=g(20+i),
+                                  observedTrip=g(3),sourceId=None,sourceCount=0,before=list(expected),after=list(expected)))
         self.receipt = dict(schema="B01E4_ORDINARY_QUOTA_COMPETITION_V1",
             scope="SERVICE_SQL_QUALIFICATION_ONLY", complete=True, sourceHeadSha="a"*40,
             workflowSha="b"*40, runId="1", attempt="2", tenant="tenant-a",
@@ -40,6 +56,7 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
                      aAfter=copy.deepcopy(hold), lookupSource=g(7), replaySource=g(7),
                      replayed=True, conflict="CONFLICT", beforeReplay="D"*64,
                      afterReplay="D"*64, peerBefore="E"*64, peerAfter="E"*64),
+                dict(stage="negatives",rows=negatives),
             ])
 
     def verify(self):
@@ -70,6 +87,10 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
             lambda x: x["observations"][6].update(replayed=False),
             lambda x: x["observations"][6].update(peerAfter="F"*64),
             lambda x: x["observations"][6].update(afterReplay="F"*64),
+            lambda x: x["observations"][7]["rows"].pop(),
+            lambda x: x["observations"][7]["rows"][0].update(sourceCount=1),
+            lambda x: x["observations"][7]["rows"][1].update(reason="WRONG"),
+            lambda x: x["observations"][7]["rows"][2]["after"].__setitem__(5,99),
         ]
         original=copy.deepcopy(self.receipt)
         for i, mutate in enumerate(mutations):

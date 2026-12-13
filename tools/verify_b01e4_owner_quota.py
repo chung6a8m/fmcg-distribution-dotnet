@@ -56,7 +56,7 @@ def verify(receipt, source, checkout, run, attempt):
     observations = receipt.get("observations")
     require(isinstance(observations, list) and all(isinstance(x, dict) for x in observations)
             and Counter(x.get("stage") for x in observations) ==
-            Counter({"before": 2, "after": 2, "outcomes": 1, "journal": 1, "preservation": 1}),
+            Counter({"before": 2, "after": 2, "outcomes": 1, "journal": 1, "negatives":1, "preservation": 1}),
             "exact stage inventory")
     get = lambda stage: next(x for x in observations if x["stage"] == stage)
     commands = get("outcomes").get("commands")
@@ -104,6 +104,36 @@ def verify(receipt, source, checkout, run, attempt):
         else:
             require(all(k in row and row[k] is None for k in ("sourceId", "rightId", "tripId", "granted")),
                     "rejected command created effects")
+    negatives=get("negatives").get("rows")
+    expected_negatives={
+        "zero":("before-race","REJECTED","QUANTITY_INVALID"),
+        "fractional":("before-race","REJECTED","B01B_QUOTA_NOT_ELIGIBLE"),
+        "excess-free":("before-race","REJECTED","B01B_QUOTA_NOT_ELIGIBLE"),
+        "unknown-sku":("before-race","REJECTED","B01B_QUOTA_NOT_ELIGIBLE"),
+        "old-day":("before-race","REJECTED","APP03_B_TRIP_DAY_CLOSED"),
+        "wrong-role":("before-race","DENIED","AUTHORIZATION_DENIED"),
+        "unassigned-trip":("before-race","DENIED","AUTHORIZATION_DENIED"),
+        "missing-opening":("after-race","REJECTED","PHYSICAL_OPENING_REQUIRED"),
+        "unconfirmed-opening":("after-race","REJECTED","B01B_VEHICLE_CONFIRMATION_REQUIRED"),
+    }
+    require(isinstance(negatives,list) and Counter(x.get("label") for x in negatives)==Counter(expected_negatives.keys()),
+            "negative inventory")
+    ids={guid(x.get("commandId")) for x in negatives}
+    require(len(ids)==len(negatives) and not ids.intersection({guid(x["commandId"]) for x in commands}),
+            "negative command identities")
+    for row in negatives:
+        phase,status,reason=expected_negatives[row["label"]]
+        require((row.get("phase"),row.get("status"),row.get("reason"))==(phase,status,reason)
+                and row.get("sourceId","missing") is None and number(row.get("sourceCount"),0),
+                "negative disposition/source")
+        expected=BEFORE if phase=="before-race" else WINNER
+        observed=commands[0]["tripId"] if phase=="before-race" else winner["tripId"]
+        require(row.get("observedTrip")==observed,"negative observed trip")
+        for key in ("before","after"):
+            values=row.get(key)
+            require(isinstance(values,list) and len(values)==len(expected)
+                    and all(a is None if e is None else number(a,e) for a,e in zip(values,expected)),
+                    "negative SQL literal oracle")
     preservation = get("preservation")
     guid(preservation.get("aSource"))
     a_before, a_after = preservation.get("aBefore"), preservation.get("aAfter")
@@ -136,7 +166,7 @@ def main():
     require(len({x.get("fixtureNonce") for x in receipts}) == 2, "reused nonce")
     cells = sum(verify(x, args.source, checkout, run, attempt) for x in receipts)
     require(cells == 160, "two-tenant literal matrix")
-    print("B01E.4: 2/2 ordinary service/SQL competition receipts, 160/160 cells. NOT trial admission.")
+    print("B01E.4: 2/2 ordinary service/SQL competition receipts, 160/160 race cells; 18 ordinary negative cases, 720 negative cells. NOT trial admission.")
 
 
 if __name__ == "__main__":

@@ -60,6 +60,56 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal("EARLY", aBefore.Code);
             Assert.Equal(3m, aBefore.Quantity);
             decimal?[] beforeExpected = [10,120000,null,null,10,3,7,3,0,0,0,0,0,0,0,0,0,0,0,0];
+            var negatives = new List<object>();
+            // Separate ordinary-service guards. Rejected commands may record their
+            // rejection journal, but no stock source/right or financial effect.
+            var (oldTrip,_) = await PrepareTrip(db,tenant,"E4-OLD",new DateTime(2026,11,22));
+            var (unassignedTrip,_) = await PrepareTrip(db,tenant,"E4-UNASSIGNED",new DateTime(2026,11,23),assign:false);
+            await NegativeQuota("zero",trip,sku,0,wh,"QUANTITY_INVALID");
+            await NegativeQuota("fractional",trip,sku,0.5m,wh,"B01B_QUOTA_NOT_ELIGIBLE");
+            await NegativeQuota("excess-free",trip,sku,8,wh,"B01B_QUOTA_NOT_ELIGIBLE");
+            await NegativeQuota("unknown-sku",trip,Guid.NewGuid(),1,wh,"B01B_QUOTA_NOT_ELIGIBLE");
+            await NegativeQuota("old-day",oldTrip,sku,1,wh,"APP03_B_TRIP_DAY_CLOSED");
+            await NegativeQuota("wrong-role",trip,sku,1,sales,"AUTHORIZATION_DENIED");
+            await NegativeQuota("unassigned-trip",unassignedTrip,sku,1,wh,"AUTHORIZATION_DENIED");
+
+            async Task NegativeQuota(string label,Guid target,Guid item,decimal quantity,ClaimsPrincipal principal,string reason)
+            {
+                var cmd=new B01OwnerQuotaInput(Guid.NewGuid(),target,warehouse,item,quantity);
+                await Negative(label,cmd.CommandId,()=>commands.GrantOwnerB01Quota(principal,cmd,ct),
+                    reason,trip,vehicle,beforeExpected,"before-race");
+            }
+            async Task Negative(string label,Guid id,Func<Task<BusinessCommandOutcome>> invoke,string reason,
+                Guid observedTrip,Guid observedVehicle,decimal?[] expected,string phase)
+            {
+                var before=await ReadOracle(cs,tenant,warehouse,sku,observedTrip,observedVehicle);
+                Assert.Equal(expected,before);
+                string status;
+                Guid? sourceId=null;
+                if(reason=="AUTHORIZATION_DENIED")
+                {
+                    await Assert.ThrowsAsync<UnauthorizedAccessException>(invoke);
+                    status="DENIED";
+                }
+                else
+                {
+                    var outcome=await invoke();
+                    Assert.Equal("REJECTED",outcome.Status);
+                    Assert.Equal(reason,outcome.ReasonCode);
+                    Assert.Null(outcome.SourceId);
+                    sourceId=outcome.SourceId;
+                    status=outcome.Status;
+                }
+                int sourceCount=await db.ExecuteScalarAsync<int>(new CommandDefinition("""
+                    SELECT COUNT(*) FROM dbo.BusinessSource s
+                    JOIN dbo.BusinessCommand c ON c.TenantId=s.TenantId AND c.Id=s.BusinessCommandId
+                    WHERE c.TenantId=@Tenant AND c.CommandId=@Command
+                    """,new {Tenant=tenant,Command=id.ToString("N")},cancellationToken:ct));
+                var after=await ReadOracle(cs,tenant,warehouse,sku,observedTrip,observedVehicle);
+                negatives.Add(new {label,phase,commandId=id,observedTrip,status,reason,sourceId,sourceCount,before,after});
+                Assert.Equal(0,sourceCount);
+                Assert.Equal(expected,after);
+            }
             var inputs = new B01OwnerQuotaInput[]
             {
                 new(Guid.NewGuid(), trip, warehouse, sku, 5),
@@ -122,6 +172,16 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Null(rejected.RightId);
             Assert.Null(rejected.TripId);
             Assert.Null(rejected.Granted);
+
+            Guid winningRight=applied.RightId!.Value;
+            decimal?[] winnerExpected=[10,120000,null,null,10,8,2,3,5,1,4,0,0,0,0,0,0,0,0,0];
+            var load=new C3LoadInput(Guid.NewGuid(),inputs[winner].TripId,[new(winningRight,1,1)]);
+            await Negative("missing-opening",load.CommandId,()=>commands.LoadB01B(wh,load,ct,owner:true),
+                "PHYSICAL_OPENING_REQUIRED",inputs[winner].TripId,vehicles[winner],winnerExpected,"after-race");
+            var open=new B01BOpenVehicleInput(Guid.NewGuid(),inputs[winner].TripId,winningRight,false);
+            await Negative("unconfirmed-opening",open.CommandId,()=>commands.OpenB01BVehicle(wh,open,ct,owner:true),
+                "B01B_VEHICLE_CONFIRMATION_REQUIRED",inputs[winner].TripId,vehicles[winner],winnerExpected,"after-race");
+            observations.Add(new {stage="negatives",rows=negatives});
 
             var aAfter=await ReadA();
             Assert.Equal(aBefore,aAfter);
