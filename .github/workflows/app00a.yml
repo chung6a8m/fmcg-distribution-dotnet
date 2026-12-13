@@ -1258,6 +1258,16 @@ jobs:
           python -B -m unittest discover -s tests/ci -p "test_b01e3_w3d*.py"
           python -B tools/verify_b01e3_w3d_slice.py
           python -B tools/verify_b01e3_w3d_positive.py
+      - name: B01E.4 preparation-only lifecycle on two owned tenant databases
+        shell: pwsh
+        run: ./scripts/Run-App03Dev.ps1 -Action VerifyB01E4Preparation
+      - name: Fail closed on B01E.4 preparation lifecycle raw evidence
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests/ci -p test_b01e4_preparation.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/verify_b01e4_preparation.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@v7
