@@ -26,7 +26,22 @@ class PreparationGateTests(unittest.TestCase):
                  for t in gate.TENANTS for table in sorted(gate.TABLES)]
         denials = [dict(tenant=t, route=route, status=404)
                    for t in gate.TENANTS for route in sorted(gate.ROUTES)]
+        proofs = []
+        for i, tenant in enumerate(gate.TENANTS):
+            trip = f"00000000-0000-0000-0000-{i+1:012x}"
+            maker, checker = ("trial-case-" + role + "-" + trip.replace("-", "") for role in ("maker","checker"))
+            before = [dict(tenant=t, table=table, rows=0, sha256="D"*64)
+                      for t in gate.TENANTS for table in ("App02ActorRoleGrant","App05TripOperator")]
+            after = [dict(row, rows=2, sha256="E"*64) if row["tenant"] == tenant else dict(row)
+                     for row in before]
+            proofs.append(dict(tenant=tenant, tripId=trip,
+                grants=[dict(actorId=actor, roleCode=role, isActive=True, changedBy="b01e4-dev-case-provision")
+                        for actor,role in ((maker,"cashier_supervisor"),(checker,"case_checker"))],
+                scopes=[dict(actorId=actor,tripId=trip,isActive=True) for actor in (maker,checker)],
+                before=before,after=after,afterReplay=copy.deepcopy(after),
+                revokedRetryDenied=True,revocationPersisted=True))
         self.receipt = dict(schema="B01E4_PREPARATION_LIFECYCLE_V1", mode="CashOnlyB",
+            caseProofs=proofs,
             runId=self.folder.name, source=self.source, sourceHeadSha=self.head,
             workflowRunId="1", workflowAttempt="2", status="PREPARATION_VERIFIED",
             ownerLotWriteAdmission="DISABLED", physicalOwnerTrial="NOT_VERIFIED",
@@ -46,6 +61,7 @@ class PreparationGateTests(unittest.TestCase):
         def write(path, value):
             path.write_text(json.dumps(value), encoding="utf-8")
         write(self.folder / "preparation-review.json", self.receipt)
+        write(self.folder / "case-role-provision.json", self.receipt["caseProofs"])
         for stage in self.receipt["stages"]:
             write(self.folder / (stage["phase"] + "-sql.json"), stage)
             write(self.folder / (stage["phase"] + "-denials.json"), stage["denials"])
@@ -72,6 +88,11 @@ class PreparationGateTests(unittest.TestCase):
             lambda r: r["stages"][0]["afterBusiness"][0].update(rows=1),
             lambda r: r["cutoffProof"].update(retry=gate.PHASES[0][1]),
             lambda r: r["cutoffProof"]["afterBusiness"][0].update(rows=1),
+            lambda r: r["caseProofs"].pop(),
+            lambda r: r["caseProofs"][0]["grants"][0].update(roleCode="case_checker"),
+            lambda r: r["caseProofs"][0]["scopes"][0].update(isActive=False),
+            lambda r: r["caseProofs"][0]["afterReplay"][0].update(rows=9),
+            lambda r: r["caseProofs"][0].update(revocationPersisted=False),
         ]
         original = copy.deepcopy(self.receipt)
         for i, mutate in enumerate(mutations):

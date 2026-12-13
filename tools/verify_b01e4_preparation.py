@@ -23,7 +23,9 @@ REJECTIONS = {"live-cutoff", "wrong-source", "wrong-day", "qualification-resume"
               "wrong-mode-tenant-a", "wrong-mode-tenant-b",
               "absent-mode-tenant-a", "absent-mode-tenant-b",
               "invalid-case-tenant", "empty-case-trip", "unknown-case-trip",
-              "wrong-source-case-provision", "live-case-provision"}
+              "wrong-source-case-provision", "live-case-provision", "peer-case-trip",
+              "revoked-case-tenant-a", "revoked-case-tenant-b",
+              "old-day-case-tenant-a", "old-day-case-tenant-b"}
 
 
 def verify(folder, source, head, run_id, attempt):
@@ -82,6 +84,41 @@ def verify(folder, source, head, run_id, attempt):
          "bounded cutoff or same-day retry mismatch")
     need(cutoff["beforeBusiness"] == cutoff["afterBusiness"] == first["afterBusiness"],
          "cutoff changed protected rows")
+    proofs = receipt["caseProofs"]
+    need(proofs == read(folder / "case-role-provision.json"), "raw CASE proof mismatch")
+    by_tenant = index(proofs, lambda p: p["tenant"], TENANTS)
+    role_tables = {"App02ActorRoleGrant", "App05TripOperator"}
+    for tenant, proof in by_tenant.items():
+        trip = proof["tripId"]
+        need(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", trip)
+             and trip.replace("-", "") != "0"*32, "invalid CASE trip")
+        maker = "trial-case-maker-" + trip.replace("-", "")
+        checker = "trial-case-checker-" + trip.replace("-", "")
+        grants = index(proof["grants"], lambda row: row["actorId"], {maker, checker})
+        for actor, role in ((maker, "cashier_supervisor"), (checker, "case_checker")):
+            need(grants[actor] == dict(actorId=actor, roleCode=role, isActive=True,
+                                      changedBy="b01e4-dev-case-provision"), "CASE grant mismatch")
+        scopes = index(proof["scopes"], lambda row: row["actorId"], {maker, checker})
+        need(all(row == dict(actorId=actor, tripId=trip, isActive=True)
+                 for actor, row in scopes.items()), "CASE scope mismatch")
+        need(proof["after"] == proof["afterReplay"], "provision replay changed rows")
+        before = index(proof["before"], lambda row: (row["tenant"], row["table"]),
+                       {(t, table) for t in TENANTS for table in role_tables})
+        after = index(proof["after"], lambda row: (row["tenant"], row["table"]),
+                      {(t, table) for t in TENANTS for table in role_tables})
+        for key, old in before.items():
+            new = after[key]
+            need(all(type(r["rows"]) is int and r["rows"] >= 0
+                     and re.fullmatch(r"[0-9A-Fa-f]{64}", r["sha256"]) for r in (old,new)),
+                 "invalid CASE table digest")
+            if key[0] != tenant:
+                need(old == new, "CASE peer role effect")
+            else:
+                need(new["rows"] == old["rows"] + 2 and new["sha256"] != old["sha256"],
+                     "CASE role row delta mismatch")
+        need(proof["revokedRetryDenied"] is True and proof["revocationPersisted"] is True,
+             "CASE revocation not preserved")
+    need(len({p["tripId"] for p in proofs}) == 2, "same CASE trip across tenants")
     return nonce
 
 

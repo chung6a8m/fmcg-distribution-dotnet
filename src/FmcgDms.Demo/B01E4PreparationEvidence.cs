@@ -36,6 +36,11 @@ internal static class B01E4PreparationEvidence
     private sealed record CutoffProof(DateTime Before, DateTime After, DateTime Retry,
         DevF01Evidence.TableState[] BeforeBusiness, DevF01Evidence.TableState[] AfterBusiness);
     private sealed record Denial(string Tenant, string Route, int Status);
+    private sealed record CaseGrant(string ActorId, string RoleCode, bool IsActive, string ChangedBy);
+    private sealed record CaseScope(string ActorId, Guid TripId, bool IsActive);
+    private sealed record CaseProvisionProof(string Tenant, Guid TripId, CaseGrant[] Grants, CaseScope[] Scopes,
+        DevF01Evidence.TableState[] Before, DevF01Evidence.TableState[] After,
+        DevF01Evidence.TableState[] AfterReplay, bool RevokedRetryDenied, bool RevocationPersisted);
     private sealed record Stage(string Phase, DateTime ClockUtc, string WebOrigin, int ApiPid, int VitePid,
         DatabaseIdentity[] BeforeDatabases, DatabaseIdentity[] AfterDatabases,
         DevF01Evidence.TableState[] BeforeBusiness, DevF01Evidence.TableState[] AfterBusiness,
@@ -67,11 +72,26 @@ internal static class B01E4PreparationEvidence
         var cutoff = morning.AddHours(1);
         bool passed = false, removed = false;
         CutoffProof? cutoffProof = null;
+        var caseProofs = new List<CaseProvisionProof>();
+        var roleTables = new[] { "App02ActorRoleGrant", "App05TripOperator" };
 
         try
         {
             await Phase("start", "Start", morning);
             var beforeCutoff = await DevF01Evidence.Capture(run, ProtectedTables);
+            // Discover the current seeded trip only in each already-owned database.
+            var trips = new Dictionary<string, Guid>();
+            foreach (string tenant in DemoRun.Tenants)
+            {
+                await run.Verify(tenant, app03Session: true);
+                await using var db = new SqlConnection(run.Connection(tenant));
+                trips[tenant] = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                    SELECT Id FROM dbo.Trip WHERE TenantId=@Tenant AND BusinessDate=@Day AND Code=@Code
+                    """, new { Tenant=tenant, Day=morning.Date, Code="DEV-" + firstDay.ToString("yyyyMMdd") + "-B" }, cancellationToken:ct));
+            }
+            var rolesBeforeDenials = await DevF01Evidence.Capture(run, roleTables);
+            await Reject("peer-case-trip", "current nonclosed preparation trip",
+                () => App03DevSession.ProvisionTrialCaseRoles(source, run.Id, "tenant-a", trips["tenant-b"]));
             await Reject("wrong-source", "exact clean creating source",
                 () => App03DevSession.Run("AdvanceTrialCutoff", root, new string(source[0] == '0' ? '1' : '0', 40), run.Id, businessDate: firstDay));
             await Reject("invalid-case-tenant", "valid preparation tenant and trip",
@@ -95,6 +115,48 @@ internal static class B01E4PreparationEvidence
             await Reject("qualification-resume", "qualification-only authority",
                 () => App03DevSession.Run("Resume", root, source, run.Id, _ => Task.CompletedTask,
                     successor: true, ownerB01WarehouseQualification: true));
+            var rolesAfterDenials = await DevF01Evidence.Capture(run, roleTables);
+            Require(rolesBeforeDenials.SequenceEqual(rolesAfterDenials), "Denied provisioning changed roles or scopes.");
+            foreach (string tenant in DemoRun.Tenants)
+            {
+                Guid trip = trips[tenant];
+                string maker = App03TrialCaseRoles.Maker(trip), checker = App03TrialCaseRoles.Checker(trip);
+                var before = await DevF01Evidence.Capture(run, roleTables);
+                await App03DevSessionEvidence.RunScript(script, run.Id, ct, "ProvisionTrialCaseRoles",
+                    "-CaseTenant", tenant, "-CaseTrip", trip.ToString("D"));
+                var after = await DevF01Evidence.Capture(run, roleTables);
+                Require(before.Where(r=>r.Tenant!=tenant).SequenceEqual(after.Where(r=>r.Tenant!=tenant)),
+                    "CASE provisioning changed peer role rows.");
+                await using var db = new SqlConnection(run.Connection(tenant));
+                var args = new { Tenant=tenant, Maker=maker, Checker=checker };
+                var grants = (await db.QueryAsync<CaseGrant>(new CommandDefinition("""
+                    SELECT ActorId,RoleCode,IsActive,ChangedBy FROM dbo.App02ActorRoleGrant
+                    WHERE TenantId=@Tenant AND ActorId IN (@Maker,@Checker) ORDER BY ActorId,RoleCode
+                    """, args, cancellationToken:ct))).ToArray();
+                var scopes = (await db.QueryAsync<CaseScope>(new CommandDefinition("""
+                    SELECT ActorId,TripId,IsActive FROM dbo.App05TripOperator
+                    WHERE TenantId=@Tenant AND ActorId IN (@Maker,@Checker) ORDER BY ActorId,TripId
+                    """, args, cancellationToken:ct))).ToArray();
+                Require(grants.Length==2 && grants.Any(g=>g==new CaseGrant(maker,"cashier_supervisor",true,App03TrialCaseRoles.Provisioner))
+                    && grants.Any(g=>g==new CaseGrant(checker,"case_checker",true,App03TrialCaseRoles.Provisioner))
+                    && scopes.Length==2 && scopes.Contains(new CaseScope(maker,trip,true))
+                    && scopes.Contains(new CaseScope(checker,trip,true)), "Unexpected CASE grant or trip scope.");
+                await App03DevSessionEvidence.RunScript(script, run.Id, ct, "ProvisionTrialCaseRoles",
+                    "-CaseTenant", tenant, "-CaseTrip", trip.ToString("D"));
+                var replay = await DevF01Evidence.Capture(run, roleTables);
+                Require(after.SequenceEqual(replay), "CASE provisioning replay changed grant rows.");
+                // Scratch-only revocation fixture; the product action must not repair it.
+                Require(await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.App02ActorRoleGrant SET IsActive=0
+                    WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
+                    """, args, cancellationToken:ct)) == 1, "Expected exactly one checker grant to revoke.");
+                var revoked = await DevF01Evidence.Capture(run, roleTables);
+                await Reject("revoked-case-" + tenant, "no automatic repair",
+                    () => App03DevSession.ProvisionTrialCaseRoles(source, run.Id, tenant, trip));
+                var afterRevoked = await DevF01Evidence.Capture(run, roleTables);
+                Require(revoked.SequenceEqual(afterRevoked), "Denied provisioning restored or changed a revoked grant.");
+                caseProofs.Add(new(tenant,trip,grants,scopes,before,after,replay,true,false));
+            }
             var beforeClock = await ReadClock();
             Require(beforeClock == morning, "Denied operation changed clock.");
             await App03DevSessionEvidence.RunScript(script, run.Id, ct, "AdvanceTrialCutoff", "-BusinessDate", firstDay.ToString("yyyy-MM-dd"));
@@ -112,6 +174,23 @@ internal static class B01E4PreparationEvidence
                 "Same-day Resume changed protected business rows.");
             await App03DevSessionEvidence.RunScript(script, run.Id, ct, "NextDay", "-BusinessDate", firstDay.AddDays(1).ToString("yyyy-MM-dd"));
             await Phase("next-day", "Resume", App03DayBootstrap.Clock(firstDay.AddDays(1)));
+            for (int i = 0; i < caseProofs.Count; i++)
+            {
+                var proof = caseProofs[i];
+                var beforeOld = await DevF01Evidence.Capture(run, roleTables);
+                await Reject("old-day-case-" + proof.Tenant, "current nonclosed preparation trip",
+                    () => App03DevSession.ProvisionTrialCaseRoles(source, run.Id, proof.Tenant, proof.TripId));
+                var afterOld = await DevF01Evidence.Capture(run, roleTables);
+                Require(beforeOld.SequenceEqual(afterOld), "Old-day provisioning changed role rows.");
+                await using var db = new SqlConnection(run.Connection(proof.Tenant));
+                var active = await db.QuerySingleAsync<bool>(new CommandDefinition("""
+                    SELECT IsActive FROM dbo.App02ActorRoleGrant WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
+                    """, new { proof.Tenant, Checker=App03TrialCaseRoles.Checker(proof.TripId) }, cancellationToken:ct));
+                Require(!active, "Resume or NextDay reactivated checker.");
+                caseProofs[i] = proof with { RevocationPersisted = true };
+            }
+            await File.WriteAllTextAsync(Path.Combine(output,"case-role-provision.json"),
+                JsonSerializer.Serialize(caseProofs,Json),ct);
             Require(stages.Select(s => s.WebOrigin).Distinct().Count() == 1, "Preparation origin changed.");
             for (int i = 1; i < stages.Count; i++)
             {
@@ -142,7 +221,7 @@ internal static class B01E4PreparationEvidence
                     workflowAttempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     status = passed && removed ? "PREPARATION_VERIFIED" : "INCOMPLETE_OR_FAILED",
                     ownerLotWriteAdmission = "DISABLED", physicalOwnerTrial = "NOT_VERIFIED",
-                    stages, rejections, cutoffProof, removed
+                    stages, rejections, cutoffProof, caseProofs, removed
                 }, Json));
             }
         }
