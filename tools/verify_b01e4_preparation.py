@@ -21,7 +21,9 @@ ROUTES = {
 }
 REJECTIONS = {"live-cutoff", "wrong-source", "wrong-day", "qualification-resume",
               "wrong-mode-tenant-a", "wrong-mode-tenant-b",
-              "absent-mode-tenant-a", "absent-mode-tenant-b"}
+              "absent-mode-tenant-a", "absent-mode-tenant-b",
+              "invalid-case-tenant", "empty-case-trip", "unknown-case-trip",
+              "wrong-source-case-provision", "live-case-provision"}
 
 
 def verify(folder, source, head, run_id, attempt):

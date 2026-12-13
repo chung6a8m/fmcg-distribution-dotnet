@@ -74,6 +74,14 @@ internal static class B01E4PreparationEvidence
             var beforeCutoff = await DevF01Evidence.Capture(run, ProtectedTables);
             await Reject("wrong-source", "exact clean creating source",
                 () => App03DevSession.Run("AdvanceTrialCutoff", root, new string(source[0] == '0' ? '1' : '0', 40), run.Id, businessDate: firstDay));
+            await Reject("invalid-case-tenant", "valid preparation tenant and trip",
+                () => App03DevSession.ProvisionTrialCaseRoles(source, run.Id, "invalid", Guid.NewGuid()));
+            await Reject("empty-case-trip", "valid preparation tenant and trip",
+                () => App03DevSession.ProvisionTrialCaseRoles(source, run.Id, "tenant-a", Guid.Empty));
+            await Reject("unknown-case-trip", "current nonclosed preparation trip",
+                () => App03DevSession.ProvisionTrialCaseRoles(source, run.Id, "tenant-a", Guid.NewGuid()));
+            await Reject("wrong-source-case-provision", "exact clean creating source",
+                () => App03DevSession.ProvisionTrialCaseRoles(new string(source[0] == '0' ? '1' : '0', 40), run.Id, "tenant-a", Guid.NewGuid()));
             await Reject("wrong-day", "current bootstrap business date",
                 () => App03DevSession.Run("AdvanceTrialCutoff", root, source, run.Id, businessDate: firstDay.AddDays(1)));
             foreach (string tenant in DemoRun.Tenants)
@@ -226,8 +234,12 @@ internal static class B01E4PreparationEvidence
             var dbBefore = await Databases();
             var businessBefore = await DevF01Evidence.Capture(run, ProtectedTables);
             if (phase == "start")
+            {
                 await Reject("live-cutoff", "in use", () => App03DevSession.Run(
                     "AdvanceTrialCutoff", root, source, run.Id, businessDate: firstDay));
+                await Reject("live-case-provision", "in use", () => App03DevSession.ProvisionTrialCaseRoles(
+                    source, run.Id, "tenant-a", Guid.NewGuid()));
+            }
             var old = new List<int>();
             foreach (string token in oldTokens)
             {

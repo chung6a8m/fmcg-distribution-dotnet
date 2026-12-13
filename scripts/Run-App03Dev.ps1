@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated', 'CheckOwnerTrial', 'VerifyB01E4Preparation', 'AdvanceTrialCutoff')]
+    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated', 'CheckOwnerTrial', 'VerifyB01E4Preparation', 'AdvanceTrialCutoff', 'ProvisionTrialCaseRoles')]
     [string] $Action = 'Start',
     [ValidatePattern('^[a-f0-9]{32}$')]
     [string] $RunId,
@@ -9,13 +9,16 @@ param(
     [switch] $TripClosure,
     [switch] $ASuccessor,
     [ValidateSet('CashOnlyB','MixedAB')]
-    [string] $OwnerTrialPreparation
+    [string] $OwnerTrialPreparation,
+    [ValidateSet('tenant-a','tenant-b')]
+    [string] $CaseTenant,
+    [guid] $CaseTrip
 )
 
 $ErrorActionPreference = 'Stop'
-$requiresRunId = $Action -in 'Stop', 'Resume', 'Remove', 'NextDay', 'AdvanceTrialCutoff'
+$requiresRunId = $Action -in 'Stop', 'Resume', 'Remove', 'NextDay', 'AdvanceTrialCutoff', 'ProvisionTrialCaseRoles'
 if ($requiresRunId -ne [bool] $RunId) {
-    throw 'Supply -RunId for Stop, Resume, Remove, NextDay or AdvanceTrialCutoff only.'
+    throw 'Supply -RunId for Stop, Resume, Remove, NextDay, AdvanceTrialCutoff or ProvisionTrialCaseRoles only.'
 }
 if (($Action -in 'NextDay','AdvanceTrialCutoff') -ne [bool] $BusinessDate) {
     throw 'Supply -BusinessDate (yyyy-MM-dd) for NextDay or AdvanceTrialCutoff only.'
@@ -28,6 +31,13 @@ if (($CloseReadiness -or $TripClosure -or $ASuccessor) -and $Action -notin 'Star
 }
 if ($OwnerTrialPreparation -and ($Action -ne 'Start' -or $CloseReadiness -or $TripClosure -or $ASuccessor)) {
     throw 'OwnerTrialPreparation requires a fresh Start without other profile switches.'
+}
+if ($Action -eq 'ProvisionTrialCaseRoles') {
+    if (!$CaseTenant -or !$PSBoundParameters.ContainsKey('CaseTrip') -or $CaseTrip -eq [guid]::Empty) {
+        throw 'ProvisionTrialCaseRoles requires explicit -CaseTenant and -CaseTrip.'
+    }
+} elseif ($PSBoundParameters.ContainsKey('CaseTenant') -or $PSBoundParameters.ContainsKey('CaseTrip')) {
+    throw 'CaseTenant and CaseTrip are only supported for ProvisionTrialCaseRoles.'
 }
 # Read-only admission assessment. Never start LocalDB, build or create a session here.
 # A successful W3D evidence run is not an Owner trial authorization.
@@ -117,7 +127,7 @@ try {
     $changes = git status --porcelain --untracked-files=all
     if ($LASTEXITCODE -ne 0) { throw 'Cannot check source state.' }
     if ($changes) {
-        if ($OwnerTrialPreparation -or $Action -eq 'AdvanceTrialCutoff') { throw 'Trial preparation requires a clean source.' }
+        if ($OwnerTrialPreparation -or $Action -in 'AdvanceTrialCutoff','ProvisionTrialCaseRoles') { throw 'Trial preparation requires a clean source.' }
         $source += '+working-tree'
     }
     if ($Action -in 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose') {
@@ -143,6 +153,10 @@ try {
     $sessionArgs = @('App03Session', $actionName, $repo, $source, $id)
     if ($Action -eq 'NextDay') { $sessionArgs[1] = 'NextDay'; $sessionArgs += $BusinessDate }
     if ($Action -eq 'AdvanceTrialCutoff') { $sessionArgs[1] = 'AdvanceTrialCutoff'; $sessionArgs += $BusinessDate }
+    if ($Action -eq 'ProvisionTrialCaseRoles') {
+        $sessionArgs[1] = 'ProvisionTrialCaseRoles'
+        $sessionArgs += @($CaseTenant.ToLowerInvariant(), $CaseTrip.ToString('D'))
+    }
     if ($Action -eq 'VerifyWorkspace') { $sessionArgs[1] = 'VerifyWorkspace' }
     if ($Action -eq 'VerifyHandoff') { $sessionArgs[1] = 'VerifyHandoff' }
     if ($Action -eq 'VerifyField') { $sessionArgs[1] = 'VerifyField' }

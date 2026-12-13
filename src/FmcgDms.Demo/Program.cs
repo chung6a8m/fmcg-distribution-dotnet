@@ -38,6 +38,13 @@ if (args is ["App03Session", "Start", var preparationRoot, var preparationSource
         ownerTrialPreparation: preparationMode);
     return;
 }
+if (args is ["App03Session", "ProvisionTrialCaseRoles", var caseRoot, var caseSource, var caseRunId, var caseTenant, var caseTrip])
+{
+    if (!Guid.TryParseExact(caseTrip, "D", out var tripId) || tripId == Guid.Empty)
+        throw new ArgumentException("Select a valid preparation trip.");
+    await App03DevSession.ProvisionTrialCaseRoles(caseSource, caseRunId, caseTenant, tripId);
+    return;
+}
 if (args is ["App03Session", "AdvanceTrialCutoff", var cutoffRoot, var cutoffSource, var cutoffId, var cutoffDay])
 {
     var target = DateOnly.ParseExact(cutoffDay, "yyyy-MM-dd", CultureInfo.InvariantCulture);
