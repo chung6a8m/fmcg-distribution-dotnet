@@ -141,7 +141,8 @@ try {
     $id = if ($RunId) { $RunId } else { '-' }
     $actionName = [char]::ToUpperInvariant($Action[0]) + $Action.Substring(1).ToLowerInvariant()
     $sessionArgs = @('App03Session', $actionName, $repo, $source, $id)
-    if ($Action -in 'NextDay','AdvanceTrialCutoff') { $sessionArgs[1] = $Action; $sessionArgs += $BusinessDate }
+    if ($Action -eq 'NextDay') { $sessionArgs[1] = 'NextDay'; $sessionArgs += $BusinessDate }
+    if ($Action -eq 'AdvanceTrialCutoff') { $sessionArgs[1] = 'AdvanceTrialCutoff'; $sessionArgs += $BusinessDate }
     if ($Action -eq 'VerifyWorkspace') { $sessionArgs[1] = 'VerifyWorkspace' }
     if ($Action -eq 'VerifyHandoff') { $sessionArgs[1] = 'VerifyHandoff' }
     if ($Action -eq 'VerifyField') { $sessionArgs[1] = 'VerifyField' }
