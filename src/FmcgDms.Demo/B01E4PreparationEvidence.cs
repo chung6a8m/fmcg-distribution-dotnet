@@ -193,7 +193,7 @@ internal static class B01E4PreparationEvidence
             {
                 ready.SetResult(host);
                 return Task.CompletedTask;
-            }, successor: true, ownerTrialPreparation: operation == "Start" ? mode : null);
+            }, successor: operation == "Start", ownerTrialPreparation: operation == "Start" ? mode : null);
             if (await Task.WhenAny(ready.Task, hostTask).WaitAsync(ct) == hostTask) await hostTask;
             return await ready.Task.WaitAsync(ct);
         }
