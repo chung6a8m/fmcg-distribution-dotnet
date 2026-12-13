@@ -1,5 +1,7 @@
 # APP-00A — Phân loại PR tài liệu
 
+> **Current Owner amendment (30/11/2026) — DOC-CI-02D bounded governance routing.** Owner approved prioritizing the adjusted 02D before returning to product development, not another REL-75 investigation. See [02D.1 candidate policy and audit](doc-ci-02d1-governance-policy.md). The original 02A/B/C design and receipts remain historical; #173 merged. 02D is split into **02D.1** (consumer audit and dormant three-mode candidate), **02D.2** (shared PR/main classifier, receipt and aggregate routing), **02D.3** (independent bounded hosted acceptance/closeout). The amended target permits audited `docs-only` and `docs-governance` on PR and main; runtime/unknown/executable-input and policy changes still Full. Original Full coverage, security/business gates, independent review and evidence scope remain. The original blanket Full-on-main and authority-document Full rules below describe v2 until 02D.2 is separately reviewed, verified and merged. 02D.1 does not activate a reduced route. No auto-merge of #212 or continuation of REL-75. If blocked, park the affected CI PR and return to independent DEV rather than expand the investigation.
+
 Ngày yêu cầu: **25/11/2026**, mục 6 của chuỗi cải tiến CI, trên main
 `bcdc5f54dc51e7201ce265fcb900b582ebdc8500` sau PR #148. Phạm vi:
 **SYNTHETIC_NONPRODUCTION / CI**. Biên nhận thực thi của candidate cuối nằm
