@@ -1,0 +1,143 @@
+"""B01E.4: verify separate two-tenant ordinary service/SQL quota competition.
+Never a product trial admission receipt. Fixed independent literal oracles.
+"""
+import argparse
+from collections import Counter
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import re
+import uuid
+
+TENANTS = ("tenant-a", "tenant-b")
+COLUMNS = [
+    "mainQ", "mainV", "vehicleQ", "vehicleV", "poolQ", "allocated", "free",
+    "aRemainingAllTrips", "bGrantedTrip", "bHoldEarly", "bHoldLate",
+    "bLoadEarly", "bLoadLate", "bReturnEarly", "bReturnLate", "released",
+    "neverLoaded", "saleRows", "arRows", "financialEffects",
+]
+BEFORE = [10, 120000, None, None, 10, 3, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+WINNER = [10, 120000, None, None, 10, 8, 2, 3, 5, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+LOSER = [10, 120000, None, None, 10, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def guid(value):
+    require(isinstance(value, str), "missing GUID")
+    parsed = uuid.UUID(value)
+    require(parsed.int != 0 and value == str(parsed), "noncanonical GUID")
+    return parsed
+
+
+def number(value, expected):
+    return (type(value) in (int, Decimal) and value == expected)
+
+
+def digest_equal(a, b):
+    return isinstance(a, str) and re.fullmatch("[A-F0-9]{64}", a) and a == b
+
+
+def verify(receipt, source, checkout, run, attempt):
+    require(receipt.get("schema") == "B01E4_ORDINARY_QUOTA_COMPETITION_V1"
+            and receipt.get("scope") == "SERVICE_SQL_QUALIFICATION_ONLY", "schema/scope")
+    require(receipt.get("complete") is True, "incomplete")
+    require(receipt.get("sourceHeadSha") == source and receipt.get("workflowSha") == checkout
+            and receipt.get("runId") == run and receipt.get("attempt") == attempt,
+            "source/run/attempt")
+    require(receipt.get("tenant") in TENANTS, "tenant")
+    nonce = receipt.get("fixtureNonce")
+    require(isinstance(nonce, str) and re.fullmatch("[a-f0-9]{32}", nonce), "nonce")
+    require(receipt.get("columns") == COLUMNS, "literal column inventory")
+    observations = receipt.get("observations")
+    require(isinstance(observations, list) and all(isinstance(x, dict) for x in observations)
+            and Counter(x.get("stage") for x in observations) ==
+            Counter({"before": 2, "after": 2, "outcomes": 1, "journal": 1, "preservation": 1}),
+            "exact stage inventory")
+    get = lambda stage: next(x for x in observations if x["stage"] == stage)
+    commands = get("outcomes").get("commands")
+    require(isinstance(commands, list) and len(commands) == 2
+            and Counter(x.get("status") for x in commands) == Counter(("APPLIED", "REJECTED")),
+            "one winner and one loser")
+    require(len({guid(x.get("commandId")) for x in commands}) == 2
+            and len({guid(x.get("tripId")) for x in commands}) == 2
+            and len({guid(x.get("warehouseId")) for x in commands}) == 1
+            and len({guid(x.get("skuId")) for x in commands}) == 1
+            and all(number(x.get("quantity"), 5) for x in commands),
+            "distinct commands/trips, shared warehouse/SKU and fixed quantities")
+    winner = next(x for x in commands if x["status"] == "APPLIED")
+    loser = next(x for x in commands if x["status"] == "REJECTED")
+    source_id = winner.get("sourceId")
+    guid(source_id)
+    require(winner.get("outcomeCode") == "B_QUOTA_GRANTED"
+            and loser.get("reasonCode") == "B01B_QUOTA_NOT_ELIGIBLE"
+            and "sourceId" in loser and loser["sourceId"] is None, "exact quota dispositions")
+    cells = 0
+    for stage in ("before", "after"):
+        rows = [x for x in observations if x["stage"] == stage]
+        require(all(type(x.get("index")) is int for x in rows)
+                and {x["index"] for x in rows} == {0, 1}, "distinct observation indexes")
+        for row in rows:
+            command = commands[row["index"]]
+            require(row.get("tripId") == command["tripId"], "observation trip")
+            expected = BEFORE if stage == "before" else WINNER if command is winner else LOSER
+            actual = row.get("actual")
+            require(isinstance(actual, list) and len(actual) == len(expected)
+                    and all(a is None if e is None else number(a, e) for a, e in zip(actual, expected)),
+                    "literal physical stock, pool, A/B hold, FEFO and zero financial effects")
+            cells += len(expected)
+    journal = get("journal").get("rows")
+    require(isinstance(journal, list) and len(journal) == 2
+            and {x.get("commandId") for x in journal} ==
+            {guid(x["commandId"]).hex for x in commands}, "original journal identities")
+    for command in commands:
+        row = next(x for x in journal if x["commandId"] == guid(command["commandId"]).hex)
+        require(row.get("status") == command["status"], "journal outcome")
+        if command is winner:
+            require(row.get("sourceId") == source_id and row.get("tripId") == winner["tripId"]
+                    and number(row.get("granted"), 5), "one exact source/right")
+            guid(row.get("rightId"))
+        else:
+            require(all(k in row and row[k] is None for k in ("sourceId", "rightId", "tripId", "granted")),
+                    "rejected command created effects")
+    preservation = get("preservation")
+    guid(preservation.get("aSource"))
+    a_before, a_after = preservation.get("aBefore"), preservation.get("aAfter")
+    require(isinstance(a_before, dict) and a_before == a_after
+            and a_before.get("code") == "EARLY" and number(a_before.get("quantity"), 3),
+            "A hold changed")
+    guid(a_before.get("rightId"))
+    guid(a_before.get("lotId"))
+    require(preservation.get("lookupSource") == preservation.get("replaySource") == source_id
+            and preservation.get("replayed") is True and preservation.get("conflict") == "CONFLICT",
+            "lookup/replay/conflict")
+    require(digest_equal(preservation.get("beforeReplay"), preservation.get("afterReplay"))
+            and digest_equal(preservation.get("peerBefore"), preservation.get("peerAfter")),
+            "replay or peer SQL drift")
+    require(cells == 80, "matrix completeness")
+    return cells
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", required=True)
+    args = parser.parse_args()
+    checkout, run, attempt = (os.environ[k] for k in
+                              ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    paths = sorted(Path("tests/FmcgDms.Api.Tests/bin/Release").glob(
+        "**/TestResults/LAB-E02/b01e4-owner-quota-race-tenant-*.json"))
+    require(len(paths) == 2, "exact two B01E.4 competition receipts required")
+    receipts = [json.loads(p.read_text(encoding="utf-8-sig"), parse_float=Decimal) for p in paths]
+    require(Counter(x.get("tenant") for x in receipts) == Counter(TENANTS), "tenant inventory")
+    require(len({x.get("fixtureNonce") for x in receipts}) == 2, "reused nonce")
+    cells = sum(verify(x, args.source, checkout, run, attempt) for x in receipts)
+    require(cells == 160, "two-tenant literal matrix")
+    print("B01E.4: 2/2 ordinary service/SQL competition receipts, 160/160 cells. NOT trial admission.")
+
+
+if __name__ == "__main__":
+    main()
