@@ -1287,6 +1287,7 @@ jobs:
             TestResults/b01e3-w3c/
             TestResults/b01e3-w3d/
             TestResults/b01e3-w3d-positive/
+            TestResults/b01e4-preparation/
           if-no-files-found: warn
       - name: Upload test evidence
         if: always()
