@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using FmcgDms.Api.Persistence;
 
 namespace FmcgDms.Demo;
@@ -34,6 +35,7 @@ internal sealed class App03DevSession
     internal bool VerifyField { get; private init; }
     internal bool SplitSuccessorLots { get; private init; }
     internal bool OwnerB01WarehouseQualification { get; private init; }
+    internal string? OwnerTrialPreparation { get; private set; }
     internal bool UsesBusinessDay { get; private set; } = true;
     internal bool UsesField { get; private set; }
     internal bool UsesSettlement { get; private set; }
@@ -56,9 +58,11 @@ internal sealed class App03DevSession
     internal CancellationToken StopToken { get; private set; }
 
     private App03DevSession(string id, string source, bool resume, bool startBeforeField,
-        bool settlement, bool finance, bool closeReadiness, bool tripClosure, bool successor)
+        bool settlement, bool finance, bool closeReadiness, bool tripClosure, bool successor,
+        string? ownerTrialPreparation = null)
     {
         this.source = source;
+        OwnerTrialPreparation = ownerTrialPreparation;
         Resume = resume;
         UsesField = !startBeforeField;
         UsesSuccessor = successor;
@@ -77,7 +81,7 @@ internal sealed class App03DevSession
         expected = new Manifest(ManifestVersion, id, DemoRun.Instance,
             new Binding("tenant-a", RunId.Name("tenant-a"), id), new Binding("tenant-b", RunId.Name("tenant-b"), id),
             Profile, Schema, App03DayBootstrap.Version,
-            App03DayBootstrap.Clock(App03DayBootstrap.FirstDay), source, WebPort: 0, Ready: false);
+            App03DayBootstrap.Clock(App03DayBootstrap.FirstDay), source, WebPort: 0, Ready: false, OwnerTrialPreparation: ownerTrialPreparation);
     }
 
     private static string Home => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -90,8 +94,19 @@ internal sealed class App03DevSession
         bool verifyField = false, bool startBeforeField = false, bool settlement = false, bool finance = false,
         bool closeReadiness = false, bool tripClosure = false, bool successor = false, bool splitSuccessorLots = false,
         bool catalogWitness = false, App03SettlementHttpWitness.Context? resumeWitness = null,
-        string resumeCheckpoint = "", bool ownerB01WarehouseQualification = false)
+        string resumeCheckpoint = "", bool ownerB01WarehouseQualification = false,
+        string? ownerTrialPreparation = null)
     {
+        if (ownerTrialPreparation is not null)
+        {
+            App03OwnerTrialPreparation.RequireFreshStart(operation, source, successor,
+                ownerB01WarehouseQualification, ownerTrialPreparation);
+        }
+        if (operation == "VerifyB01E4Preparation")
+        {
+            await B01E4PreparationEvidence.Run(root, source);
+            return;
+        }
         if (operation == "Verify") { await App03DevSessionEvidence.Run(root, source); return; }
         if (operation == "VerifyWorkspace") { await App03WorkspaceEvidence.Run(root, source); return; }
         if (operation == "VerifyAcceptance")
@@ -178,13 +193,13 @@ internal sealed class App03DevSession
         if (operation == "VerifySettlement") { await App03WorkspaceEvidence.Run(root, source, settlement: true); return; }
         if (operation == "VerifyField") { await App03WorkspaceEvidence.Run(root, source, field: true); return; }
         if (operation == "VerifyHandoff") { await App03WorkspaceEvidence.Run(root, source, handoff: true); return; }
-        if (operation is not ("Start" or "Resume" or "Remove" or "NextDay") || (id is null && operation != "Start")
-            || (operation == "NextDay") != businessDate.HasValue)
-            throw new ArgumentException("Expected Start, Resume, Remove or NextDay. NextDay requires the target business date.");
+        if (operation is not ("Start" or "Resume" or "Remove" or "NextDay" or "AdvanceTrialCutoff") || (id is null && operation != "Start")
+            || (operation is ("NextDay" or "AdvanceTrialCutoff")) != businessDate.HasValue)
+            throw new ArgumentException("Expected Start, Resume, Remove, NextDay or AdvanceTrialCutoff. Clock actions require the business date.");
         if (ownerB01WarehouseQualification && (observe is null || id is null || !successor || operation is not ("Start" or "Resume")))
             throw new InvalidOperationException("Owner warehouse qualification is restricted to the dedicated evidence runner.");
         var session = new App03DevSession(id ?? Guid.NewGuid().ToString("N"), source, operation == "Resume",
-            startBeforeField, settlement, finance, closeReadiness, tripClosure, successor)
+            startBeforeField, settlement, finance, closeReadiness, tripClosure, successor, ownerTrialPreparation)
         {
             VerifyHandoff = verifyHandoff,
             VerifyField = verifyField,
@@ -196,6 +211,7 @@ internal sealed class App03DevSession
         if (operation == "Remove")
         {
             var metadata = await session.Read();
+            if (metadata.Ready) await session.VerifyBindings(metadata, requireExactSource: false);
             await session.RunId.Remove(app03Session: true, allowUnbound: !metadata.Ready);
             File.Delete(session.ClockPath);
             File.Delete(session.ClockPath + ".pending");
@@ -209,6 +225,11 @@ internal sealed class App03DevSession
         if (operation == "NextDay")
         {
             await session.Advance(businessDate!.Value);
+            return;
+        }
+        if (operation == "AdvanceTrialCutoff")
+        {
+            await session.AdvanceTrialCutoff(businessDate!.Value);
             return;
         }
 
@@ -235,7 +256,21 @@ internal sealed class App03DevSession
         }
     }
 
-    internal Task MarkReady() => Write(expected with { WebPort = WebPort, Ready = true });
+    internal async Task MarkReady()
+    {
+        if (OwnerTrialPreparation is not null)
+        {
+            // Only fresh Start reaches this branch. Publish Ready after BOTH
+            // nonce-owned databases carry the matching preparation marker.
+            foreach (string tenant in DemoRun.Tenants)
+            {
+                await RunId.Verify(tenant, app03Session: true);
+                await App03OwnerTrialPreparation.Install(RunId.Connection(tenant), RunId.Id,
+                    tenant, source, OwnerTrialPreparation);
+            }
+        }
+        await Write(expected with { WebPort = WebPort, Ready = true });
+    }
 
     private async Task Begin()
     {
@@ -249,6 +284,7 @@ internal sealed class App03DevSession
         await Write(expected with { WebPort = WebPort });
         await File.WriteAllTextAsync(ClockPath, expected.ClockUtc.ToString("O"));
         Console.WriteLine($"APP-03 DEV RunId {RunId.Id}");
+        if (OwnerTrialPreparation is not null) Console.WriteLine($"B01E.4 {OwnerTrialPreparation} PREPARATION_ONLY / OWNER_LOT_WRITE_DISABLED.");
     }
 
     private async Task Verify()
@@ -256,7 +292,10 @@ internal sealed class App03DevSession
         var metadata = await Read();
         if (!metadata.Ready)
             throw new InvalidOperationException("APP-03 session is not ready. Remove the incomplete synthetic session before starting a new one.");
-        await VerifyBindings();
+        await VerifyBindings(metadata);
+        if (metadata.OwnerTrialPreparation is not null && OwnerB01WarehouseQualification)
+            throw new InvalidOperationException("Trial preparation cannot use qualification-only authority.");
+        OwnerTrialPreparation = metadata.OwnerTrialPreparation;
         UsesBusinessDay = metadata.Seed == App03DayBootstrap.Version;
         if (!UsesBusinessDay)
         {
@@ -283,6 +322,7 @@ internal sealed class App03DevSession
         }
         WebPort = metadata.WebPort;
         Console.WriteLine($"APP-03 DEV resuming {RunId.Id} from {metadata.CreatedSource}, runtime {source}.");
+        if (OwnerTrialPreparation is not null) Console.WriteLine($"B01E.4 {OwnerTrialPreparation} PREPARATION_ONLY / OWNER_LOT_WRITE_DISABLED.");
     }
 
     // Internal W3D qualification operation only, not a public launcher switch.
@@ -303,10 +343,10 @@ internal sealed class App03DevSession
         using var sessionLock = session.Acquire();
         var metadata = await session.Read();
         if (!metadata.Ready || metadata.Profile != App03A1Profile.SuccessorName ||
-            metadata.Seed != App03DayBootstrap.Version || metadata.CreatedSource != source ||
+            metadata.OwnerTrialPreparation is not null || metadata.Seed != App03DayBootstrap.Version || metadata.CreatedSource != source ||
             DateOnly.FromDateTime(metadata.ClockUtc) != day || day > App03DayBootstrap.LastDay)
             throw new InvalidOperationException("W3D cutoff requires its ready, source-bound owned successor session.");
-        await session.VerifyBindings();
+        await session.VerifyBindings(metadata);
         session.UseManifestProfile(metadata);
         DateTime target = App03DayBootstrap.Clock(day).AddHours(1);
         if (metadata.ClockUtc != App03DayBootstrap.Clock(day) && metadata.ClockUtc != target)
@@ -333,9 +373,9 @@ internal sealed class App03DevSession
         using var sessionLock = session.Acquire();
         var metadata = await session.Read();
         if (!metadata.Ready || metadata.Profile != App03A1Profile.SuccessorName ||
-            metadata.CreatedSource != source)
+            metadata.OwnerTrialPreparation is not null || metadata.CreatedSource != source)
             throw new InvalidOperationException("W3D clock read requires its source-bound owned session.");
-        await session.VerifyBindings();
+        await session.VerifyBindings(metadata);
         if (await File.ReadAllTextAsync(session.ClockPath) != metadata.ClockUtc.ToString("O"))
             throw new InvalidOperationException("W3D clock file differs from durable manifest.");
         return metadata.ClockUtc;
@@ -351,7 +391,7 @@ internal sealed class App03DevSession
         var last = UsesFinance ? FinanceRollover : App03DayBootstrap.LastDay;
         if (target < current || target > last || target.DayNumber > current.DayNumber + 1)
             throw new InvalidOperationException("NextDay must name the current date (retry) or the next date in the bootstrap period.");
-        await VerifyBindings();
+        await VerifyBindings(metadata);
         if (UsesCloseReadiness) await PublishFieldUpgrade(metadata);
         // A same-date retry must preserve a published intra-day cutoff.
         DateTime clock = target == current ? metadata.ClockUtc : App03DayBootstrap.Clock(target);
@@ -368,9 +408,40 @@ internal sealed class App03DevSession
         Console.WriteLine($"APP-03 DEV {RunId.Id} prepared {target:yyyy-MM-dd} at {clock.AddHours(7):HH:mm} ICT.");
     }
 
-    private async Task VerifyBindings()
+    // Called only under the existing stopped-session lock (or before the
+    // newly acquired session launches). No W3D interruption switch is exposed.
+    private async Task AdvanceTrialCutoff(DateOnly day)
     {
-        foreach (string tenant in DemoRun.Tenants) await RunId.Verify(tenant, app03Session: true);
+        var metadata = await Read();
+        if (!metadata.Ready || metadata.OwnerTrialPreparation is null ||
+            metadata.Profile != App03A1Profile.SuccessorName)
+            throw new InvalidOperationException("Cutoff requires a ready B01E.4 preparation session.");
+        await VerifyBindings(metadata);
+        if (day < App03DayBootstrap.FirstDay || day > App03DayBootstrap.LastDay ||
+            DateOnly.FromDateTime(metadata.ClockUtc) != day)
+            throw new InvalidOperationException("Cutoff requires the current bootstrap business date.");
+        DateTime target = App03OwnerTrialPreparation.Cutoff(metadata.ClockUtc, App03DayBootstrap.Clock(day));
+        // Publish durable intent first. Resume or a same-date retry converges
+        // clock.utc without re-seeding or advancing to a new business date.
+        if (metadata.ClockUtc != target)
+            await Write(metadata with { ClockUtc = target });
+        await PublishClock(target);
+        if (await File.ReadAllTextAsync(ClockPath) != target.ToString("O") ||
+            (await Read()).ClockUtc != target)
+            throw new InvalidOperationException("Trial cutoff publication did not converge.");
+        Console.WriteLine($"B01E.4 PREPARATION_ONLY {RunId.Id} {day:yyyy-MM-dd} 10:00 ICT.");
+    }
+
+    private async Task VerifyBindings(Manifest metadata, bool requireExactSource = true)
+    {
+        if (metadata.OwnerTrialPreparation is not null && requireExactSource)
+            App03OwnerTrialPreparation.RequireSource(metadata.CreatedSource, source);
+        foreach (string tenant in DemoRun.Tenants)
+        {
+            await RunId.Verify(tenant, app03Session: true);
+            await App03OwnerTrialPreparation.Verify(RunId.Connection(tenant), RunId.Id,
+                tenant, metadata.CreatedSource, metadata.OwnerTrialPreparation);
+        }
     }
 
     private void UseManifestProfile(Manifest value)
@@ -408,6 +479,11 @@ internal sealed class App03DevSession
             if (UsesFinance) await App03FinanceBootstrap.Prepare(RunId, tenant, day, StopToken);
             if (UsesCloseReadiness) await App05CloseBootstrap.Prepare(RunId, tenant, StopToken);
         }
+        await PublishClock(clock);
+    }
+
+    private async Task PublishClock(DateTime clock)
+    {
         string value = clock.ToString("O");
         if (!File.Exists(ClockPath) || await File.ReadAllTextAsync(ClockPath) != value)
         {
@@ -427,10 +503,16 @@ internal sealed class App03DevSession
             || loaded.WebPort is < 1024 or > 65535 or App02c1Dev.ApiPort
             || !ValidClock(loaded)
             || !ValidProfile(loaded)
+            || (loaded.OwnerTrialPreparation is not null &&
+                (!App03OwnerTrialPreparation.ValidMode(loaded.OwnerTrialPreparation) ||
+                 !App03OwnerTrialPreparation.ValidSource(loaded.CreatedSource) ||
+                 loaded.Profile != App03A1Profile.SuccessorName || loaded.Seed != App03DayBootstrap.Version))
             || loaded != expected with { CreatedSource = loaded.CreatedSource, Ready = loaded.Ready,
                 WebPort = loaded.WebPort, Seed = loaded.Seed, ClockUtc = loaded.ClockUtc,
-                Profile = loaded.Profile, Schema = loaded.Schema })
+                Profile = loaded.Profile, Schema = loaded.Schema, OwnerTrialPreparation = loaded.OwnerTrialPreparation })
             throw new InvalidOperationException("APP-03 session manifest does not match its run, bindings, profile, schema, seed or clock.");
+        if (loaded.OwnerTrialPreparation is not null)
+            App03OwnerTrialPreparation.RequireRegularPaths(manifestPath, manifestPath + ".pending", ClockPath, ClockPath + ".pending");
         return loaded;
     }
 
@@ -475,5 +557,6 @@ internal sealed class App03DevSession
 
     private sealed record Binding(string TenantId, string Database, string Nonce);
     private sealed record Manifest(string Format, string RunId, string Instance, Binding TenantA, Binding TenantB,
-        string Profile, string Schema, string Seed, DateTime ClockUtc, string CreatedSource, int WebPort, bool Ready);
+        string Profile, string Schema, string Seed, DateTime ClockUtc, string CreatedSource, int WebPort, bool Ready,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OwnerTrialPreparation = null);
 }
