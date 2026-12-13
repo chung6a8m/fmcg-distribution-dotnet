@@ -32,6 +32,18 @@ if (args is ["App03Session", var closeAction, var closeRoot, var closeSource, va
         closeReadiness: true, tripClosure: closeScope == "TripClosure", successor: closeScope == "ASuccessor");
     return;
 }
+if (args is ["App03Session", "Start", var preparationRoot, var preparationSource, "-", "OwnerTrialPreparation", var preparationMode])
+{
+    await App03DevSession.Run("Start", preparationRoot, preparationSource, successor: true,
+        ownerTrialPreparation: preparationMode);
+    return;
+}
+if (args is ["App03Session", "AdvanceTrialCutoff", var cutoffRoot, var cutoffSource, var cutoffId, var cutoffDay])
+{
+    var target = DateOnly.ParseExact(cutoffDay, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+    await App03DevSession.Run("AdvanceTrialCutoff", cutoffRoot, cutoffSource, cutoffId, businessDate: target);
+    return;
+}
 if (args is ["App03Session", "NextDay", var dayRoot, var daySource, var dayId, var day])
 {
     var target = DateOnly.ParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture);
