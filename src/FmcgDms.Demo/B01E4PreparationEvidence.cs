@@ -262,7 +262,8 @@ internal static class B01E4PreparationEvidence
             await Stop();
             Require(api.HasExited && vite.HasExited, "Stop left a child process running.");
             var dbAfter = await Databases();
-            Require(dbBefore.SequenceEqual(dbAfter) && after.SequenceEqual(await DevF01Evidence.Capture(run, ProtectedTables)),
+            var businessAfterStop = await DevF01Evidence.Capture(run, ProtectedTables);
+            Require(dbBefore.SequenceEqual(dbAfter) && after.SequenceEqual(businessAfterStop),
                 "Stop changed owned databases or protected business rows.");
             var stage = new Stage(phase, clock, host.WebUrl, host.ApiPid, host.VitePid, dbBefore, dbAfter,
                 businessBefore, after, denials.ToArray(), old.ToArray(), api.HasExited, vite.HasExited, noQualification);
