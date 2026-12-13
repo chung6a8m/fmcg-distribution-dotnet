@@ -1,28 +1,33 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated', 'CheckOwnerTrial')]
+    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated', 'CheckOwnerTrial', 'VerifyB01E4Preparation', 'AdvanceTrialCutoff')]
     [string] $Action = 'Start',
     [ValidatePattern('^[a-f0-9]{32}$')]
     [string] $RunId,
     [string] $BusinessDate,
     [switch] $CloseReadiness,
     [switch] $TripClosure,
-    [switch] $ASuccessor
+    [switch] $ASuccessor,
+    [ValidateSet('CashOnlyB','MixedAB')]
+    [string] $OwnerTrialPreparation
 )
 
 $ErrorActionPreference = 'Stop'
-$requiresRunId = $Action -in 'Stop', 'Resume', 'Remove', 'NextDay'
+$requiresRunId = $Action -in 'Stop', 'Resume', 'Remove', 'NextDay', 'AdvanceTrialCutoff'
 if ($requiresRunId -ne [bool] $RunId) {
-    throw 'Supply -RunId for Stop, Resume, Remove or NextDay only.'
+    throw 'Supply -RunId for Stop, Resume, Remove, NextDay or AdvanceTrialCutoff only.'
 }
-if (($Action -eq 'NextDay') -ne [bool] $BusinessDate) {
-    throw 'Supply -BusinessDate (yyyy-MM-dd) for NextDay only.'
+if (($Action -in 'NextDay','AdvanceTrialCutoff') -ne [bool] $BusinessDate) {
+    throw 'Supply -BusinessDate (yyyy-MM-dd) for NextDay or AdvanceTrialCutoff only.'
 }
 if (@($CloseReadiness, $TripClosure, $ASuccessor).Where({ $_.IsPresent }).Count -gt 1) {
     throw 'Choose one APP-05 profile switch.'
 }
 if (($CloseReadiness -or $TripClosure -or $ASuccessor) -and $Action -notin 'Start', 'Resume') {
     throw 'Supply -CloseReadiness, -TripClosure or -ASuccessor only for Start or Resume. NextDay reads the persisted profile.'
+}
+if ($OwnerTrialPreparation -and ($Action -ne 'Start' -or $CloseReadiness -or $TripClosure -or $ASuccessor)) {
+    throw 'OwnerTrialPreparation requires a fresh Start without other profile switches.'
 }
 # Read-only admission assessment. Never start LocalDB, build or create a session here.
 # A successful W3D evidence run is not an Owner trial authorization.
@@ -43,7 +48,7 @@ if ($Action -eq 'CheckOwnerTrial') {
         disposition = 'BLOCKED'
         blockers = @(
             'NEGATIVE_MATRIX_INCOMPLETE',
-            'PERSISTED_TRIAL_PROFILE_NOT_IMPLEMENTED',
+            'PREPARATION_PROFILE_NOT_QUALIFIED_FOR_ADMISSION',
             'CASE_ROLE_PROVISIONING_NOT_QUALIFIED',
             'PRODUCT_CUTOFF_NOT_QUALIFIED',
             'FINAL_HEAD_AND_LAPTOP_NOT_VERIFIED'
@@ -111,7 +116,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve source commit.' }
     $changes = git status --porcelain --untracked-files=all
     if ($LASTEXITCODE -ne 0) { throw 'Cannot check source state.' }
-    if ($changes) { $source += '+working-tree' }
+    if ($changes) {
+        if ($OwnerTrialPreparation -or $Action -eq 'AdvanceTrialCutoff') { throw 'Trial preparation requires a clean source.' }
+        $source += '+working-tree'
+    }
     if ($Action -in 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose') {
         $evidenceTree = if (!$changes) {
             git rev-parse 'HEAD^{tree}'
@@ -133,7 +141,7 @@ try {
     $id = if ($RunId) { $RunId } else { '-' }
     $actionName = [char]::ToUpperInvariant($Action[0]) + $Action.Substring(1).ToLowerInvariant()
     $sessionArgs = @('App03Session', $actionName, $repo, $source, $id)
-    if ($Action -eq 'NextDay') { $sessionArgs[1] = 'NextDay'; $sessionArgs += $BusinessDate }
+    if ($Action -in 'NextDay','AdvanceTrialCutoff') { $sessionArgs[1] = $Action; $sessionArgs += $BusinessDate }
     if ($Action -eq 'VerifyWorkspace') { $sessionArgs[1] = 'VerifyWorkspace' }
     if ($Action -eq 'VerifyHandoff') { $sessionArgs[1] = 'VerifyHandoff' }
     if ($Action -eq 'VerifyField') { $sessionArgs[1] = 'VerifyField' }
@@ -142,8 +150,9 @@ try {
     if ($Action -eq 'VerifyFinance') { $sessionArgs[1] = 'VerifyFinance' }
     if ($Action -eq 'VerifyCloseReadiness') { $sessionArgs[1] = 'VerifyCloseReadiness' }
     if ($Action -eq 'VerifyCloseReadinessUpgrade') { $sessionArgs[1] = 'VerifyCloseReadinessUpgrade' }
-    if ($Action -in 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated') { $sessionArgs[1] = $Action }
-    if ($ASuccessor) { $sessionArgs += 'ASuccessor' }
+    if ($Action -in 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated', 'VerifyB01E4Preparation') { $sessionArgs[1] = $Action }
+    if ($OwnerTrialPreparation) { $sessionArgs += @('OwnerTrialPreparation', $OwnerTrialPreparation) }
+    elseif ($ASuccessor) { $sessionArgs += 'ASuccessor' }
     elseif ($TripClosure) { $sessionArgs += 'TripClosure' }
     elseif ($CloseReadiness) { $sessionArgs += 'CloseReadiness' }
     dotnet $demo @sessionArgs
