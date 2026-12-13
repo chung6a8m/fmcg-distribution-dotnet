@@ -73,8 +73,8 @@ def verify_tab_witness(record, resolve, tenant, run_id, trip, offer, case):
                 check(row.get("caseVisible") is True and row.get("recoveryVisible") is True, "resumed original UI")
 
 
-def main():
-    files = list(Path("TestResults/b01e3-w3c").glob("*/w3c-review.json"))
+def main(root=Path("TestResults/b01e3-w3c")):
+    files = list(root.glob("*/w3c-review.json"))
     check(len(files) == 1, "one current owned report required")
     path = files[0]
     d = read(path)

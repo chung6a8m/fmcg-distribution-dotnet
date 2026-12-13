@@ -136,6 +136,14 @@ internal sealed class App03DevSession
             await B01E3W2CashEvidence.Run(root, source);
             return;
         }
+        if (operation == "VerifyB01E3W3DIntegrated")
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W3D requires Windows LocalDB.");
+            await B01E3W3BProductEvidence.Run(root,source,w3c:true,w3d:true);
+            await B01E3W3BProductEvidence.Run(root,source,positiveMode:"b-only");
+            await B01E3W3BProductEvidence.Run(root,source,positiveMode:"mixed");
+            return;
+        }
         if (operation == "VerifyB01E3W3CProduct")
         {
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("B01E.3 W3C requires Windows LocalDB.");
@@ -277,6 +285,62 @@ internal sealed class App03DevSession
         Console.WriteLine($"APP-03 DEV resuming {RunId.Id} from {metadata.CreatedSource}, runtime {source}.");
     }
 
+    // Internal W3D qualification operation only, not a public launcher switch.
+    // Stop is required by the same exclusive manifest lock used by NextDay.
+    // Publish the new instant first: Resume will converge clock.utc from the
+    // manifest if interrupted. Never rewrite a running host's clock.
+    internal sealed class W3DCutoffInterrupted(DateTime manifestUtc, string clockFile)
+        : Exception("Controlled interruption after W3D manifest publication")
+    {
+        internal DateTime ManifestUtc { get; } = manifestUtc;
+        internal string ClockFile { get; } = clockFile;
+    }
+
+    internal static async Task<DateTime> AdvanceW3DCutoff(string source, string id, DateOnly day,
+        bool interruptAfterPublish = false)
+    {
+        var session = new App03DevSession(id, source, true, false, true, true, true, true, true);
+        using var sessionLock = session.Acquire();
+        var metadata = await session.Read();
+        if (!metadata.Ready || metadata.Profile != App03A1Profile.SuccessorName ||
+            metadata.Seed != App03DayBootstrap.Version || metadata.CreatedSource != source ||
+            DateOnly.FromDateTime(metadata.ClockUtc) != day || day > App03DayBootstrap.LastDay)
+            throw new InvalidOperationException("W3D cutoff requires its ready, source-bound owned successor session.");
+        await session.VerifyBindings();
+        session.UseManifestProfile(metadata);
+        DateTime target = App03DayBootstrap.Clock(day).AddHours(1);
+        if (metadata.ClockUtc != App03DayBootstrap.Clock(day) && metadata.ClockUtc != target)
+            throw new InvalidOperationException("Unsupported W3D intra-day transition.");
+        if (metadata.ClockUtc != target)
+        {
+            await session.Write(metadata with { ClockUtc = target });
+            // Qualification-only interruption, after actual durable manifest move and
+            // before any clock file update; no direct file mutation by the runner.
+            if (interruptAfterPublish)
+                throw new W3DCutoffInterrupted((await session.Read()).ClockUtc,
+                    await File.ReadAllTextAsync(session.ClockPath));
+        }
+        await session.PrepareFieldDay(target);
+        if (await File.ReadAllTextAsync(session.ClockPath) != target.ToString("O") ||
+            (await session.Read()).ClockUtc != target)
+            throw new InvalidOperationException("W3D clock publication did not converge.");
+        return target;
+    }
+
+    internal static async Task<DateTime> ReadW3DClock(string source, string id)
+    {
+        var session = new App03DevSession(id, source, true, false, true, true, true, true, true);
+        using var sessionLock = session.Acquire();
+        var metadata = await session.Read();
+        if (!metadata.Ready || metadata.Profile != App03A1Profile.SuccessorName ||
+            metadata.CreatedSource != source)
+            throw new InvalidOperationException("W3D clock read requires its source-bound owned session.");
+        await session.VerifyBindings();
+        if (await File.ReadAllTextAsync(session.ClockPath) != metadata.ClockUtc.ToString("O"))
+            throw new InvalidOperationException("W3D clock file differs from durable manifest.");
+        return metadata.ClockUtc;
+    }
+
     private async Task Advance(DateOnly target)
     {
         var metadata = await Read();
@@ -289,7 +353,8 @@ internal sealed class App03DevSession
             throw new InvalidOperationException("NextDay must name the current date (retry) or the next date in the bootstrap period.");
         await VerifyBindings();
         if (UsesCloseReadiness) await PublishFieldUpgrade(metadata);
-        DateTime clock = App03DayBootstrap.Clock(target);
+        // A same-date retry must preserve a published intra-day cutoff.
+        DateTime clock = target == current ? metadata.ClockUtc : App03DayBootstrap.Clock(target);
 
         // Publish the requested date before preparing either tenant. A crash can leave one tenant
         // prepared; NextDay and Resume both finish the same date before a host can serve it.
@@ -300,7 +365,7 @@ internal sealed class App03DevSession
         }
         await PrepareFieldDay(clock);
         if (target == current) await PublishFieldUpgrade(metadata);
-        Console.WriteLine($"APP-03 DEV {RunId.Id} prepared {target:yyyy-MM-dd} at 09:00 ICT.");
+        Console.WriteLine($"APP-03 DEV {RunId.Id} prepared {target:yyyy-MM-dd} at {clock.AddHours(7):HH:mm} ICT.");
     }
 
     private async Task VerifyBindings()
@@ -388,7 +453,9 @@ internal sealed class App03DevSession
             && date <= (metadata.Profile is App03A1Profile.FinanceName or App03A1Profile.CloseReadinessName or App03A1Profile.TripClosureName or App03A1Profile.SuccessorName
                 ? FinanceRollover : App03DayBootstrap.LastDay)
             && (metadata.Ready || date == App03DayBootstrap.FirstDay)
-            && metadata.ClockUtc == App03DayBootstrap.Clock(date);
+            && (metadata.ClockUtc == App03DayBootstrap.Clock(date) ||
+                (metadata.Ready && metadata.Profile == App03A1Profile.SuccessorName &&
+                    date <= App03DayBootstrap.LastDay && metadata.ClockUtc == App03DayBootstrap.Clock(date).AddHours(1)));
     }
 
     private async Task Write(Manifest value)

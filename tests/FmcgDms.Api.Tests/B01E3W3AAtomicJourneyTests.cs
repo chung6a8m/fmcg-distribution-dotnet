@@ -442,6 +442,20 @@ public sealed partial class B01BCommandJourneyTests
                     row.EvidenceRef);
             });
             Assert.Equal(source, rows.Single(row => row.CommandId == original.CommandId).SourceId);
+            // Both tenant theories execute the ordinary owned atomic-sale admission
+            // proof, including a deliberately mismatched source quantity and right.
+            await using (var proofTx = (SqlTransaction)await db.BeginTransactionAsync(ct))
+            {
+                Assert.True(await B01BLotExit.IsOwnedAtomicConsumption(db, proofTx, tenant, right, 4, ct));
+                Assert.False(await B01BLotExit.IsOwnedAtomicConsumption(db, proofTx, tenant, right, 3, ct));
+                Assert.False(await B01BLotExit.IsOwnedAtomicConsumption(db, proofTx, tenant, Guid.NewGuid(), 4, ct));
+                Assert.Equal(1, await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE dbo.BusinessCommand SET OutcomeCode='B01E3_W3A_REJECTED'
+                    WHERE TenantId=@Tenant AND CommandId=@Command AND OutcomeCode='B01E3_W3A_POSTED'
+                    """, new { Tenant=tenant, Command=original.CommandId }, proofTx, cancellationToken:ct)));
+                Assert.False(await B01BLotExit.IsOwnedAtomicConsumption(db,proofTx,tenant,right,4,ct));
+                await proofTx.RollbackAsync(ct);
+            }
             observations.Add(new { stage = "posted-atomic", tenant, trip, right, source, values,
                 originalCommandId = original.CommandId,
                 lookupSource = lookup.SourceId, lookupCode = lookup.OutcomeCode,

@@ -27,7 +27,8 @@ internal static class B01E3W3BProductEvidence
         "CashHandoverAcceptance", "D2ShipToBinding", "VerifiedCashEvidence"];
     private sealed record Subject(string Tenant, string Actor, Guid Trip, Guid Customer, Guid Selection,
         Guid Warehouse, Guid Sku, Guid Vehicle, Guid Snapshot = default, Guid Pending = default,
-        Guid Right = default, Guid Manifest = default);
+        Guid Right = default, Guid Manifest = default, Guid AOrder = default, Guid ALine = default,
+        Guid AConfirm = default, Guid ARight = default);
     private sealed record BrowserReceipt(string RunId, string Tenant, string Phase, Guid Trip,
         Guid Customer, Guid Selection, Guid Snapshot, Guid Sku, Guid Manifest, string CommandId, Guid SourceId,
         string RequestJson, int Posts, int Lookups, JsonElement Outcome, JsonElement Lookup,
@@ -78,15 +79,22 @@ internal static class B01E3W3BProductEvidence
     }
 
 
-    internal static async Task Run(string root, string source, bool w3c = false)
+    internal static async Task Run(string root, string source, bool w3c = false, bool w3d = false, string? positiveMode = null)
     {
+        if (w3d && !w3c) throw new ArgumentException("W3D requires W3C continuity.");
+        if (positiveMode is not null && (w3c || w3d || positiveMode is not ("b-only" or "mixed")))
+            throw new ArgumentException("W3D positive mode must be an independent owned run.");
+        bool mixed = positiveMode == "mixed";
         var run = new DemoRun(Guid.NewGuid().ToString("N"));
-        string folder = Directory.CreateDirectory(w3c
-            ? Path.Combine(root, "TestResults", "b01e3-w3c", run.Id, "w3b-preparation")
+        string folder = Directory.CreateDirectory(positiveMode is not null
+            ? Path.Combine(root,"TestResults","b01e3-w3d-positive",positiveMode,run.Id,"w3b-preparation")
+            : w3c ? Path.Combine(root, "TestResults", w3d ? "b01e3-w3d" : "b01e3-w3c", run.Id, "w3b-preparation")
             : Path.Combine(root, "TestResults", "b01e3-w3b", run.Id)).FullName;
         var w3cEvidence = w3c ? new B01E3W3CProductEvidence(root, run, Directory.GetParent(folder)!.FullName) : null;
+        var w3dEvidence = w3d ? new B01E3W3DIntegratedEvidence(run, Directory.GetParent(folder)!.FullName, root) : null;
+        var positive = positiveMode is not null ? new B01E3W3DPositiveEvidence(run, Directory.GetParent(folder)!.FullName, root, positiveMode) : null;
         string script = Path.Combine(root, "scripts", "Run-App03Dev.ps1");
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(w3c ? 12 : 7));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(w3d || positiveMode is not null ? 15 : w3c ? 12 : 7));
         var ct = deadline.Token;
         Task? hostTask = null;
         App03DevHost? live = null;
@@ -102,6 +110,7 @@ internal static class B01E3W3BProductEvidence
         var peerComparisons = new List<object>();
         var preparation = new List<object>();
         var revocations = new List<object>();
+        var cutoffInterruptions = new List<object>();
         var baseline = Array.Empty<DevF01Evidence.TableState>();
         var after = Array.Empty<DevF01Evidence.TableState>();
         bool completed = false, removed = false, noEffects = false;
@@ -168,6 +177,78 @@ internal static class B01E3W3BProductEvidence
                 live = await w3cEvidence.Execute(live,
                     subjects.Select(x => new B01E3W3CProductEvidence.Subject(x.Tenant,x.Actor,x.Trip)).ToArray(),
                     async host => { await Stop(host); live=null; live=await Open("Resume",true); return live; },ct);
+            if (w3dEvidence is not null)
+                live = await w3dEvidence.Execute(live, subjects.Select(x => new B01E3W3DIntegratedEvidence.Subject(
+                    x.Tenant,x.Trip,x.Warehouse,x.Sku,x.Vehicle,x.Right,
+                    browsers.Single(r => r.Tenant == x.Tenant && r.Phase == "sell").SourceId)).ToArray(),
+                    async (host, nextDay) =>
+                    {
+                        await Stop(host); live = null;
+                        var day = App03DayBootstrap.FirstDay;
+                        DateTime before = await App03DevSession.ReadW3DClock(source, run.Id);
+                        DateTime published, retry, sameDay;
+                        if (nextDay)
+                        {
+                            await App03DevSession.Run("NextDay", root, source, run.Id, businessDate: day.AddDays(1));
+                            published = await App03DevSession.ReadW3DClock(source, run.Id);
+                            await App03DevSession.Run("NextDay", root, source, run.Id, businessDate: day.AddDays(1));
+                            retry = await App03DevSession.ReadW3DClock(source, run.Id);
+                            sameDay = retry;
+                        }
+                        else
+                        {
+                            published = await App03DevSession.AdvanceW3DCutoff(source, run.Id, day);
+                            retry = await App03DevSession.AdvanceW3DCutoff(source, run.Id, day);
+                            await App03DevSession.Run("NextDay", root, source, run.Id, businessDate: day);
+                            sameDay = await App03DevSession.ReadW3DClock(source, run.Id);
+                        }
+                        live = await Open("Resume", true);
+                        return (live, before, published, retry, sameDay);
+                    },ct);
+            if (positive is not null)
+                live = await positive.Execute(live, subjects.Select(x => new B01E3W3DPositiveEvidence.Subject(
+                    x.Tenant,x.Trip,x.Warehouse,x.Sku,x.Vehicle,x.Right,
+                    browsers.Single(r => r.Tenant == x.Tenant && r.Phase == "sell").SourceId,
+                    x.AOrder,x.ALine,x.AConfirm,x.ARight)).ToArray(),
+                    async (current, day, advanceDay) =>
+                    {
+                        await Stop(current); live=null;
+                        var before = await App03DevSession.ReadW3DClock(source,run.Id);
+                        DateTime published, retry, sameDay;
+                        if (advanceDay)
+                        {
+                            await App03DevSession.Run("NextDay",root,source,run.Id,businessDate:day.AddDays(1));
+                            published = await App03DevSession.ReadW3DClock(source,run.Id);
+                            await App03DevSession.Run("NextDay",root,source,run.Id,businessDate:day.AddDays(1));
+                            retry = await App03DevSession.ReadW3DClock(source,run.Id);
+                            sameDay = retry;
+                        }
+                        else
+                        {
+                            if(day==App03DayBootstrap.FirstDay)
+                            {
+                                App03DevSession.W3DCutoffInterrupted? interrupted=null;
+                                try { await App03DevSession.AdvanceW3DCutoff(source,run.Id,day,interruptAfterPublish:true); }
+                                catch(App03DevSession.W3DCutoffInterrupted ex) { interrupted=ex; }
+                                var witness=interrupted ?? throw new InvalidOperationException("Expected cutoff interruption");
+                                Require(witness.ManifestUtc==before.AddHours(1) &&
+                                    witness.ClockFile==before.ToString("O"),"actual manifest/clock split");
+                                live=await Open("Resume",true);
+                                int resumedApiPid=live.ApiPid, resumedVitePid=live.VitePid;
+                                await Stop(live);live=null;
+                                published=await App03DevSession.ReadW3DClock(source,run.Id);
+                                Require(published==witness.ManifestUtc,"Resume did not converge published cutoff");
+                                cutoffInterruptions.Add(new{day,before,manifestUtc=witness.ManifestUtc,
+                                    clockFileBeforeResume=witness.ClockFile,published,resumedApiPid,resumedVitePid});
+                            }
+                            else published = await App03DevSession.AdvanceW3DCutoff(source,run.Id,day);
+                            retry = await App03DevSession.AdvanceW3DCutoff(source,run.Id,day);
+                            await App03DevSession.Run("NextDay",root,source,run.Id,businessDate:day);
+                            sameDay = await App03DevSession.ReadW3DClock(source,run.Id);
+                        }
+                        live = await Open("Resume",true);
+                        return (live,before,published,retry,sameDay);
+                    },ct);
             await Stop(live); live = null;
             completed = true;
         }
@@ -202,7 +283,16 @@ internal static class B01E3W3BProductEvidence
             {
                 await WriteReport("w3b-review.json");
                 if(w3cEvidence is not null)
-                    await w3cEvidence.WriteReport(source,completed,removed,processes,stops,databases);
+                    await w3cEvidence.WriteReport(source,completed,removed,
+                        w3d ? processes.Take(4).ToArray() : processes.ToArray(),
+                        w3d ? stops.Take(4).ToArray() : stops.ToArray(),
+                        w3d ? databases.Take(4).ToArray() : databases.ToArray());
+                if (w3dEvidence is not null)
+                    await w3dEvidence.WriteReport(source,completed,removed,originalFailure?.GetType().Name,
+                        processes,stops,databases);
+                if(positive is not null)
+                    await positive.WriteReport(source,completed,removed,originalFailure?.GetType().Name,
+                        processes,stops,databases);
             }
             catch (Exception ex) { cleanupError ??= ex; }
             if (cleanupError is not null)
@@ -224,7 +314,7 @@ internal static class B01E3W3BProductEvidence
                 runId = run.Id, status = completed && removed && noEffects ? "COMPLETE" : "INCOMPLETE_OR_FAILED",
                 failureType = originalFailure?.GetType().Name,
                 subjects, browsers, sql, denials, processes, stops, databases, replays, peerComparisons,
-                preparation, revocations,
+                preparation, revocations, positiveMode, cutoffInterruptions,
                 tableStatesBefore = baseline, tableStatesAfter = after, noEffects, removed
             }, Json));
 
@@ -371,8 +461,41 @@ internal static class B01E3W3BProductEvidence
             var from = DateTimeOffset.Parse("2026-11-23T02:00:00Z");
             string checker = (tenant == "tenant-a" ? host.CommercialCheckerToken : host.PeerCommercialCheckerToken)
                 ?? throw new InvalidOperationException("Missing commercial checker.");
+            Guid aOrder=Guid.Empty,aLine=Guid.Empty,aConfirm=Guid.Empty,aRight=Guid.Empty;
+            if(mixed)
+            {
+                Guid aPlan=await Applied(host,tenant,token,"/commercial-a/propose",
+                    new App03CommercialProposalInput(Guid.NewGuid(),customerId,0,from,from.AddDays(7),
+                        "EXCLUSIVE","0",7,"1000000",[new(sku,"18000","0")],true));
+                var aProposals=await Send(host,checker,App03+"/commercial-a");
+                Require(aProposals.Status==200,"missing A checker proposals");
+                string aHash=aProposals.Body.GetProperty("proposals").EnumerateArray()
+                    .Single(x=>x.GetProperty("id").GetGuid()==aPlan).GetProperty("hash").GetString()!;
+                await Applied(host,tenant,checker,"/commercial-a/approve",
+                    new App03CommercialApproveInput(Guid.NewGuid(),aPlan,aHash,true));
+                var aSelect=await Send(host,token,"/api/synthetic/app02c1/ship-to-selections",
+                    new C1SelectionInput(Guid.NewGuid(),customerId,null,null,null,
+                        new C1Address("VN","HN","Hai Phong","Duong W3D A "+suffix,"Nguoi nhan A")));
+                Require(aSelect.Status==200 && aSelect.Body.GetProperty("code").GetString()=="APPLIED","A selection");
+                Guid aSelection=aSelect.Body.GetProperty("id").GetGuid();
+                aOrder=await ACommand("/api/synthetic/app02c2/drafts",token,
+                    new C2DraftInput(Guid.NewGuid(),customerId,trip,aSelection,[new(sku,3)]));
+                aConfirm=await ACommand("/api/synthetic/app02c2/confirm",token,
+                    new C2ConfirmInput(Guid.NewGuid(),aOrder));
+                aLine=await db.QuerySingleAsync<Guid>(new CommandDefinition(
+                    "SELECT Id FROM dbo.AOrderLine WHERE TenantId=@Tenant AND AOrderId=@Order",
+                    new {Tenant=tenant,Order=aOrder},cancellationToken:ct));
+                Guid aReserve=await ACommand("/api/synthetic/app02c2/reserve",wh,
+                    new C2ReserveInput(Guid.NewGuid(),aOrder,aLine,warehouse,3,aConfirm));
+                aRight=await db.QuerySingleAsync<Guid>(new CommandDefinition("""
+                    SELECT r.Id FROM dbo.StockRight r JOIN dbo.BusinessSourceLine l
+                        ON l.TenantId=r.TenantId AND l.Id=r.BusinessSourceLineId
+                    WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='A'
+                    """,new{Tenant=tenant,Source=aReserve},cancellationToken:ct));
+            }
+
             Guid plan = await Applied(host, tenant, token, "/commercial-b/propose",
-                new App03CommercialProposalInput(Guid.NewGuid(), customerId, 0, from, from.AddDays(7),
+                new App03CommercialProposalInput(Guid.NewGuid(), customerId, mixed?1:0, from, from.AddDays(7),
                     "EXCLUSIVE", "0", 0, "0", [new(sku, "20000", "0")], true));
             var proposals = await Send(host, checker, App03 + "/commercial-b");
             Require(proposals.Status == 200, "Missing checker proposals.");
@@ -381,7 +504,15 @@ internal static class B01E3W3BProductEvidence
             await Applied(host, tenant, checker, "/commercial-b/approve",
                 new App03CommercialApproveInput(Guid.NewGuid(), plan, hash, true));
             return new(tenant, actor, trip, customerId, select.Body.GetProperty("id").GetGuid(),
-                warehouse, sku, vehicle);
+                warehouse, sku, vehicle,AOrder:aOrder,ALine:aLine,AConfirm:aConfirm,ARight:aRight);
+
+            async Task<Guid> ACommand(string path,string signed,object input)
+            {
+                var result=await Send(host,signed,path,input);
+                preparation.Add(new{Tenant=tenant,kind=path,request=input,response=result});
+                Require(result.Status==200 && result.Body.GetProperty("status").GetString()=="APPLIED","W3D A preparation "+path);
+                return result.Body.GetProperty("sourceId").GetGuid();
+            }
         }
 
         async Task<Subject> Load(App03DevHost h, Subject s)
@@ -414,10 +545,25 @@ internal static class B01E3W3BProductEvidence
                 WHERE r.TenantId=@Tenant AND l.BusinessSourceId=@Source AND r.RightKind='B'
                 """, new { s.Tenant, Source = quotaSource }, cancellationToken: ct));
             var openId = Guid.NewGuid();
-            var opening = await Send(h, wh, WarehouseApi + "/open",
-                new B01BOpenVehicleInput(openId, s.Trip, right, true));
-            RecordPreparation("open", openId, opening);
-            Require(opening.Status == 200 && opening.Body.GetProperty("status").GetString() == "APPLIED", "W3B opening failed: " + s.Tenant + " HTTP " + opening.Status);
+            if(mixed)
+            {
+                var opening=await Send(h,wh,"/api/synthetic/app02c3/open-a-vehicle",
+                    new C3OpenAVehicleInput(openId,s.Trip,s.ARight,true));
+                RecordPreparation("open-a",openId,opening);
+                Require(opening.Status==200 && opening.Body.GetProperty("outcomeCode").GetString()=="A_VEHICLE_OPENED","W3D A opening");
+                Guid aLoadId=Guid.NewGuid();
+                var aLoad=await Send(h,wh,"/api/synthetic/app02c3/load",
+                    new C3LoadInput(aLoadId,s.Trip,[new(s.ARight,3,3)]));
+                RecordPreparation("load-a",aLoadId,aLoad);
+                Require(aLoad.Status==200 && aLoad.Body.GetProperty("status").GetString()=="APPLIED","W3D A load");
+            }
+            else
+            {
+                var opening = await Send(h, wh, WarehouseApi + "/open",
+                    new B01BOpenVehicleInput(openId, s.Trip, right, true));
+                RecordPreparation("open", openId, opening);
+                Require(opening.Status == 200 && opening.Body.GetProperty("status").GetString() == "APPLIED", "W3B opening failed: " + s.Tenant + " HTTP " + opening.Status);
+            }
             var loadId = Guid.NewGuid();
             var load = await Send(h, wh, WarehouseApi + "/load", new C3LoadInput(loadId, s.Trip, [new(right, 5, 4)]));
             RecordPreparation("load", loadId, load);

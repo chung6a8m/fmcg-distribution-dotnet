@@ -81,9 +81,13 @@ public sealed partial class App01dCashierUnloadService
                 if (connections.UsesApp03BusinessDay && connections.UsesApp03Settlement &&
                     await B01BLotExit.IsTracked(db, tx, tenant, right.Id, ct))
                 {
-                    // Positive consumption is still restricted to the isolated
-                    // B01D verifier until signed browser/recovery qualification.
-                    if (issued != 0 && !connections.UsesB01DVerifier)
+                    // Keep the isolated verifier contract. Ordinary DEV may return
+                    // consumed B lots only in the nonce-owned qualification profile
+                    // and only for the actual W3A atomic-cash source. The complete
+                    // lot, financial and ledger proof in ReadPlan remains mandatory.
+                    if (issued != 0 && !connections.UsesB01DVerifier &&
+                        (!connections.UsesOwnerB01Warehouse || !connections.UsesApp05Successor ||
+                            !await B01BLotExit.IsOwnedAtomicConsumption(db, tx, tenant, right.Id, issued, ct)))
                         return (null, "B01B_LOT_SALE_UNSUPPORTED");
                     lotExit = await B01BLotExit.ReadPlan(db, tx, tenant, warehouse, sku,
                         right.Id, right.Granted, loaded, connections.UsesApp05Successor, ct, issued);
