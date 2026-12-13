@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated')]
+    [ValidateSet('Start', 'Stop', 'Resume', 'Remove', 'NextDay', 'Verify', 'VerifyWorkspace', 'VerifyHandoff', 'VerifyField', 'VerifySettlement', 'VerifyFinance', 'VerifyAcceptance', 'VerifyCloseReadiness', 'VerifyCloseReadinessUpgrade', 'VerifyTripClosure', 'VerifyASuccessor', 'VerifyDailyClose', 'VerifyB01E3Admission', 'VerifyB01E3OwnerPreparation', 'VerifyB01E3OwnerWarehouse', 'VerifyB01E3W1Address', 'VerifyB01E3W2Cash', 'VerifyB01E3W3BProduct', 'VerifyB01E3W3CProduct', 'VerifyB01E3W3DIntegrated', 'CheckOwnerTrial')]
     [string] $Action = 'Start',
     [ValidatePattern('^[a-f0-9]{32}$')]
     [string] $RunId,
@@ -23,6 +23,33 @@ if (@($CloseReadiness, $TripClosure, $ASuccessor).Where({ $_.IsPresent }).Count 
 }
 if (($CloseReadiness -or $TripClosure -or $ASuccessor) -and $Action -notin 'Start', 'Resume') {
     throw 'Supply -CloseReadiness, -TripClosure or -ASuccessor only for Start or Resume. NextDay reads the persisted profile.'
+}
+# Read-only admission assessment. Never start LocalDB, build or create a session here.
+# A successful W3D evidence run is not an Owner trial authorization.
+if ($Action -eq 'CheckOwnerTrial') {
+    $repo = Split-Path -Parent $PSScriptRoot
+    $source = git -C $repo rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $source -cnotmatch '\A[a-f0-9]{40}\z') {
+        throw 'Cannot resolve source commit.'
+    }
+    $changes = git -C $repo status --porcelain --untracked-files=all
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot check source state.' }
+    [ordered]@{
+        schema = 'B01E4_OWNER_TRIAL_PREFLIGHT_V1'
+        sourceHeadSha = $source
+        cleanSource = !$changes
+        windows = [bool]$IsWindows
+        admission = 'OWNER_LOT_WRITE_DISABLED'
+        disposition = 'BLOCKED'
+        blockers = @(
+            'NEGATIVE_MATRIX_INCOMPLETE',
+            'PERSISTED_TRIAL_PROFILE_NOT_IMPLEMENTED',
+            'CASE_ROLE_PROVISIONING_NOT_QUALIFIED',
+            'PRODUCT_CUTOFF_NOT_QUALIFIED',
+            'FINAL_HEAD_AND_LAPTOP_NOT_VERIFIED'
+        )
+    } | ConvertTo-Json -Depth 3
+    throw 'Owner DEV trial not admitted; no session or database was opened.'
 }
 if ($Action -eq 'Stop') {
     if (!$IsWindows) { throw 'The APP-03 session requires Windows.' }
