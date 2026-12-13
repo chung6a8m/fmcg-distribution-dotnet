@@ -36,6 +36,8 @@ internal static class B01E3W3BProductEvidence
     private sealed record DatabaseIdentity(string Name, int DatabaseId, DateTime CreatedAt,
         string Owner, string Nonce, string BoundTenant);
     private sealed record Reply(int Status, JsonElement Body);
+    private sealed record HostInstance(string Action, bool Qualified, int ApiPid, int VitePid,
+        long ApiStartUtcTicks, long ViteStartUtcTicks);
     private sealed class W3AOracle
     {
         public decimal Sold { get; set; }
@@ -103,7 +105,7 @@ internal static class B01E3W3BProductEvidence
         var browsers = new List<BrowserReceipt>();
         var sql = new List<object>();
         var denials = new List<object>();
-        var processes = new List<object>();
+        var processes = new List<HostInstance>();
         var stops = new List<object>();
         var databases = new List<DatabaseIdentity[]>();
         var replays = new List<object>();
@@ -328,7 +330,13 @@ internal static class B01E3W3BProductEvidence
             }, settlement: true, finance: true, successor: true, ownerB01WarehouseQualification: qualified);
             if (await Task.WhenAny(ready.Task, hostTask).WaitAsync(ct) == hostTask) await hostTask;
             var h = await ready.Task.WaitAsync(ct);
-            processes.Add(new { action, qualified, h.ApiPid, h.VitePid });
+            using (var api = Process.GetProcessById(h.ApiPid))
+            using (var vite = Process.GetProcessById(h.VitePid))
+            {
+                Require(!api.HasExited && !vite.HasExited && api.Id != vite.Id, "W3B host instance missing.");
+                processes.Add(new(action, qualified, api.Id, vite.Id,
+                    api.StartTime.ToUniversalTime().Ticks, vite.StartTime.ToUniversalTime().Ticks));
+            }
             foreach (var old in previousTokens)
                 await Deny(h, old.Tenant, old.Token, "/api/synthetic/app03/session", 401, "old-host-token",
                     credentialRole: old.Role);
@@ -361,12 +369,21 @@ internal static class B01E3W3BProductEvidence
         {
             using var api = Process.GetProcessById(host.ApiPid);
             using var vite = Process.GetProcessById(host.VitePid);
+            var instance = processes[^1];
+            long apiStartUtcTicks = api.StartTime.ToUniversalTime().Ticks;
+            long viteStartUtcTicks = vite.StartTime.ToUniversalTime().Ticks;
+            Require(api.Id == instance.ApiPid && vite.Id == instance.VitePid &&
+                apiStartUtcTicks == instance.ApiStartUtcTicks && viteStartUtcTicks == instance.ViteStartUtcTicks,
+                "W3B Stop does not refer to the observed live host instances.");
             using var stopDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             await App03DevSessionEvidence.RunScript(script, run.Id, stopDeadline.Token, "Stop");
             if (hostTask is not null) await hostTask.WaitAsync(stopDeadline.Token);
             hostTask = null;
             Require(api.HasExited && vite.HasExited, "W3B Stop left child processes.");
-            stops.Add(new { host.ApiPid, host.VitePid, apiExited = api.HasExited, viteExited = vite.HasExited });
+            stops.Add(new { host.ApiPid, host.VitePid, apiStartUtcTicks, viteStartUtcTicks,
+                apiExitUtcTicks = api.ExitTime.ToUniversalTime().Ticks,
+                viteExitUtcTicks = vite.ExitTime.ToUniversalTime().Ticks,
+                apiExited = api.HasExited, viteExited = vite.HasExited });
         }
         async Task<Reply> Send(App03DevHost host, string token, string path, object? input = null, bool directApi = false)
         {
