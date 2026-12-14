@@ -73,7 +73,14 @@ public sealed partial class B01BCommandJourneyTests
     public Task B01E4_ordinary_quota_competes_across_trips_without_consuming_A_hold(string tenant) =>
         VerifyW3AOwnedJourney(tenant, raceOnly: false, ownerQuotaRaceOnly: true);
 
-    private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly, bool ownerQuotaRaceOnly = false)
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public Task B01E4_ordinary_sale_negative_rollback_and_service_recovery(string tenant) =>
+        VerifyW3AOwnedJourney(tenant, raceOnly: false, saleSafetyOnly: true);
+
+    private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly, bool ownerQuotaRaceOnly = false,
+        bool saleSafetyOnly = false)
     {
         await using var scratch = new SqlScratchFixture();
         await scratch.InitializeAsync();
@@ -199,6 +206,13 @@ public sealed partial class B01BCommandJourneyTests
                 SalesActor, Guid.NewGuid().ToString("N"), "W3A-S-" + Guid.NewGuid().ToString("N"),
                 trip, customer, shipTo, selection, null, manifest, sku, qty, money, "VND", true);
             var original = NewSale();
+            if (saleSafetyOnly)
+            {
+                await VerifyE4SaleSafety(scratch, connections, c1, posting, db, cs, peer, tenant,
+                    sales, checker, original, initial, second, warehouse, vehicle, right,
+                    otherTrip, otherShipTo, otherSelection, clock);
+                return;
+            }
             // W3B read path uses the same assigned actor, W1 proof, B01C price
             // and FEFO prefix; it does not advertise isolated legacy sales.
             var product = await posting.GetW3BSaleWorkspace(sales, trip, customer, shipTo, selection, null, ct);
@@ -484,7 +498,7 @@ public sealed partial class B01BCommandJourneyTests
         }
         finally
         {
-            if (!raceOnly && !ownerQuotaRaceOnly)
+            if (!raceOnly && !ownerQuotaRaceOnly && !saleSafetyOnly)
                 await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3a-" + tenant,
                 new { schema = "B01E3_W3A_ATOMIC_CASH_SQL_V1", sourceHeadSha = FailureDiagnostics.Sha(
                     Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
