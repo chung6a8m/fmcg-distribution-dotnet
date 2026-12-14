@@ -265,6 +265,49 @@ public sealed class D2PeerHttpTraceTests
                 : ["transaction_started", "command_lookup_enter", "command_lookup_returned", "commit_enter", "commit_returned"];
             Assert.Equal(expected, tx.GetProperty("stages").EnumerateArray().Select(x => x.GetProperty("phase").GetString()).ToArray());
             Assert.False(tx.GetProperty("truncated").GetBoolean());
+            var abort = tx.GetProperty("abortWitness");
+            Assert.True(abort.GetProperty("registered").GetBoolean());
+            Assert.False(abort.GetProperty("alreadyRequestedAtRegistration").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, abort.GetProperty("callback").ValueKind);
         }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task ShipTo_abort_callback_is_scoped_and_preserves_original_fault(bool enabled, bool preCancelled)
+    {
+        var ctx = new DefaultHttpContext();
+        using var cancellation = new CancellationTokenSource();
+        ctx.RequestAborted = cancellation.Token;
+        ctx.Request.Method = "POST";
+        ctx.Request.Path = "/api/synthetic/app02c1/ship-to-selections";
+        ctx.Request.Headers[D2PeerHttpTrace.Header] = Guid.NewGuid().ToString("N");
+        ctx.Request.Headers[D2PeerHttpTrace.ShipToStageHeader] = "1";
+        if (preCancelled) cancellation.Cancel();
+        var rows = new List<string>();
+        var original = new OperationCanceledException(cancellation.Token);
+        async Task Next()
+        {
+            D2PeerHttpTrace.MarkShipToTransaction("command_lookup_enter");
+            await Task.Run(() => cancellation.Cancel());
+            D2PeerHttpTrace.MarkShipToTransaction("fault", fault: original);
+            throw original;
+        }
+        Task Run() => D2PeerHttpTrace.Observe(ctx, Next, rows.Add, shipToWitness: enabled);
+        Assert.Same(original, await Assert.ThrowsAsync<OperationCanceledException>(Run));
+        Assert.Equal(2, rows.Count);
+        using var terminal = JsonDocument.Parse(rows[1]["D2_PEER_HTTP ".Length..]);
+        Assert.True(terminal.RootElement.GetProperty("requestAborted").GetBoolean());
+        Assert.Equal(enabled, terminal.RootElement.TryGetProperty("shipToTransaction", out var tx));
+        if (!enabled) return;
+        var abort = tx.GetProperty("abortWitness");
+        Assert.True(abort.GetProperty("registered").GetBoolean());
+        Assert.Equal(preCancelled, abort.GetProperty("alreadyRequestedAtRegistration").GetBoolean());
+        var callback = abort.GetProperty("callback");
+        var fault = tx.GetProperty("stages").EnumerateArray().Single(r => r.GetProperty("phase").GetString() == "fault");
+        Assert.True(callback.GetProperty("elapsedMs").GetDouble() <= fault.GetProperty("elapsedMs").GetDouble());
+        Assert.True(callback.GetProperty("utc").TryGetDateTimeOffset(out _));
     }
 }

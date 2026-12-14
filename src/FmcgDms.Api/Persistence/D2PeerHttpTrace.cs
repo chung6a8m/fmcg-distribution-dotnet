@@ -124,6 +124,39 @@ internal static class D2PeerHttpTrace
         try { Confirm.Value?.Mark(phase, db, fault); } catch { }
     }
 
+    // One immutable callback marker, separate from the transaction stage list:
+    // RequestAborted can fire on another thread. It observes cancellation, not its cause.
+    private sealed record ShipToAbortMark(double elapsedMs, DateTimeOffset utc);
+    private sealed class ShipToAbortObservation(long start)
+    {
+        internal bool Registered { get; private set; }
+        internal bool AlreadyRequestedAtRegistration { get; private set; }
+        private ShipToAbortMark? callback;
+        internal ShipToAbortMark? Callback => Volatile.Read(ref callback);
+
+        internal CancellationTokenRegistration Register(CancellationToken token)
+        {
+            AlreadyRequestedAtRegistration = token.IsCancellationRequested;
+            try
+            {
+                var registration = token.UnsafeRegister(static state => ((ShipToAbortObservation)state!).Mark(), this);
+                Registered = true;
+                return registration;
+            }
+            catch { return default; }
+        }
+
+        private void Mark()
+        {
+            try
+            {
+                Interlocked.CompareExchange(ref callback,
+                    new ShipToAbortMark(Stopwatch.GetElapsedTime(start).TotalMilliseconds, DateTimeOffset.UtcNow), null);
+            }
+            catch { /* Diagnostic failure must not change cancellation. */ }
+        }
+    }
+
     private static readonly AsyncLocal<SaleObservation?> ShipTo = new();
     internal const string ShipToStageHeader = "X-Fmcg-C1-ShipTo-Stage";
 
@@ -214,6 +247,8 @@ internal static class D2PeerHttpTrace
         var shipTo = shipToWitness && route == "C1_SHIP_TO" && context.Request.Headers[ShipToStageHeader].Count == 1
             && context.Request.Headers[ShipToStageHeader].ToString() == "1" ? new SaleObservation(start, 32) : null;
         ShipTo.Value = shipTo;
+        var shipToAbort = shipTo is null ? null : new ShipToAbortObservation(start);
+        var shipToAbortRegistration = shipToAbort?.Register(context.RequestAborted) ?? default;
         Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "start",
             apiPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow });
         bool faulted = true;
@@ -225,6 +260,9 @@ internal static class D2PeerHttpTrace
             Sale.Value = priorSale;
             Confirm.Value = priorConfirm;
             ShipTo.Value = priorShipTo;
+            // Stop the callback before taking its immutable terminal snapshot.
+            // No I/O or transaction action is performed by the callback.
+            try { shipToAbortRegistration.Dispose(); } catch { }
             if (shipTo is not null)
                 Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,
                     utc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds,
@@ -232,7 +270,10 @@ internal static class D2PeerHttpTrace
                     requestAborted = context.RequestAborted.IsCancellationRequested, faulted,
                     shipToTransaction = new { commandId = shipTo.CommandId, tenant = shipTo.Tenant,
                         spid = shipTo.Spid, clientConnectionId = shipTo.ClientConnectionId,
-                        truncated = shipTo.Truncated, stages = shipTo.Stages.ToArray() } });
+                        truncated = shipTo.Truncated, stages = shipTo.Stages.ToArray(),
+                        abortWitness = new { registered = shipToAbort!.Registered,
+                            alreadyRequestedAtRegistration = shipToAbort.AlreadyRequestedAtRegistration,
+                            callback = shipToAbort.Callback } } });
             else if (confirm is not null)
                 Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,
                     utc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds,

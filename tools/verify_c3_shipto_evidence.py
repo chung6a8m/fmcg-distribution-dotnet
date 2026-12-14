@@ -1,6 +1,7 @@
 """Classify original C3 and diagnostic completeness separately. Never waive a failed scenario."""
 import hashlib
 import json
+import math
 import os
 import re
 from datetime import datetime
@@ -94,7 +95,66 @@ def validate_snapshot(doc, source, run, cid, cmd, github_run, attempt):
     return values["tenant-a"]
 
 
-def validate_observer(evidence, source, run, tenant, start, assertion, spid, conn):
+def finite_ms(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def matched_samples(samples, spid, conn, window_start, window_end):
+    # Count sample records, not rows. Do not attribute later pooled/reused
+    # connections to the original request. Sampling intervals are observations,
+    # not proof that a wait or CPU delta caused the browser failure.
+    return sum(1 for sample in samples
+               if window_start <= time(sample["utc"]) and time(sample["startedUtc"]) <= window_end
+               and any(row.get("spid") == spid and str(row.get("connectionId")).lower() == conn.lower()
+                       for row in sample.get("rows", [])))
+
+
+def sql_attribution(matched, window_ms, assertion_passed):
+    if matched > 0:
+        return "MATCHED_SAMPLES_NOT_CAUSAL"
+    if assertion_passed and window_ms < 250:
+        return "SHORT_SUCCESS_NO_MATCHED_SAMPLE"
+    return "INCOMPLETE_NO_MATCHED_SQL_SAMPLE"
+
+
+def abort_attribution(end, tx, stages):
+    # Callback observation is not the originating browser abort or exact
+    # cancellation onset. Only compare same-API monotonic markers here.
+    witness = tx.get("abortWitness")
+    terminal = end.get("requestAborted")
+    if (not isinstance(witness, dict) or witness.get("registered") is not True
+            or type(witness.get("alreadyRequestedAtRegistration")) is not bool or type(terminal) is not bool
+            or not finite_ms(end.get("elapsedMs")) or "callback" not in witness):
+        return {"status": "INCOMPLETE_ABORT_WITNESS"}
+    callback = witness["callback"]
+    preexisting = witness["alreadyRequestedAtRegistration"]
+    if callback is None:
+        status = "INCOMPLETE_ABORT_CALLBACK_MISSING" if terminal or preexisting else "NO_ABORT_OBSERVED"
+        return {"status": status}
+    if (not isinstance(callback, dict) or not terminal or not finite_ms(callback.get("elapsedMs"))
+            or callback["elapsedMs"] > end["elapsedMs"]):
+        return {"status": "INCOMPLETE_ABORT_CALLBACK_INVALID"}
+    try:
+        if time(callback["utc"]).utcoffset() is None:
+            raise ValueError("naive")
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return {"status": "INCOMPLETE_ABORT_CALLBACK_INVALID"}
+    fault = next((s for s in stages if s.get("phase") in ("fault", "request_fault")), None)
+    if fault is None:
+        order = "NO_FAULT_OBSERVED"
+    elif callback["elapsedMs"] < fault["elapsedMs"]:
+        order = "CALLBACK_BEFORE_FAULT"
+    elif callback["elapsedMs"] > fault["elapsedMs"]:
+        order = "CALLBACK_AFTER_FAULT"
+    else:
+        order = "SAME_MONOTONIC_TIME"
+    return {"status": "PREEXISTING_ABORT" if preexisting else "ABORT_CALLBACK_OBSERVED",
+            "callbackUtc": callback["utc"], "callbackElapsedMs": callback["elapsedMs"],
+            "firstFaultElapsedMs": fault["elapsedMs"] if fault is not None else None,
+            "faultOrder": order}
+
+
+def validate_observer(evidence, source, run, tenant, start, assertion, spid, conn, window_start, window_end):
     stem = "d2-peer-shipto-" + tenant
     log = rows(evidence / (stem + "-sql.ndjson"))
     first = exactly([r for r in log if r.get("event") == "start"], "observer_start")
@@ -111,10 +171,10 @@ def validate_observer(evidence, source, run, tenant, start, assertion, spid, con
     samples = [r for r in log if r.get("event") == "sample"]
     if not samples or any(r.get("truncated") is not False for r in samples) or any(r.get("event") in ("sampleUnavailable", "unavailable") for r in log):
         raise ValueError("observer_gap")
-    if not any(time(r["utc"]) <= time(start["observedUtc"]) for r in samples) or not any(time(r["utc"]) >= time(assertion["observedUtc"]) for r in samples):
+    if (not any(time(r["utc"]) <= min(time(start["observedUtc"]), window_start) for r in samples)
+            or not any(time(r["utc"]) >= max(time(assertion["observedUtc"]), window_end) for r in samples)):
         raise ValueError("observer_does_not_bracket")
-    return sum(1 for r in samples for x in r.get("rows", [])
-               if x.get("spid") == spid and str(x.get("connectionId")).lower() == conn.lower())
+    return matched_samples(samples, spid, conn, window_start, window_end)
 
 
 def validate(root, receipt):
@@ -179,18 +239,38 @@ def validate(root, receipt):
     if type(spid) is not int or spid <= 0 or not isinstance(conn, str) or not GUID.fullmatch(conn):
         raise ValueError("sql_connection")
     stages = tx.get("stages", [])
-    if not stages or any(a.get("elapsedMs", -1) > b.get("elapsedMs", -1) for a, b in zip(stages, stages[1:])):
+    if (not stages or any(not finite_ms(s.get("elapsedMs")) for s in stages)
+            or any(a["elapsedMs"] > b["elapsedMs"] for a, b in zip(stages, stages[1:]))):
         raise ValueError("transaction_stages")
     committed = any(r.get("phase") == "commit_returned" for r in stages)
     if assertion["phase"] == "assertion-pass" and (not committed or counts != (1, 1, 1, 1) or end.get("faulted") is not False):
         raise ValueError("successful_shipto_not_reconciled")
-    matched = validate_observer(evidence, source, run, "tenant-a", start, assertion, spid, conn)
-    validate_observer(evidence, source, run, "tenant-b", start, assertion, spid, conn)
+    opened = phase(stages, "connection_open")
+    terminal = next((s for s in stages if s.get("phase") in ("commit_returned", "fault", "request_fault")), None)
+    if terminal is None or terminal["elapsedMs"] < opened["elapsedMs"]:
+        raise ValueError("sql_window")
+    window_start, window_end = time(opened["utc"]), time(terminal["utc"])
+    if window_end < window_start:
+        raise ValueError("sql_window")
+    window_ms = terminal["elapsedMs"] - opened["elapsedMs"]
+    matched = validate_observer(evidence, source, run, "tenant-a", start, assertion, spid, conn, window_start, window_end)
+    peer_matched = validate_observer(evidence, source, run, "tenant-b", start, assertion, spid, conn, window_start, window_end)
+    attribution = sql_attribution(matched, window_ms, assertion["phase"] == "assertion-pass")
+    abort = abort_attribution(end, tx, stages)
+    gaps = []
+    if attribution.startswith("INCOMPLETE"):
+        gaps.append(attribution)
+    if abort["status"].startswith("INCOMPLETE"):
+        gaps.append(abort["status"])
+    if peer_matched:
+        gaps.append("UNEXPECTED_PEER_SQL_SAMPLE")
     # A fast SQL operation can fall between samples; zero rows never proves rollback.
     state = "COMMIT_RETURNED_MATCHED" if committed and counts == (1, 1, 1, 1) else "OBSERVATION_ONLY_ROLLBACK_UNPROVEN"
-    return {"runId": run, "scenario": outcome, "diagnostics": "CAPTURED",
-            "correlation": cid, "commandId": cmd, "snapshotCounts": counts, "spid": spid,
-            "matchedSqlSamples": matched, "transactionDisposition": state, "causality": "UNCONFIRMED"}
+    return {"runId": run, "scenario": outcome, "diagnostics": "INCOMPLETE" if gaps else "CAPTURED",
+            "diagnosticGaps": gaps, "correlation": cid, "commandId": cmd, "snapshotCounts": counts,
+            "spid": spid, "clientConnectionId": conn, "sqlWindowMs": window_ms,
+            "matchedSqlSamples": matched, "peerMatchedSqlSamples": peer_matched, "sqlAttribution": attribution,
+            "abortAttribution": abort, "transactionDisposition": state, "causality": "UNCONFIRMED"}
 
 
 def main():
@@ -200,7 +280,7 @@ def main():
         receipt = read(root / "TestResults/c3-shipto-comparison.json")
         result.update({key: receipt.get(key) for key in ("sourceHead", "checkout", "run", "attempt", "arm", "iteration", "scenarioOutcome")})
         result.update(validate(root, receipt))
-        code = 0
+        code = 1 if result["diagnostics"] == "INCOMPLETE" else 0
     except Exception as exc:
         result["reason"] = str(exc) if isinstance(exc, ValueError) and re.fullmatch(r"[a-z_\-]+", str(exc)) else type(exc).__name__
         code = 1

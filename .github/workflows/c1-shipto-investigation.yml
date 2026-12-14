@@ -104,7 +104,7 @@ jobs:
         working-directory: web
         run: npx playwright install chromium
       - name: Regression for C3 evidence validator
-        run: python -B -m unittest discover -s tests/ci -p test_verify_c3_shipto_evidence.py
+        run: python -B -m unittest discover -v -s tests/ci -p test_verify_c3_shipto_evidence.py
       - name: Verify fixed observer scope and transaction opt-in
         shell: pwsh
         run: |
