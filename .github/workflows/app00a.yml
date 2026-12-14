@@ -830,6 +830,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B tools/verify_b01e4_sale_safety.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fail closed on B01E.4 CASE work candidate SQL receipts
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests/ci -p test_b01e4_case_work.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/verify_b01e4_case_work.py --source "${{ github.event.pull_request.head.sha || github.sha }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Fail closed on B01D raw lot sale, return and TCP recovery
         run: python -B tools/verify_b01d_sql.py --mode core --source "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Fail closed on B01E.1 signed daily close raw evidence
