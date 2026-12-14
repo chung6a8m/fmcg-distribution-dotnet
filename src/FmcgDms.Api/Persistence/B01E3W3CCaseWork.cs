@@ -229,21 +229,46 @@ internal static class B01E3W3CCaseWork
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    private static void RequireEnabled(TenantConnections connections)
+    private static void RequireEnabled(TenantConnections connections,ClaimsPrincipal user)
     {
-        if (!Enabled(connections))
+        string[] roles=user.FindAll("synthetic_role").Select(c=>c.Value).ToArray();
+        if (connections.UsesTrialCaseWork)
+        {
+            if (roles.Length!=1 || !App03TrialCaseIdentity.IsWorkPurpose(roles[0]))
+                throw new UnauthorizedAccessException("Explicit signed CASE work identity required.");
+        }
+        else if (!Enabled(connections) || roles.Any(App03TrialCaseIdentity.IsPurpose))
             throw new UnauthorizedAccessException("Owned ordinary W3C successor required.");
+    }
+
+    // The mapped role exists only in this local service principal, after the
+    // live SQL provenance/grant/scope check in the very transaction doing work.
+    // Do not mutate HttpContext.User or make this role available to other routes.
+    private static async Task<(ClaimsPrincipal User,Guid? Trip)> WorkScope(
+        TenantConnections connections,SqlConnection db,SqlTransaction tx,ClaimsPrincipal user,
+        Guid? requestedTrip,CancellationToken ct)
+    {
+        if (!connections.UsesTrialCaseWork) return (user,null);
+        var scope=await connections.AuthorizeTrialCaseWork(db,tx,user,ct);
+        if (requestedTrip.HasValue && requestedTrip.Value!=scope.TripId)
+            throw new UnauthorizedAccessException("Signed CASE work trip differs.");
+        var claims=user.Claims.Where(c=>c.Type!="synthetic_role")
+            .Append(new Claim("synthetic_role",scope.RoleCode));
+        return (new ClaimsPrincipal(new ClaimsIdentity(claims,"ScopedTrialCaseWork")),scope.TripId);
     }
 
     internal static async Task<WorkItem[]> List(TenantConnections connections,ClaimsPrincipal user,CancellationToken ct)
     {
-        RequireEnabled(connections);
+        RequireEnabled(connections,user);
         string tenant=App02a3Sql.Tenant(user),actor=App02a3Sql.Actor(user);
-        string[] roles=Roles.Where(role=>user.HasClaim("synthetic_role",role)).ToArray();
-        if (roles.Length==0) throw new UnauthorizedAccessException("W3C work role required.");
         await using var db=await connections.OpenApp02c4Async(user,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
-        var rows=(await db.QueryAsync<CaseRow>(App02a3Sql.Cmd(CaseSql + """
+        var scope=await WorkScope(connections,db,tx,user,null,ct);
+        user=scope.User;
+        string[] roles=Roles.Where(role=>user.HasClaim("synthetic_role",role)).ToArray();
+        if (roles.Length==0) throw new UnauthorizedAccessException("W3C work role required.");
+        var rows=(await db.QueryAsync<CaseRow>(App02a3Sql.Cmd(CaseSql +
+            (scope.Trip.HasValue ? " AND c.TripId=@ScopeTrip " : "") + """
             
             AND EXISTS(SELECT 1 FROM dbo.App05TripOperator s WITH(HOLDLOCK)
                 JOIN dbo.App02ActorRoleGrant g WITH(HOLDLOCK)
@@ -252,7 +277,7 @@ internal static class B01E3W3CCaseWork
                     AND s.IsActive=1 AND g.IsActive=1 AND g.RoleCode IN @Roles
                     AND (g.RoleCode<>'trip_assignee' OR c.Assignee=@Actor))
             ORDER BY c.DueAt,c.CaseId
-            """,new { Tenant=tenant,Actor=actor,Roles=roles },tx,ct))).ToArray();
+            """,new { Tenant=tenant,Actor=actor,Roles=roles,ScopeTrip=scope.Trip },tx,ct))).ToArray();
         var result=new List<WorkItem>();
         foreach (var row in rows) result.Add(await View(db,tx,tenant,row,user,actor,ct));
         await tx.CommitAsync(ct);
@@ -262,7 +287,7 @@ internal static class B01E3W3CCaseWork
     internal static async Task<W3CCaseWorkResult> Record(TenantConnections connections,ClaimsPrincipal user,
         W3CCaseWorkInput input,CancellationToken ct)
     {
-        RequireEnabled(connections);
+        RequireEnabled(connections,user);
         string tenant=App02a3Sql.Tenant(user),actor=App02a3Sql.Actor(user);
         string? role=Role(input.Kind);
         W3CCaseWorkResult Reject(string code) => new("REJECTED",code,input.CommandId,input.CaseId,null,false);
@@ -270,12 +295,16 @@ internal static class B01E3W3CCaseWork
             || !Present(input.Reason,512) || !Present(input.EvidenceRef,256)
             || (input.Kind==Report ? input.ParentId is not null : input.ParentId is null || input.ParentId==Guid.Empty))
             return Reject("W3C_WORK_INPUT_INVALID");
-        if (!user.HasClaim("synthetic_role",role)) throw new UnauthorizedAccessException("W3C work role required.");
+        if (connections.UsesTrialCaseWork
+            ? App03TrialCaseIdentity.WorkRole(user.FindFirst("synthetic_role")!.Value)!=role
+            : !user.HasClaim("synthetic_role",role))
+            throw new UnauthorizedAccessException("W3C work role required.");
         byte[] hash=SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input));
         await using var db=await connections.OpenApp02c4Async(user,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
         await App02a3Sql.Lock(db,tx,App02a3Sql.IdentityLock(tenant,"W3C-WORK:"+actor,input.CommandId.ToString("N")),ct);
         await App02a3Sql.Lock(db,tx,"APP01C:TRIP:"+tenant+":"+input.TripId.ToString("N"),ct);
+        user=(await WorkScope(connections,db,tx,user,input.TripId,ct)).User;
         var row=await GetCase(db,tx,tenant,input.TripId,input.CaseId,ct);
         if (!await HasRole(db,tx,tenant,row,user,actor,role,ct))
             throw new UnauthorizedAccessException("Current W3C case scope required.");
@@ -313,10 +342,11 @@ internal static class B01E3W3CCaseWork
     internal static async Task<W3CCaseWorkResult?> Lookup(TenantConnections connections,ClaimsPrincipal user,
         Guid trip,Guid id,Guid command,CancellationToken ct)
     {
-        RequireEnabled(connections);
+        RequireEnabled(connections,user);
         string tenant=App02a3Sql.Tenant(user),actor=App02a3Sql.Actor(user);
         await using var db=await connections.OpenApp02c4Async(user,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+        user=(await WorkScope(connections,db,tx,user,trip,ct)).User;
         var row=await GetCase(db,tx,tenant,trip,id,ct);
         if (!(await HasRole(db,tx,tenant,row,user,actor,AssigneeRole,ct)
             || await HasRole(db,tx,tenant,row,user,actor,MakerRole,ct)

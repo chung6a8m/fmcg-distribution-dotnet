@@ -1,3 +1,4 @@
+using System.Data;
 using System.Security.Claims;
 using Dapper;
 using FmcgDms.Api.Tenancy;
@@ -5,19 +6,48 @@ using Microsoft.Data.SqlClient;
 
 namespace FmcgDms.Api.Persistence;
 
-// Purpose-specific signed PREPARATION identity. It never conveys the business
-// cashier_supervisor / case_checker claims or opens CASE work routes.
+// Purpose-specific signed identities. Preparation remains read-only. The
+// separate CASE work candidate can resolve an authority only inside its own
+// transaction, never by attaching a general business role to the bearer.
 internal static class App03TrialCaseIdentity
 {
     internal const string MakerPurpose = "trial_case_maker";
     internal const string CheckerPurpose = "trial_case_checker";
     internal const string SourceKey = "App03:TrialPreparationSource";
     internal const string ModeKey = "App03:TrialPreparationMode";
-    internal static bool IsPurpose(string role) => role is MakerPurpose or CheckerPurpose;
+    internal const string WorkMakerPurpose = "trial_case_work_maker";
+    internal const string WorkCheckerPurpose = "trial_case_work_checker";
+    internal static bool IsWorkPurpose(string role) => role is WorkMakerPurpose or WorkCheckerPurpose;
+    internal static bool IsPurpose(string role) => role is MakerPurpose or CheckerPurpose || IsWorkPurpose(role);
+
+    internal static bool AllowsRequest(string[] roles, string method, string? path, bool workConfigured)
+    {
+        if (roles.Length != 1 || !IsPurpose(roles[0])) return false;
+        bool work = IsWorkPurpose(roles[0]);
+        if (work && !workConfigured) return false;
+        if (method == "GET" && path == "/api/synthetic/app03/session") return true;
+        if (!work || path is null) return false;
+        const string prefix = "/api/synthetic/app02d3/case-work";
+        if (method == "GET" && path == prefix) return true;
+        if (method == "POST" && path == prefix + "/actions") return true;
+        if (method != "GET" || !path.StartsWith(prefix + "/", StringComparison.Ordinal)) return false;
+        string[] parts = path[(prefix.Length+1)..].Split('/');
+        return parts.Length == 4 && parts[2] == "commands" &&
+            Guid.TryParseExact(parts[0], "D", out var trip) && trip != Guid.Empty &&
+            Guid.TryParseExact(parts[1], "D", out var id) && id != Guid.Empty &&
+            Guid.TryParseExact(parts[3], "D", out var command) && command != Guid.Empty;
+    }
+
+    internal static string? WorkRole(string purpose) => purpose switch
+    {
+        WorkMakerPurpose => "cashier_supervisor",
+        WorkCheckerPurpose => "case_checker",
+        _ => null
+    };
     internal sealed record Option(Guid TripId, string ActorId, string Purpose, string RoleCode);
 
     internal static async Task<Option[]> ReadEligible(SqlConnection db, string tenant, string runId,
-        string source, string mode, DateTime day, CancellationToken ct)
+        string source, string mode, DateTime day, CancellationToken ct, SqlTransaction? tx = null)
     {
         if (tenant is not ("tenant-a" or "tenant-b") ||
             mode is not ("CashOnlyB" or "MixedAB") || source.Length != 40 ||
@@ -31,7 +61,7 @@ internal static class App03TrialCaseIdentity
                 AND OBJECT_ID(N'dbo.LocalApp03TrialCaseRoleProvision',N'U') IS NOT NULL
                 AND OBJECT_ID(N'dbo.LocalApp03Session',N'U') IS NOT NULL
                 AND OBJECT_ID(N'dbo.LocalDemoOwner',N'U') IS NOT NULL THEN 1 ELSE 0 END
-            """, cancellationToken:ct));
+            """, transaction:tx, cancellationToken:ct));
         if (present != 1) return [];
         // Local preparation metadata uses the database default collation; business
         // identity columns may use BIN2. Explicit ordinal comparisons at every
@@ -64,8 +94,24 @@ internal static class App03TrialCaseIdentity
                 AND (SELECT COUNT(*) FROM dbo.App05TripOperator o
                     WHERE o.TenantId=@Tenant AND o.ActorId COLLATE Latin1_General_100_BIN2=v.ActorId)=1
             ORDER BY p.TripId,v.Purpose
-            """,args,cancellationToken:ct))).ToArray();
+            """,args,tx,cancellationToken:ct))).ToArray();
         return rows.Where(r=>r.ActorId==("trial-case-"+(r.Purpose==MakerPurpose?"maker-":"checker-")+r.TripId.ToString("N"))).ToArray();
+    }
+
+    internal static async Task<Option> RequireWorkScope(SqlConnection db, SqlTransaction tx,
+        B01E4TrialCaseAdmission.Binding? binding, ClaimsPrincipal user, DateTime day, CancellationToken ct)
+    {
+        string[] roles = user.FindAll("synthetic_role").Select(c=>c.Value).ToArray();
+        if (binding is not { Work:true } || roles.Length != 1 || WorkRole(roles[0]) is not string role)
+            throw new UnauthorizedAccessException("Explicit signed CASE work authority required.");
+        string tenant=App02a3Sql.Tenant(user),actor=App02a3Sql.Actor(user);
+        await B01E4TrialCaseAdmission.VerifyBinding(db,tx,binding,tenant,ct);
+        var matches=(await ReadEligible(db,tenant,binding.Nonce,binding.Source,binding.Mode,day,ct,tx))
+            .Where(r=>r.ActorId==actor && r.RoleCode==role &&
+                r.Purpose==(role=="cashier_supervisor"?MakerPurpose:CheckerPurpose)).ToArray();
+        if (matches.Length!=1)
+            throw new UnauthorizedAccessException("Current provisioned CASE trip and live role required.");
+        return matches[0];
     }
 
     internal static async Task<IResult> Session(TenantConnections connections, IConfiguration config,
@@ -80,6 +126,21 @@ internal static class App03TrialCaseIdentity
         string tenant=App02a3Sql.Tenant(user),actor=App02a3Sql.Actor(user);
         DateTime day=App02c6Clock.Read(clock).AddHours(7).Date;
         await using var db=await connections.OpenApp02c4Async(user,ct);
+        if (IsWorkPurpose(roles[0]))
+        {
+            await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+            var work=await connections.AuthorizeTrialCaseWork(db,tx,user,ct);
+            await tx.CommitAsync(ct);
+            return Results.Ok(new
+            {
+                TenantId=tenant,ActorId=actor,SessionId=run,
+                Sales=false,Warehouse=false,ReturnRole=(string?)null,
+                CashDiscrepancyWork=true,OwnerBLotWarehouse=false,OwnerBAddressBinding=false,
+                OwnerBCashProposal=false,OwnerBCashChecker=false,
+                BusinessDate=DateOnly.FromDateTime(day),ExpiresAt=expiresAt,
+                TrialCaseWork=new {work.TripId,work.RoleCode,Mode=mode}
+            });
+        }
         var matches=(await ReadEligible(db,tenant,run,source,mode,day,ct))
             .Where(r=>r.ActorId==actor && r.Purpose==roles[0]).ToArray();
         if (matches.Length!=1) return Results.Forbid();
