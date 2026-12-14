@@ -79,8 +79,16 @@ public sealed partial class B01BCommandJourneyTests
     public Task B01E4_ordinary_sale_negative_rollback_and_service_recovery(string tenant) =>
         VerifyW3AOwnedJourney(tenant, raceOnly: false, saleSafetyOnly: true);
 
+    [Theory]
+    [InlineData("tenant-a","CashOnlyB")]
+    [InlineData("tenant-b","CashOnlyB")]
+    [InlineData("tenant-a","MixedAB")]
+    [InlineData("tenant-b","MixedAB")]
+    public Task B01E4_case_work_candidate_scope_and_append_only_service(string tenant,string mode) =>
+        VerifyW3AOwnedJourney(tenant,raceOnly:false,trialCaseMode:mode);
+
     private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly, bool ownerQuotaRaceOnly = false,
-        bool saleSafetyOnly = false)
+        bool saleSafetyOnly = false,string? trialCaseMode = null)
     {
         await using var scratch = new SqlScratchFixture();
         await scratch.InitializeAsync();
@@ -494,11 +502,11 @@ public sealed partial class B01BCommandJourneyTests
             if (raceOnly)
                 await VerifyW3CCaseAcceptRace(scratch, connections, db, tenant, trip, peer);
             else
-                await VerifyW3CDiscrepancy(scratch, connections, db, tenant, trip, peer);
+                await VerifyW3CDiscrepancy(scratch, connections, db, tenant, trip, peer,trialCaseMode,clock);
         }
         finally
         {
-            if (!raceOnly && !ownerQuotaRaceOnly && !saleSafetyOnly)
+            if (!raceOnly && !ownerQuotaRaceOnly && !saleSafetyOnly && trialCaseMode is null)
                 await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3a-" + tenant,
                 new { schema = "B01E3_W3A_ATOMIC_CASH_SQL_V1", sourceHeadSha = FailureDiagnostics.Sha(
                     Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??

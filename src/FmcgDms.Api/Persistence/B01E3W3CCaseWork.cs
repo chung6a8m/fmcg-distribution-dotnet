@@ -299,6 +299,8 @@ internal static class B01E3W3CCaseWork
             ? App03TrialCaseIdentity.WorkRole(user.FindFirst("synthetic_role")!.Value)!=role
             : !user.HasClaim("synthetic_role",role))
             throw new UnauthorizedAccessException("W3C work role required.");
+        if (connections.UsesTrialCaseWork && !App03TrialCaseIdentity.WorkActorMatchesTrip(user,input.TripId))
+            throw new UnauthorizedAccessException("Signed CASE work trip differs.");
         byte[] hash=SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input));
         await using var db=await connections.OpenApp02c4Async(user,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
@@ -346,6 +348,8 @@ internal static class B01E3W3CCaseWork
         string tenant=App02a3Sql.Tenant(user),actor=App02a3Sql.Actor(user);
         await using var db=await connections.OpenApp02c4Async(user,ct);
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+        if (connections.UsesTrialCaseWork && !App03TrialCaseIdentity.WorkActorMatchesTrip(user,trip))
+            throw new UnauthorizedAccessException("Signed CASE work trip differs.");
         user=(await WorkScope(connections,db,tx,user,trip,ct)).User;
         var row=await GetCase(db,tx,tenant,trip,id,ct);
         if (!(await HasRole(db,tx,tenant,row,user,actor,AssigneeRole,ct)

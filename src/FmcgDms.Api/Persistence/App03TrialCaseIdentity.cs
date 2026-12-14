@@ -44,6 +44,14 @@ internal static class App03TrialCaseIdentity
         WorkCheckerPurpose => "case_checker",
         _ => null
     };
+    internal static bool WorkActorMatchesTrip(ClaimsPrincipal user, Guid trip)
+    {
+        string[] roles=user.FindAll("synthetic_role").Select(c=>c.Value).ToArray();
+        if (trip==Guid.Empty || roles.Length!=1 || !IsWorkPurpose(roles[0])) return false;
+        string expected="trial-case-"+(roles[0]==WorkMakerPurpose?"maker-":"checker-")+trip.ToString("N");
+        return string.Equals(App02a3Sql.Actor(user),expected,StringComparison.Ordinal);
+    }
+
     internal sealed record Option(Guid TripId, string ActorId, string Purpose, string RoleCode);
 
     internal static async Task<Option[]> ReadEligible(SqlConnection db, string tenant, string runId,

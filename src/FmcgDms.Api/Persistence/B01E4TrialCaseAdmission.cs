@@ -51,14 +51,25 @@ internal static class B01E4TrialCaseAdmission
             markers != (binding.Work ? 3 : 1))
             throw new UnauthorizedAccessException("Trial admission configuration and owned database markers differ.");
 
+        bool ownedTables=await db.ExecuteScalarAsync<bool>(new CommandDefinition("""
+            SELECT CONVERT(bit,CASE WHEN OBJECT_ID(N'dbo.LocalDemoOwner',N'U') IS NOT NULL
+                AND OBJECT_ID(N'dbo.App00ScratchMarker',N'U') IS NOT NULL
+                AND OBJECT_ID(N'dbo.LocalApp03Session',N'U') IS NOT NULL
+                AND OBJECT_ID(N'dbo.AppTenantBinding',N'U') IS NOT NULL THEN 1 ELSE 0 END);
+            """,transaction:tx,cancellationToken:ct));
+        if (!ownedTables) throw new UnauthorizedAccessException("Trial ownership markers missing.");
         var args = new { Tenant=tenant, RunId=binding.Nonce, binding.Source, binding.Mode,
             Name="Fmcg_App00_"+binding.Nonce+"_"+(tenant=="tenant-a"?"A":"B"), Version };
         int valid = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
             SELECT CASE WHEN DB_NAME() COLLATE Latin1_General_100_BIN2=@Name
+                AND (SELECT COUNT(*) FROM dbo.LocalDemoOwner)=1
                 AND EXISTS(SELECT 1 FROM dbo.LocalDemoOwner WHERE RunId COLLATE Latin1_General_100_BIN2=@RunId)
+                AND (SELECT COUNT(*) FROM dbo.App00ScratchMarker)=1
                 AND EXISTS(SELECT 1 FROM dbo.App00ScratchMarker WHERE Nonce COLLATE Latin1_General_100_BIN2=@RunId)
+                AND (SELECT COUNT(*) FROM dbo.LocalApp03Session)=1
                 AND EXISTS(SELECT 1 FROM dbo.LocalApp03Session WHERE RunId COLLATE Latin1_General_100_BIN2=@RunId
-                    AND TenantId COLLATE Latin1_General_100_BIN2=@Tenant)
+                    AND TenantId COLLATE Latin1_General_100_BIN2=@Tenant
+                    AND DATALENGTH(TenantId)=DATALENGTH(CONVERT(nvarchar(64),@Tenant)))
                 AND EXISTS(SELECT 1 FROM dbo.AppTenantBinding WHERE Slot=1
                     AND TenantId COLLATE Latin1_General_100_BIN2=@Tenant)
                 AND (SELECT COUNT(*) FROM dbo.LocalApp03OwnerTrialPreparation)=1
