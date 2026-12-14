@@ -43,7 +43,8 @@ internal static class B01E4PreparationEvidence
         DevF01Evidence.TableState[] AfterReplay, bool RevokedRetryDenied, bool RevocationPersisted);
     private sealed record SignedCaseProof(string Tenant, Guid TripId, JsonElement Maker, JsonElement Checker,
         int[] MakerGuards, int[] CheckerGuards, bool PeerTripDenied, bool UnknownTripDenied,
-        int RevokedStatus, bool RevokedIssueDenied, int[] OldTokenStatuses, bool OldDayIssueDenied);
+        int RevokedStatus, bool RevokedIssueDenied, int ScopeRevokedStatus, bool ScopeRevokedIssueDenied,
+        bool ScopeRevocationPersisted, int[] OldTokenStatuses, bool OldDayIssueDenied);
     private sealed record Stage(string Phase, DateTime ClockUtc, string WebOrigin, int ApiPid, int VitePid,
         long ApiStartUtcTicks, long ViteStartUtcTicks, long ApiExitUtcTicks, long ViteExitUtcTicks,
         DatabaseIdentity[] BeforeDatabases, DatabaseIdentity[] AfterDatabases,
@@ -196,8 +197,16 @@ internal static class B01E4PreparationEvidence
                 var active = await db.QuerySingleAsync<bool>(new CommandDefinition("""
                     SELECT IsActive FROM dbo.App02ActorRoleGrant WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
                     """, new { proof.Tenant, Checker=App03TrialCaseRoles.Checker(proof.TripId) }, cancellationToken:ct));
-                Require(!active, "Resume or NextDay reactivated checker.");
+                var makerScopeActive = await db.QuerySingleAsync<bool>(new CommandDefinition("""
+                    SELECT IsActive FROM dbo.App05TripOperator
+                    WHERE TenantId=@Tenant AND ActorId=@Maker AND TripId=@Trip
+                    """, new { proof.Tenant, Maker=App03TrialCaseRoles.Maker(proof.TripId), Trip=proof.TripId },
+                    cancellationToken:ct));
+                Require(!active && !makerScopeActive, "Resume or NextDay reactivated a revoked role or trip scope.");
                 caseProofs[i] = proof with { RevocationPersisted = true };
+                int signedIndex = signedCases.FindIndex(p => p.Tenant == proof.Tenant);
+                Require(signedIndex >= 0, "Missing signed CASE identity proof.");
+                signedCases[signedIndex] = signedCases[signedIndex] with { ScopeRevocationPersisted = true };
             }
             await File.WriteAllTextAsync(Path.Combine(output,"case-role-provision.json"),
                 JsonSerializer.Serialize(caseProofs,Json),ct);
@@ -326,7 +335,9 @@ internal static class B01E4PreparationEvidence
             var body=doc.RootElement.Clone();
             var identity=body.GetProperty("trialCasePreparation");
             Require(body.GetProperty("tenantId").GetString()==tenant && body.GetProperty("actorId").GetString()==actor
-                && body.GetProperty("sessionId").GetString()==run.Id && identity.GetProperty("tripId").GetGuid()==trip
+                && body.GetProperty("sessionId").GetString()==run.Id
+                && body.GetProperty("businessDate").GetString()==firstDay.ToString("yyyy-MM-dd")
+                && identity.GetProperty("tripId").GetGuid()==trip
                 && identity.GetProperty("roleCode").GetString()==role && identity.GetProperty("mode").GetString()==mode
                 && identity.GetProperty("admission").GetString()=="DISABLED"
                 && !body.GetProperty("sales").GetBoolean() && !body.GetProperty("warehouse").GetBoolean()
@@ -409,8 +420,24 @@ internal static class B01E4PreparationEvidence
                     bool peerDenied=await issue($"case-maker {peer} {trip:D}") is null;
                     bool unknownDenied=await issue($"case-checker {tenant} {Guid.NewGuid():D}") is null;
                     Require(peerDenied&&unknownDenied,"Selector issued out-of-scope credential.");
-                    // Scratch test only: prove existing signed checker loses access immediately.
+                    // Scratch test only: revoke the Maker trip assignment while leaving its
+                    // role grant live, then independently revoke the Checker role grant.
                     await using var db=new SqlConnection(run.Connection(tenant));
+                    Require(await db.ExecuteAsync(new CommandDefinition("""
+                        UPDATE dbo.App05TripOperator SET IsActive=0
+                        WHERE TenantId=@Tenant AND ActorId=@Maker AND TripId=@Trip AND IsActive=1
+                        """,new {Tenant=tenant,Maker=App03TrialCaseRoles.Maker(trip),Trip=trip},
+                        cancellationToken:ct))==1,"Expected one live Maker trip assignment.");
+                    int scopeRevokedStatus=await Status(host,maker,"/api/synthetic/app03/session",false);
+                    bool scopeRevokedIssueDenied=await issue(makerChoice) is null;
+                    Require(scopeRevokedStatus==403 && scopeRevokedIssueDenied,"Revoked trip scope still accepted.");
+                    Require(await db.QuerySingleAsync<int>(new CommandDefinition("""
+                        SELECT COUNT(*) FROM dbo.App02ActorRoleGrant
+                        WHERE TenantId=@Tenant AND ActorId=@Maker AND RoleCode='cashier_supervisor' AND IsActive=1
+                        """,new {Tenant=tenant,Maker=App03TrialCaseRoles.Maker(trip)},cancellationToken:ct))==1,
+                        "Maker role must remain active during trip-scope refusal.");
+                    // Checker role revocation is a separate live-authority witness.
+
                     Require(await db.ExecuteAsync(new CommandDefinition("""
                         UPDATE dbo.App02ActorRoleGrant SET IsActive=0
                         WHERE TenantId=@Tenant AND ActorId=@Checker AND RoleCode='case_checker'
@@ -420,7 +447,8 @@ internal static class B01E4PreparationEvidence
                     bool revokedIssueDenied=await issue(checkerChoice) is null;
                     Require(revokedStatus==403&&revokedIssueDenied,"Revoked identity still accepted.");
                     signedCases.Add(new(tenant,trip,makerIdentity,checkerIdentity,makerGuards.ToArray(),checkerGuards.ToArray(),
-                        peerDenied,unknownDenied,revokedStatus,revokedIssueDenied,[],false));
+                        peerDenied,unknownDenied,revokedStatus,revokedIssueDenied,
+                        scopeRevokedStatus,scopeRevokedIssueDenied,false,[],false));
                 }
             }
             if (phase=="next-day")

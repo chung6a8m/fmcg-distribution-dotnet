@@ -33,11 +33,14 @@ internal static class App03TrialCaseIdentity
                 AND OBJECT_ID(N'dbo.LocalDemoOwner',N'U') IS NOT NULL THEN 1 ELSE 0 END
             """, cancellationToken:ct));
         if (present != 1) return [];
+        // Local preparation metadata uses the database default collation; business
+        // identity columns may use BIN2. Explicit ordinal comparisons at every
+        // cross-table string equality avoid SQL 468 without changing DB collation.
         var rows = (await db.QueryAsync<Option>(new CommandDefinition("""
             SELECT p.TripId,v.ActorId,v.Purpose,v.RoleCode
             FROM dbo.LocalApp03TrialCaseRoleProvision p
             JOIN dbo.LocalApp03OwnerTrialPreparation m ON m.Slot=1
-            JOIN dbo.Trip t ON t.TenantId=p.TenantId AND t.Id=p.TripId
+            JOIN dbo.Trip t ON t.TenantId COLLATE Latin1_General_100_BIN2=p.TenantId AND t.Id=p.TripId
             CROSS APPLY (VALUES(p.MakerActor,'trial_case_maker','cashier_supervisor'),
                                 (p.CheckerActor,'trial_case_checker','case_checker')) v(ActorId,Purpose,RoleCode)
             WHERE DB_NAME()=@Name AND m.RunId=@RunId AND m.TenantId=@Tenant
@@ -53,13 +56,13 @@ internal static class App03TrialCaseIdentity
                 AND EXISTS(SELECT 1 FROM dbo.LocalApp05TripBootstrap WHERE TripId=p.TripId)
                 AND EXISTS(SELECT 1 FROM dbo.App02ActorRoleGrant g
                     WHERE g.TenantId=@Tenant AND g.ActorId COLLATE Latin1_General_100_BIN2=v.ActorId
-                        AND g.RoleCode=v.RoleCode AND g.IsActive=1 AND g.ChangedBy='b01e4-dev-case-provision')
+                        AND g.RoleCode COLLATE Latin1_General_100_BIN2=v.RoleCode AND g.IsActive=1 AND g.ChangedBy='b01e4-dev-case-provision')
                 AND (SELECT COUNT(*) FROM dbo.App02ActorRoleGrant g
-                    WHERE g.TenantId=@Tenant AND g.ActorId=v.ActorId)=1
+                    WHERE g.TenantId=@Tenant AND g.ActorId COLLATE Latin1_General_100_BIN2=v.ActorId)=1
                 AND EXISTS(SELECT 1 FROM dbo.App05TripOperator o
-                    WHERE o.TenantId=@Tenant AND o.TripId=p.TripId AND o.ActorId=v.ActorId AND o.IsActive=1)
+                    WHERE o.TenantId=@Tenant AND o.TripId=p.TripId AND o.ActorId COLLATE Latin1_General_100_BIN2=v.ActorId AND o.IsActive=1)
                 AND (SELECT COUNT(*) FROM dbo.App05TripOperator o
-                    WHERE o.TenantId=@Tenant AND o.ActorId=v.ActorId)=1
+                    WHERE o.TenantId=@Tenant AND o.ActorId COLLATE Latin1_General_100_BIN2=v.ActorId)=1
             ORDER BY p.TripId,v.Purpose
             """,args,cancellationToken:ct))).ToArray();
         return rows.Where(r=>r.ActorId==("trial-case-"+(r.Purpose==MakerPurpose?"maker-":"checker-")+r.TripId.ToString("N"))).ToArray();

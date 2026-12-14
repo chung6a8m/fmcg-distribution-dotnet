@@ -136,6 +136,7 @@ def verify(folder, source, head, run_id, attempt):
             body=p[label]
             need(body["tenantId"]==tenant and body["sessionId"]==nonce
                  and body["actorId"]=="trial-case-"+label+"-"+trip.replace("-","")
+                 and body["businessDate"]=="2026-11-23"
                  and body["trialCasePreparation"]==dict(tripId=trip,roleCode=role,mode=mode,admission="DISABLED")
                  and body["returnRole"] is None and all(body[k] is False for k in
                     ("sales","warehouse","cashDiscrepancyWork","ownerBLotWarehouse","ownerBAddressBinding",
@@ -143,6 +144,8 @@ def verify(folder, source, head, run_id, attempt):
                  and p[label+"Guards"]==[401]*4,"signed role or guard mismatch")
         need(p["peerTripDenied"] is True and p["unknownTripDenied"] is True
              and p["revokedStatus"]==403 and p["revokedIssueDenied"] is True
+             and p["scopeRevokedStatus"]==403 and p["scopeRevokedIssueDenied"] is True
+             and p["scopeRevocationPersisted"] is True
              and p["oldTokenStatuses"]==[401,401] and p["oldDayIssueDenied"] is True,"signed denial inventory")
     return nonce
 

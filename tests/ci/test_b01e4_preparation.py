@@ -43,14 +43,15 @@ class PreparationGateTests(unittest.TestCase):
         self.receipt = dict(schema="B01E4_PREPARATION_LIFECYCLE_V1", mode="CashOnlyB",
             caseProofs=proofs,
             signedCases=[dict(tenant=p["tenant"],tripId=p["tripId"],
-                maker=dict(tenantId=p["tenant"],sessionId=self.folder.name,actorId=p["grants"][0]["actorId"],
+                maker=dict(tenantId=p["tenant"],sessionId=self.folder.name,actorId=p["grants"][0]["actorId"],businessDate="2026-11-23",
                            trialCasePreparation=dict(tripId=p["tripId"],roleCode="cashier_supervisor",mode="CashOnlyB",admission="DISABLED"),
                            returnRole=None,**{k:False for k in ("sales","warehouse","cashDiscrepancyWork","ownerBLotWarehouse","ownerBAddressBinding","ownerBCashProposal","ownerBCashChecker")}),
-                checker=dict(tenantId=p["tenant"],sessionId=self.folder.name,actorId=p["grants"][1]["actorId"],
+                checker=dict(tenantId=p["tenant"],sessionId=self.folder.name,actorId=p["grants"][1]["actorId"],businessDate="2026-11-23",
                            trialCasePreparation=dict(tripId=p["tripId"],roleCode="case_checker",mode="CashOnlyB",admission="DISABLED"),
                            returnRole=None,**{k:False for k in ("sales","warehouse","cashDiscrepancyWork","ownerBLotWarehouse","ownerBAddressBinding","ownerBCashProposal","ownerBCashChecker")}),
                 makerGuards=[401]*4,checkerGuards=[401]*4,peerTripDenied=True,unknownTripDenied=True,
-                revokedStatus=403,revokedIssueDenied=True,oldTokenStatuses=[401]*2,oldDayIssueDenied=True)
+                revokedStatus=403,revokedIssueDenied=True,scopeRevokedStatus=403,scopeRevokedIssueDenied=True,
+                scopeRevocationPersisted=True,oldTokenStatuses=[401]*2,oldDayIssueDenied=True)
                 for p in proofs],
             runId=self.folder.name, source=self.source, sourceHeadSha=self.head,
             workflowRunId="1", workflowAttempt="2", status="PREPARATION_VERIFIED",
@@ -113,6 +114,10 @@ class PreparationGateTests(unittest.TestCase):
             lambda r: r["signedCases"][0]["checkerGuards"].__setitem__(0,200),
             lambda r: r["signedCases"][1].update(revokedStatus=200),
             lambda r: r["signedCases"][1].update(oldTokenStatuses=[401,200]),
+            lambda r: r["signedCases"][0]["maker"].update(businessDate="2026-11-24"),
+            lambda r: r["signedCases"][0].update(scopeRevokedStatus=200),
+            lambda r: r["signedCases"][0].update(scopeRevokedIssueDenied=False),
+            lambda r: r["signedCases"][1].update(scopeRevocationPersisted=False),
         ]
         original = copy.deepcopy(self.receipt)
         for i, mutate in enumerate(mutations):
