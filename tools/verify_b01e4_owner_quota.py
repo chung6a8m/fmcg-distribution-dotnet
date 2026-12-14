@@ -140,6 +140,69 @@ def verify_cross(cross, tenant, winner, winner_right, original_a, peer_digest, o
             and preserve.get("peerBefore")==peer_digest,"cross-operation preserved original A and peer")
 
 
+PAIR_NEGATIVES = {
+    "unapproved-pair": (1,[0,0,0,0,None,None,None,None,0,0]),
+    "receive-only": (1,[1,0,0,2,2,24000,None,None,0,0]),
+    "gift": (1,[1,1,1,2,2,24000,2,0,1,0]),
+}
+FIXTURE_NEGATIVES = {
+    "qa": {
+        "qa-received": (7,[6,72000,6,0,2,0,1,0,0]),
+        "qa-approved": (7,[6,72000,6,0,2,0,1,1,0]),
+    },
+    "expiry": {
+        "partial-expiry": (7,[10,120000,10,3,7,6,1]),
+        "full-expiry": (1,[10,120000,10,3,7,0,7]),
+    },
+}
+
+
+def verify_eligibility(rows, tenant, specs, ids):
+    require(isinstance(rows,list) and [row.get("stage") for row in rows]==list(specs),
+            "eligibility stage inventory")
+    scopes=set()
+    trips=set()
+    peer=None
+    cells=0
+    for row in rows:
+        quantity,expected=specs[row["stage"]]
+        require(row.get("tenant")==tenant and number(row.get("quantity"),quantity)
+                and row.get("status")=="REJECTED" and row.get("reasonCode")=="B01B_QUOTA_NOT_ELIGIBLE"
+                and row.get("sourceId","missing") is None and number(row.get("sourceCount"),0),
+                "ordinary eligibility disposition")
+        command=guid(row.get("commandId"))
+        require(command not in ids,"reused eligibility command")
+        ids.add(command)
+        scopes.add((guid(row.get("warehouseId")),guid(row.get("skuId"))))
+        trips.add(guid(row.get("tripId")))
+        for key in ("before","after"):
+            values=row.get(key)
+            require(isinstance(values,list) and len(values)==len(expected)
+                    and all(x is None if y is None else number(x,y) for x,y in zip(values,expected)),
+                    "eligibility independent literal facts")
+            cells+=len(expected)
+        require(digest_equal(row.get("beforeDigest"),row.get("afterDigest"))
+                and digest_equal(row.get("peerBefore"),row.get("peerAfter")),"eligibility effects/peer drift")
+        if peer is None: peer=row["peerBefore"]
+        require(peer==row["peerBefore"],"eligibility peer changed across stages")
+    require(len(scopes)==1 and len(trips)==(2 if "full-expiry" in specs else 1),"eligibility pair/trip scope")
+    return cells
+
+
+def verify_fixture_eligibility(receipt, source, checkout, run, attempt):
+    fixture=receipt.get("fixture")
+    tenant=receipt.get("tenant")
+    require(receipt.get("schema")=="B01E4_ORDINARY_EXISTING_FIXTURE_NEGATIVES_V1"
+            and receipt.get("scope")=="SERVICE_SQL_QUALIFICATION_ONLY"
+            and receipt.get("complete") is True and tenant in TENANTS and fixture in FIXTURE_NEGATIVES,
+            "eligibility fixture schema/scope")
+    require(receipt.get("sourceHeadSha")==source and receipt.get("workflowSha")==checkout
+            and receipt.get("runId")==run and receipt.get("attempt")==attempt,"eligibility fixture provenance")
+    require(isinstance(receipt.get("fixtureNonce"),str) and re.fullmatch("[a-f0-9]{32}",receipt["fixtureNonce"]),
+            "eligibility fixture nonce")
+    return verify_eligibility(receipt.get("proofs"),tenant,FIXTURE_NEGATIVES[fixture],set())
+
+
 def verify(receipt, source, checkout, run, attempt):
     require(receipt.get("schema") == "B01E4_ORDINARY_QUOTA_COMPETITION_V1"
             and receipt.get("scope") == "SERVICE_SQL_QUALIFICATION_ONLY", "schema/scope")
@@ -154,7 +217,7 @@ def verify(receipt, source, checkout, run, attempt):
     observations = receipt.get("observations")
     require(isinstance(observations, list) and all(isinstance(x, dict) for x in observations)
             and Counter(x.get("stage") for x in observations) ==
-            Counter({"before": 2, "after": 2, "outcomes": 1, "journal": 1, "negatives":1, "preservation": 1,"cross-operations":1}),
+            Counter({"before": 2, "after": 2, "outcomes": 1, "journal": 1, "negatives":1, "preservation": 1,"cross-operations":1,"eligibility":1}),
             "exact stage inventory")
     get = lambda stage: next(x for x in observations if x["stage"] == stage)
     commands = get("outcomes").get("commands")
@@ -248,9 +311,16 @@ def verify(receipt, source, checkout, run, attempt):
     require(digest_equal(preservation.get("beforeReplay"), preservation.get("afterReplay"))
             and digest_equal(preservation.get("peerBefore"), preservation.get("peerAfter")),
             "replay or peer SQL drift")
+    all_ids=ids|{guid(x["commandId"]) for x in commands}
     verify_cross(get("cross-operations"),receipt["tenant"],winner,
                  next(row["rightId"] for row in journal if row["status"]=="APPLIED"),a_before,
-                 preservation["peerBefore"],ids|{guid(x["commandId"]) for x in commands})
+                 preservation["peerBefore"],all_ids)
+    pair_rows=get("eligibility").get("rows")
+    require(verify_eligibility(pair_rows,receipt["tenant"],PAIR_NEGATIVES,all_ids)==60,
+            "pair eligibility cells")
+    require(all(row["skuId"]!=winner["skuId"] and row["warehouseId"]!=winner["warehouseId"]
+                and row["peerBefore"]==preservation["peerBefore"] for row in pair_rows),
+            "new pair and unchanged peer")
     require(cells == 80, "matrix completeness")
     return cells
 
@@ -269,7 +339,18 @@ def main():
     require(len({x.get("fixtureNonce") for x in receipts}) == 2, "reused nonce")
     cells = sum(verify(x, args.source, checkout, run, attempt) for x in receipts)
     require(cells == 160, "two-tenant literal matrix")
-    print("B01E.4: 2/2 ordinary service/SQL competition receipts, 160/160 race cells; 20 ordinary negative cases, 800 negative cells; 8 directed cross-operation cases, 320 additional SQL cells. NOT trial admission.")
+    eligibility_paths=sorted(Path("tests/FmcgDms.Api.Tests/bin/Release").glob(
+        "**/TestResults/LAB-E02/b01e4-owner-eligibility-*-tenant-*.json"))
+    require(len(eligibility_paths)==4,"exact QA/expiry eligibility receipt inventory")
+    eligibility=[json.loads(p.read_text(encoding="utf-8-sig"),parse_float=Decimal) for p in eligibility_paths]
+    require(Counter((x.get("fixture"),x.get("tenant")) for x in eligibility)==
+            Counter((fixture,tenant) for fixture in FIXTURE_NEGATIVES for tenant in TENANTS),
+            "QA/expiry two-tenant inventory")
+    require(len({x.get("fixtureNonce") for x in receipts+eligibility})==6,"separate scratch nonce inventory")
+    extra=sum(verify_fixture_eligibility(x,args.source,checkout,run,attempt) for x in eligibility)
+    require(extra==128,"QA/expiry literal cells")
+    print("B01E.4: 160 quota cells; 20 base negatives/800 cells; 8 directed cross-operations/320 cells; "
+          "14 eligibility negatives/248 cells (4 separate QA/expiry receipts). NOT trial admission.")
 
 
 if __name__ == "__main__":

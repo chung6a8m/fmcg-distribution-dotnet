@@ -59,7 +59,31 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
                      afterReplay="D"*64, peerBefore="E"*64, peerAfter="E"*64),
                 dict(stage="negatives",rows=negatives),
                 self.cross_fixture(g,hold),
+                dict(stage="eligibility",rows=self.eligibility_fixture(g,"tenant-a",gate.PAIR_NEGATIVES)),
             ])
+
+    @staticmethod
+    def eligibility_fixture(g,tenant,specs):
+        rows=[]
+        for i,(stage,(quantity,expected)) in enumerate(specs.items()):
+            rows.append(dict(stage=stage,tenant=tenant,commandId=g(200+i),
+                tripId=g(210+i if "full-expiry" in specs else 210),warehouseId=g(215),skuId=g(216),
+                quantity=quantity,status="REJECTED",reasonCode="B01B_QUOTA_NOT_ELIGIBLE",sourceId=None,
+                sourceCount=0,before=list(expected),after=list(expected),beforeDigest="A"*64,afterDigest="A"*64,
+                peerBefore="E"*64,peerAfter="E"*64))
+        return rows
+
+    def test_fixture_eligibility(self):
+        g=lambda n:str(uuid.UUID(int=n))
+        for fixture,expected in (("qa",36),("expiry",28)):
+            receipt=dict(schema="B01E4_ORDINARY_EXISTING_FIXTURE_NEGATIVES_V1",
+                scope="SERVICE_SQL_QUALIFICATION_ONLY",complete=True,fixture=fixture,tenant="tenant-b",
+                fixtureNonce="f"*32,sourceHeadSha="a"*40,workflowSha="b"*40,runId="1",attempt="2",
+                proofs=self.eligibility_fixture(g,"tenant-b",gate.FIXTURE_NEGATIVES[fixture]))
+            self.assertEqual(expected,gate.verify_fixture_eligibility(receipt,"a"*40,"b"*40,"1","2"))
+            receipt["proofs"][0]["sourceCount"]=1
+            with self.assertRaises(ValueError):
+                gate.verify_fixture_eligibility(receipt,"a"*40,"b"*40,"1","2")
 
     @staticmethod
     def cross_fixture(g,hold,a_wins=True):
@@ -103,7 +127,7 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
         return dict(stage="cross-operations",rows=rows,waits=waits)
 
     def test_cross_b_wins(self):
-        self.receipt["observations"][-1]=self.cross_fixture(
+        self.receipt["observations"][8]=self.cross_fixture(
             lambda n:str(uuid.UUID(int=n)),self.receipt["observations"][6]["aBefore"],False)
         self.assertEqual(80,self.verify())
 
@@ -145,6 +169,10 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
             lambda x: x["observations"][8]["rows"][1]["after"].__setitem__(2,0),
             lambda x: x["observations"][8]["rows"][3]["lotFacts"].update(loaded=2),
             lambda x: x["observations"][8]["rows"][4].update(peerAfter="F"*64),
+            lambda x: x["observations"][9]["rows"][1]["before"].__setitem__(4,0),
+            lambda x: x["observations"][9]["rows"][2].update(afterDigest="F"*64),
+            lambda x: x["observations"][9]["rows"][2].update(reasonCode="WRONG"),
+            lambda x: x["observations"][9]["rows"].pop(),
         ]
         original=copy.deepcopy(self.receipt)
         for i, mutate in enumerate(mutations):
