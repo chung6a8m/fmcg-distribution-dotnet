@@ -340,6 +340,8 @@ internal static class B01E4PreparationEvidence
             var host = await Open(operation);
             using var api = Process.GetProcessById(host.ApiPid);
             using var vite = Process.GetProcessById(host.VitePid);
+            Require(!api.SafeHandle.IsInvalid && !vite.SafeHandle.IsInvalid && !api.HasExited && !vite.HasExited,
+                "Preparation live process handles unavailable.");
             long apiStart=api.StartTime.ToUniversalTime().Ticks, viteStart=vite.StartTime.ToUniversalTime().Ticks;
             Require(!api.HasExited && !vite.HasExited && api.Id!=vite.Id,"Preparation host instance missing.");
             var clock = await ReadClock();

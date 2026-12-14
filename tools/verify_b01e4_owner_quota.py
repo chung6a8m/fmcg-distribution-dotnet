@@ -113,6 +113,7 @@ def verify(receipt, source, checkout, run, attempt):
         "old-day":("before-race","REJECTED","APP03_B_TRIP_DAY_CLOSED"),
         "wrong-role":("before-race","DENIED","AUTHORIZATION_DENIED"),
         "unassigned-trip":("before-race","DENIED","AUTHORIZATION_DENIED"),
+        "stale-warehouse-held":("after-race","REJECTED","C3_STALE_WAREHOUSE_HELD"),
         "missing-opening":("after-race","REJECTED","PHYSICAL_OPENING_REQUIRED"),
         "unconfirmed-opening":("after-race","REJECTED","B01B_VEHICLE_CONFIRMATION_REQUIRED"),
     }
@@ -124,6 +125,7 @@ def verify(receipt, source, checkout, run, attempt):
     for row in negatives:
         phase,status,reason=expected_negatives[row["label"]]
         require((row.get("phase"),row.get("status"),row.get("reason"))==(phase,status,reason)
+                and row.get("expectedReason")==reason
                 and row.get("sourceId","missing") is None and number(row.get("sourceCount"),0),
                 "negative disposition/source")
         expected=BEFORE if phase=="before-race" else WINNER
@@ -166,7 +168,7 @@ def main():
     require(len({x.get("fixtureNonce") for x in receipts}) == 2, "reused nonce")
     cells = sum(verify(x, args.source, checkout, run, attempt) for x in receipts)
     require(cells == 160, "two-tenant literal matrix")
-    print("B01E.4: 2/2 ordinary service/SQL competition receipts, 160/160 race cells; 18 ordinary negative cases, 720 negative cells. NOT trial admission.")
+    print("B01E.4: 2/2 ordinary service/SQL competition receipts, 160/160 race cells; 20 ordinary negative cases, 800 negative cells. NOT trial admission.")
 
 
 if __name__ == "__main__":

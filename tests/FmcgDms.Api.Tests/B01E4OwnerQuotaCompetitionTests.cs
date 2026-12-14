@@ -61,6 +61,8 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(3m, aBefore.Quantity);
             decimal?[] beforeExpected = [10,120000,null,null,10,3,7,3,0,0,0,0,0,0,0,0,0,0,0,0];
             var negatives = new List<object>();
+            // Retain partial observations even if a later guard or assertion fails.
+            observations.Add(new {stage="negatives",rows=negatives});
             // Separate ordinary-service guards. Rejected commands may record their
             // rejection journal, but no stock source/right or financial effect.
             var (oldTrip,_) = await PrepareTrip(db,tenant,"E4-OLD",new DateTime(2026,11,22));
@@ -84,21 +86,19 @@ public sealed partial class B01BCommandJourneyTests
             {
                 var before=await ReadOracle(cs,tenant,warehouse,sku,observedTrip,observedVehicle);
                 Assert.Equal(expected,before);
-                string status;
+                string status, actualReason;
                 Guid? sourceId=null;
-                if(reason=="AUTHORIZATION_DENIED")
-                {
-                    await Assert.ThrowsAsync<UnauthorizedAccessException>(invoke);
-                    status="DENIED";
-                }
-                else
+                try
                 {
                     var outcome=await invoke();
-                    Assert.Equal("REJECTED",outcome.Status);
-                    Assert.Equal(reason,outcome.ReasonCode);
-                    Assert.Null(outcome.SourceId);
                     sourceId=outcome.SourceId;
                     status=outcome.Status;
+                    actualReason=outcome.ReasonCode ?? "";
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    status="DENIED";
+                    actualReason="AUTHORIZATION_DENIED";
                 }
                 int sourceCount=await db.ExecuteScalarAsync<int>(new CommandDefinition("""
                     SELECT COUNT(*) FROM dbo.BusinessSource s
@@ -106,7 +106,11 @@ public sealed partial class B01BCommandJourneyTests
                     WHERE c.TenantId=@Tenant AND c.CommandId=@Command
                     """,new {Tenant=tenant,Command=id.ToString("N")},cancellationToken:ct));
                 var after=await ReadOracle(cs,tenant,warehouse,sku,observedTrip,observedVehicle);
-                negatives.Add(new {label,phase,commandId=id,observedTrip,status,reason,sourceId,sourceCount,before,after});
+                negatives.Add(new {label,phase,commandId=id,observedTrip,status,reason=actualReason,
+                    expectedReason=reason,sourceId,sourceCount,before,after});
+                Assert.Equal(reason=="AUTHORIZATION_DENIED"?"DENIED":"REJECTED",status);
+                Assert.Equal(reason,actualReason);
+                Assert.Null(sourceId);
                 Assert.Equal(0,sourceCount);
                 Assert.Equal(expected,after);
             }
@@ -175,13 +179,16 @@ public sealed partial class B01BCommandJourneyTests
 
             Guid winningRight=applied.RightId!.Value;
             decimal?[] winnerExpected=[10,120000,null,null,10,8,2,3,5,1,4,0,0,0,0,0,0,0,0,0];
-            var load=new C3LoadInput(Guid.NewGuid(),inputs[winner].TripId,[new(winningRight,1,1)]);
+            var stale=new C3LoadInput(Guid.NewGuid(),inputs[winner].TripId,[new(winningRight,1,1)]);
+            await Negative("stale-warehouse-held",stale.CommandId,()=>commands.LoadB01B(wh,stale,ct,owner:true),
+                "C3_STALE_WAREHOUSE_HELD",inputs[winner].TripId,vehicles[winner],winnerExpected,"after-race");
+            var load=new C3LoadInput(Guid.NewGuid(),inputs[winner].TripId,[new(winningRight,5,1)]);
             await Negative("missing-opening",load.CommandId,()=>commands.LoadB01B(wh,load,ct,owner:true),
                 "PHYSICAL_OPENING_REQUIRED",inputs[winner].TripId,vehicles[winner],winnerExpected,"after-race");
             var open=new B01BOpenVehicleInput(Guid.NewGuid(),inputs[winner].TripId,winningRight,false);
             await Negative("unconfirmed-opening",open.CommandId,()=>commands.OpenB01BVehicle(wh,open,ct,owner:true),
                 "B01B_VEHICLE_CONFIRMATION_REQUIRED",inputs[winner].TripId,vehicles[winner],winnerExpected,"after-race");
-            observations.Add(new {stage="negatives",rows=negatives});
+
 
             var aAfter=await ReadA();
             Assert.Equal(aBefore,aAfter);

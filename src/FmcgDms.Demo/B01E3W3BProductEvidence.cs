@@ -369,6 +369,11 @@ internal static class B01E3W3BProductEvidence
         {
             using var api = Process.GetProcessById(host.ApiPid);
             using var vite = Process.GetProcessById(host.VitePid);
+            // Process.GetProcessById does not retain a handle merely by reading StartTime.
+            // Pin each live OS process before Stop; ExitTime must refer to this instance,
+            // even when Windows reuses its PID after the host has exited.
+            Require(!api.SafeHandle.IsInvalid && !vite.SafeHandle.IsInvalid && !api.HasExited && !vite.HasExited,
+                "W3B live process handles unavailable.");
             var instance = processes[^1];
             long apiStartUtcTicks = api.StartTime.ToUniversalTime().Ticks;
             long viteStartUtcTicks = vite.StartTime.ToUniversalTime().Ticks;

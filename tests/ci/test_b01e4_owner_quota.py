@@ -34,12 +34,13 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
             ("old-day","before-race","REJECTED","APP03_B_TRIP_DAY_CLOSED"),
             ("wrong-role","before-race","DENIED","AUTHORIZATION_DENIED"),
             ("unassigned-trip","before-race","DENIED","AUTHORIZATION_DENIED"),
+            ("stale-warehouse-held","after-race","REJECTED","C3_STALE_WAREHOUSE_HELD"),
             ("missing-opening","after-race","REJECTED","PHYSICAL_OPENING_REQUIRED"),
             ("unconfirmed-opening","after-race","REJECTED","B01B_VEHICLE_CONFIRMATION_REQUIRED"),
         ]
         for i,(label,phase,status,reason) in enumerate(specs):
             expected=gate.BEFORE if phase=="before-race" else gate.WINNER
-            negatives.append(dict(label=label,phase=phase,status=status,reason=reason,commandId=g(20+i),
+            negatives.append(dict(label=label,phase=phase,status=status,reason=reason,expectedReason=reason,commandId=g(20+i),
                                   observedTrip=g(3),sourceId=None,sourceCount=0,before=list(expected),after=list(expected)))
         self.receipt = dict(schema="B01E4_ORDINARY_QUOTA_COMPETITION_V1",
             scope="SERVICE_SQL_QUALIFICATION_ONLY", complete=True, sourceHeadSha="a"*40,
