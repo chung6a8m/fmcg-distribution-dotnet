@@ -91,7 +91,7 @@ public sealed partial class B01BCommandJourneyTests
         Assert.Equal("APPLIED",receiptResult.Code);
         var loadAfter=await ReadOracle(cs,tenant,warehouse,sku,originalTrip,originalVehicle);
         var receiptFacts=await db.QuerySingleAsync<(decimal Quantity,decimal Cost)>(new CommandDefinition("""
-            SELECT SUM(x.Quantity), SUM(x.CostAmount)
+            SELECT SUM(x.Quantity), SUM(x.Amount)
             FROM dbo.App03GoodsReceiptLine x
             JOIN dbo.F03Lot l ON l.TenantId=x.TenantId AND l.Id=x.LotId
             WHERE x.TenantId=@Tenant AND x.SkuId=@Sku AND x.LocationId=@Warehouse AND l.Code='THIRD'

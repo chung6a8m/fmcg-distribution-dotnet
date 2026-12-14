@@ -58,7 +58,54 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
                      replayed=True, conflict="CONFLICT", beforeReplay="D"*64,
                      afterReplay="D"*64, peerBefore="E"*64, peerAfter="E"*64),
                 dict(stage="negatives",rows=negatives),
+                self.cross_fixture(g,hold),
             ])
+
+    @staticmethod
+    def cross_fixture(g,hold,a_wins=True):
+        ah=5 if a_wins else 3
+        rows=[
+            dict(stage="reserve-vs-quota",raceTrip=g(90),raceVehicle=g(91),warehouse=g(5),sku=g(6),quantity=2,
+                 reserveCommandId=g(92),quotaCommandId=g(93),winningSource=g(94),
+                 aResult=dict(status="APPLIED" if a_wins else "REJECTED",sourceId=g(94) if a_wins else None),
+                 bResult=dict(status="REJECTED" if a_wins else "APPLIED",sourceId=None if a_wins else g(94)),
+                 sourceCounts=[1,0] if a_wins else [0,1],holds=[dict(rightId=g(95),lotId=g(96),code="LATE",quantity=2)],
+                 before=[10,120000,None,None,10,8,2,3,0,0,0,0,0,0,0,0,0,0,0,0],
+                 after=[10,120000,None,None,10,10,0,ah,0 if a_wins else 2,0,0 if a_wins else 2,0,0,0,0,0,0,0,0,0]),
+            dict(stage="load-vs-receipt",trip=g(3),vehicle=g(97),right=g(8),loadCommandId=g(98),
+                 receiptCommandId=g(99),loadSource=g(100),receiptSource=g(101),receiptCode="APPLIED",
+                 loadResult=dict(status="APPLIED",sourceId=g(100)),receiptQuantity=2,receiptCost=24000,
+                 before=[10,120000,0,0,10,10,0,ah,5,1,4,0,0,0,0,0,0,0,0,0],
+                 after=[10,120000,2,24000,10,8,2,ah,5,1,4,1,1,0,0,0,0,0,0,0]),
+        ]
+        for i,stage in enumerate(("load-first","D3-first")):
+            q=2 if i==0 else 0
+            n=110+i*12
+            rows.append(dict(stage=stage,exitTrip=g(n),exitVehicle=g(n+1),exitRight=g(n+2),
+                grantCommandId=g(n+3),grantSource=g(n+4),loadCommandId=g(n+5),
+                unloadCommandId=uuid.UUID(g(n+6)).hex,returnSource=g(n+7),replaySource=g(n+7),
+                unloadResult=dict(status="APPLIED",sourceId=g(n+7)),replayed=True,beforeReplay="A"*64,afterReplay="A"*64,
+                exitLoadResult=dict(status="APPLIED" if q else "REJECTED",
+                    sourceId=g(n+8) if q else None,reasonCode=None if q else "TRIP_NOT_PREPARED"),
+                lotFacts=dict(held=2,loaded=q,returned=q),
+                before=[10,120000,0,0,10,10,0,ah,2,0,0,0,0,0,0,0,0,0,0,0],
+                after=[10,120000,0,0,10,8,2,ah,2,0,0,0,0,0,0,2,2-q,0,0,0]))
+        rows.append(dict(stage="preservation",aBefore=hold.copy(),aAfter=hold.copy(),peerBefore="E"*64,peerAfter="E"*64))
+        waits=[]
+        for i,stage in enumerate(("E4-A-reserve-vs-B-quota","E4-B-load-vs-receipt","E4-load-first-B-load-vs-D3","E4-D3-first-B-load-vs-D3")):
+            direct=2 if i<2 else 1
+            ws=[dict(kind="APPLICATION_GATE",sessionId=61,blockedBySpid=60,requestStatus="WAIT",
+                     requestMode="X",resourceDescription="APP03:GR:WRITE:tenant-a")]
+            ws.append(dict(ws[0],sessionId=62) if direct==2 else
+                dict(kind="WAREHOUSE_ROLE_KEY",sessionId=62,blockedBySpid=61,requestStatus="WAIT",requestMode="U"))
+            waits.append(dict(stage=stage,gate="APP03:GR:WRITE:tenant-a",holderSpid=60,expectedWaiters=2,
+                expectedDirectGateWaiters=direct,releasedBy="ROLLBACK",waiters=ws))
+        return dict(stage="cross-operations",rows=rows,waits=waits)
+
+    def test_cross_b_wins(self):
+        self.receipt["observations"][-1]=self.cross_fixture(
+            lambda n:str(uuid.UUID(int=n)),self.receipt["observations"][6]["aBefore"],False)
+        self.assertEqual(80,self.verify())
 
     def verify(self):
         return gate.verify(self.receipt, "a"*40, "b"*40, "1", "2")
@@ -92,6 +139,12 @@ class B01E4QuotaVerifierTests(unittest.TestCase):
             lambda x: x["observations"][7]["rows"][0].update(sourceCount=1),
             lambda x: x["observations"][7]["rows"][1].update(reason="WRONG"),
             lambda x: x["observations"][7]["rows"][2]["after"].__setitem__(5,99),
+            lambda x: x["observations"][8]["waits"][2]["waiters"][1].update(blockedBySpid=60),
+            lambda x: x["observations"][8]["waits"].pop(),
+            lambda x: x["observations"][8]["rows"][0].update(sourceCounts=[1,1]),
+            lambda x: x["observations"][8]["rows"][1]["after"].__setitem__(2,0),
+            lambda x: x["observations"][8]["rows"][3]["lotFacts"].update(loaded=2),
+            lambda x: x["observations"][8]["rows"][4].update(peerAfter="F"*64),
         ]
         original=copy.deepcopy(self.receipt)
         for i, mutate in enumerate(mutations):
