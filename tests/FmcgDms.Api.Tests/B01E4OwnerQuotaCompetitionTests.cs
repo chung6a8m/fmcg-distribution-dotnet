@@ -31,7 +31,8 @@ public sealed partial class B01BCommandJourneyTests
     // compete for seven free EA on different trips. Do not claim observed lock
     // overlap: this is a concurrent invocation and conservation regression.
     private async Task VerifyB01E4QuotaCompetition(SqlScratchFixture scratch,
-        App01a2CommandService commands, SqlConnection db, string tenant, string cs, string peer,
+        App01a2CommandService commands, App02c1Service c1, App01dCashierUnloadService settlement,
+        SqlConnection db, string tenant, string cs, string peer,
         ClaimsPrincipal sales, ClaimsPrincipal wh, Guid customer, Guid selection, Guid warehouse,
         Guid sku, Guid trip, Guid vehicle, Guid otherTrip, Guid otherVehicle)
     {
@@ -208,6 +209,13 @@ public sealed partial class B01BCommandJourneyTests
                 conflict=conflict.Status,beforeReplay,afterReplay,peerBefore,peerAfter});
             Assert.Equal(beforeReplay,afterReplay);
             Assert.Equal(peerBefore,peerAfter);
+
+            var cross=new List<object>();
+            var waits=new List<GateObservation>();
+            observations.Add(new {stage="cross-operations",rows=cross,waits});
+            await VerifyE4CrossOperations(commands,c1,settlement,db,tenant,cs,peer,sales,wh,
+                customer,warehouse,sku,inputs[winner].TripId,vehicles[winner],winningRight,
+                aSource,aBefore,peerBefore,cross,waits);
             complete=true;
         }
         finally

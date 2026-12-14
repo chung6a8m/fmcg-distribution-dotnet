@@ -171,7 +171,8 @@ public sealed partial class B01BCommandJourneyTests
                 new B01E3AddressInput(Guid.NewGuid(), otherTrip, customer, otherSelection, null), ct));
             if (ownerQuotaRaceOnly)
             {
-                await VerifyB01E4QuotaCompetition(scratch, commands, db, tenant, cs, peer,
+                await VerifyB01E4QuotaCompetition(scratch, commands, c1,
+                    new App01dCashierUnloadService(connections), db, tenant, cs, peer,
                     sales, wh, customer, selection, warehouse, sku, trip, vehicle, otherTrip, otherVehicle);
                 return;
             }
