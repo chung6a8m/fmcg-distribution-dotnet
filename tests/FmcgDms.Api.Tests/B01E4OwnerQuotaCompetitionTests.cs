@@ -216,6 +216,9 @@ public sealed partial class B01BCommandJourneyTests
             await VerifyE4CrossOperations(commands,c1,settlement,db,tenant,cs,peer,sales,wh,
                 customer,warehouse,sku,inputs[winner].TripId,vehicles[winner],winningRight,
                 aSource,aBefore,peerBefore,cross,waits);
+            var eligibility=new List<object>();
+            observations.Add(new {stage="eligibility",rows=eligibility});
+            await VerifyE4PairNegatives(commands,c1,db,tenant,cs,peer,sales,wh,sku,eligibility);
             complete=true;
         }
         finally
