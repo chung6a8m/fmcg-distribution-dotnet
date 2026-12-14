@@ -126,6 +126,25 @@ def journal(value,status,code,reason,trip,source):
             and "sourceId" in value and value["sourceId"]==source,"durable journal scope/disposition")
 
 
+RECOVERY_STAGES = ("posted","lookup","replay","conflict","revoked","revoked-lookup","revoked-replay","restored")
+
+
+def verify_recovery_checkpoints(receipt, recovery):
+    rows = receipt.get("recoveryCheckpoints")
+    require(isinstance(rows,list) and all(isinstance(row,dict) for row in rows)
+            and tuple(row.get("stage") for row in rows)==RECOVERY_STAGES,
+            "exact recovery checkpoint inventory")
+    for row in rows:
+        stage = row["stage"]
+        expected_full = recovery["revokedBefore"] if stage.startswith("revoked") else recovery["beforeRecovery"]
+        digest(row["fullDigest"],expected_full)
+        digest(row["effectDigest"],rows[0]["effectDigest"])
+        counts(row["counts"],recovery["countsAfter"],0)
+    # Bind individual terminal observations to the previously required fields.
+    digest(rows[3]["fullDigest"],recovery["afterRecovery"])
+    digest(rows[6]["fullDigest"],recovery["revokedAfter"])
+
+
 def verify(receipt,source,checkout,run,attempt):
     require(receipt.get("schema")=="B01E4_ORDINARY_SALE_SAFETY_V1"
             and receipt.get("scopeKind")=="SERVICE_SQL_QUALIFICATION_ONLY" and receipt.get("complete") is True,
@@ -194,11 +213,12 @@ def verify(receipt,source,checkout,run,attempt):
     for key,replayed in (("committed",False),("lookup",True),("replay",True)):
         outcome(r[key],"APPLIED","B01E3_W3A_POSTED",None,posted,replayed)
     journal(r["journal"],"APPLIED","B01E3_W3A_POSTED",None,original["tripId"],posted)
-    require(r["conflict"]["status"]=="CONFLICT" and r["conflict"]["sourceId"] is None
-            and r["lookupDenied"] is True and r["replayDenied"] is True,"conflict/current role authority")
+    outcome(r["conflict"],"CONFLICT","CONFLICT","IDEMPOTENCY_PAYLOAD_MISMATCH",None,False)
+    require(r["lookupDenied"] is True and r["replayDenied"] is True,"current role authority")
     for a,b in (("beforeRecovery","afterRecovery"),("revokedBefore","revokedAfter"),("peerBefore","peerAfter")):
         digest(r[a],r[b])
     require(r["peerBefore"]==peer,"recovery peer drift")
+    verify_recovery_checkpoints(receipt,r)
     require(total==720 and price_cells==51 and len(ids)==18,"literal completeness")
     return total,price_cells,ids
 
@@ -213,7 +233,8 @@ def main():
             and len({x["fixtureNonce"] for x in receipts})==2,"tenant/nonce inventory")
     results=[verify(x,args.source,checkout,run,attempt) for x in receipts]
     require(sum(x[0] for x in results)==1440 and sum(x[1] for x in results)==102
-            and len(results[0][2]|results[1][2])==36,"two-tenant completeness")
+            and len(results[0][2]|results[1][2])==36
+            and len({x["recovery"]["source"] for x in receipts})==2,"two-tenant completeness")
     print("B01E.4 ordinary sale: 34 denials, 4 rollback boundaries, 2 service recoveries; 1440 SQL cells + 102 price facts. NOT admission.")
 
 
