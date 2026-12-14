@@ -48,13 +48,17 @@ def example():
     source=uid();code="B01E3_W3A_POSTED"
     recovery=dict(commandId=original["commandId"],source=source,committed=out("APPLIED",code,source=source),
         lookup=out("APPLIED",code,source=source,replayed=True),replay=out("APPLIED",code,source=source,replayed=True),
-        conflict=out("CONFLICT","CONFLICT"),journal=j("APPLIED",code,None,original["tripId"],source),
+        conflict=out("CONFLICT","CONFLICT","IDEMPOTENCY_PAYLOAD_MISMATCH"),journal=j("APPLIED",code,None,original["tripId"],source),
         before=gate.LOADED.copy(),after=gate.SOLD.copy(),countsBefore=[n,n-1],countsAfter=[n+1,n],
         beforeRecovery="C"*64,afterRecovery="C"*64,lookupDenied=True,replayDenied=True,revokedBefore="D"*64,revokedAfter="D"*64,
         peerBefore="B"*64,peerAfter="B"*64)
+    checkpoints=[dict(stage=stage,fullDigest="D"*64 if stage.startswith("revoked") else "C"*64,
+        effectDigest="E"*64,counts=[n+1,n]) for stage in
+        ("posted","lookup","replay","conflict","revoked","revoked-lookup","revoked-replay","restored")]
     return dict(schema="B01E4_ORDINARY_SALE_SAFETY_V1",scopeKind="SERVICE_SQL_QUALIFICATION_ONLY",complete=True,
         sourceHeadSha="a"*40,workflowSha="b"*40,runId="123",attempt="1",fixtureNonce=ident(),tenant="tenant-a",
-        columns=gate.COLUMNS.copy(),scope=scope,negatives=negatives,faults=faults,recovery=recovery)
+        columns=gate.COLUMNS.copy(),scope=scope,negatives=negatives,faults=faults,recovery=recovery,
+        recoveryCheckpoints=checkpoints)
 
 
 class SaleSafetyGateTests(unittest.TestCase):
@@ -89,6 +93,17 @@ class SaleSafetyGateTests(unittest.TestCase):
             lambda r:r["recovery"].update(replayDenied=False),
             lambda r:r["recovery"].update(afterRecovery="E"*64),
             lambda r:r["recovery"]["conflict"].update(status="APPLIED"),
+            lambda r:r["recovery"]["conflict"].update(outcomeCode="REJECTED"),
+            lambda r:r["recovery"]["conflict"].update(reasonCode="OTHER"),
+            lambda r:r["recovery"]["conflict"].update(replayed=True),
+            lambda r:r.pop("recoveryCheckpoints"),
+            lambda r:r["recoveryCheckpoints"].pop(1),
+            lambda r:r["recoveryCheckpoints"][2].update(stage="lookup"),
+            lambda r:r["recoveryCheckpoints"][1].update(fullDigest="F"*64),
+            lambda r:r["recoveryCheckpoints"][2].update(effectDigest="F"*64),
+            lambda r:r["recoveryCheckpoints"][5].update(counts=[0,0]),
+            lambda r:r["recoveryCheckpoints"][6].update(fullDigest="F"*64),
+            lambda r:r["recoveryCheckpoints"][7].update(effectDigest="F"*64),
         ]
         for i,mutate in enumerate(mutations):
             with self.subTest(i=i):
