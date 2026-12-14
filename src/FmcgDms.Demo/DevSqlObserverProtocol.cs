@@ -12,7 +12,8 @@ internal static class DevSqlObserverProtocol
             or "D2-08-A" or "D2-08-B" or "D2-12-A" or "D2-12-B"
             or "D2-18-A" or "D2-18-B")
         || (profile is "dev-f01" or "dev-f06" or "app02c3") && scope == "initial"
-        || profile == "app02c4" && scope == "browser";
+        || profile == "app02c4" && scope == "browser"
+        || profile == "app02c3" && scope == "shipto";
 
     internal static bool IsD2RollbackPhase(string value) =>
         value is "rollback-stock-seed"

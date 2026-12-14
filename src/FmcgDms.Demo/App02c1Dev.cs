@@ -65,6 +65,8 @@ internal static class App02c1Dev
         bool d2 = increment == "App02D2";
         bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C3" or "App02C4") && D2PeerWitness.Enabled;
         bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
+        bool c3ShipToWitness = sharedHttpWitness && increment == "App02C3"
+            && Environment.GetEnvironmentVariable("FMCG_C1_SHIPTO_WITNESS") == "1";
         bool confirmSetupOnly = Environment.GetEnvironmentVariable("FMCG_F23209C_SETUP_ONLY") == "1";
         if (confirmSetupOnly && (!d2 || !sharedHttpWitness || !D2PeerWitness.F232ConfirmEnabled
             || Environment.GetEnvironmentVariable("FMCG_D2_LOAD_SETUP_WITNESS") != "1"))
@@ -298,6 +300,8 @@ internal static class App02c1Dev
                 apiStart.Environment["App02C6__ClockFile"] = d1Run.ClockPath;
             }
             if (d3) apiStart.Environment["App02D2__Enabled"] = "true";
+            apiStart.Environment.Remove("App02C1__ShipToWitness");
+            if (c3ShipToWitness) apiStart.Environment["App02C1__ShipToWitness"] = "true";
             apiStart.Environment.Remove("App02D2__PeerWitness");
             apiStart.Environment.Remove("App02D2__ConfirmWitness");
             if (confirmSetupOnly) apiStart.Environment["App02D2__ConfirmWitness"] = "true";
@@ -569,6 +573,8 @@ internal static class App02c1Dev
             browserStart.Environment["APP02C1_BROWSER_TOKEN_B"] = tokenB;
             browserStart.Environment.Remove("FMCG_C4_CONNECT_SOURCE");
             if (c4ConnectWitness) browserStart.Environment["FMCG_C4_CONNECT_SOURCE"] = sourceHead;
+            browserStart.Environment.Remove("FMCG_C3_SHIPTO_SOURCE");
+            if (c3ShipToWitness) browserStart.Environment["FMCG_C3_SHIPTO_SOURCE"] = sourceHead;
             if (advance)
             {
                 browserStart.Environment["DEV_F02_FINANCE"] = financeToken!;
@@ -739,6 +745,9 @@ internal static class App02c1Dev
             await using var c4BrowserWitness = c4ConnectWitness
                 ? await D2PeerWitness.TryStart(root, source, run, "app02c4", "browser",
                     () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
+            await using var c3ShipToObserver = c3ShipToWitness
+                ? await D2PeerWitness.TryStart(root, source, run, "app02c3", "shipto",
+                    () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
             browser = Start(browserStart);
             if (d1Run is not null)
             {
@@ -789,6 +798,8 @@ internal static class App02c1Dev
                 ? await DevF08Evidence.ServeCheckpoints(run, root, browser, lifetime.Token)
                 : null;
             await browser.WaitForExitAsync(lifetime.Token);
+            if (c3ShipToWitness)
+                await C3ShipToWitness.Capture(root, sourceHead, run, Actor, browser.ExitCode);
             if (browser.ExitCode != 0) throw new InvalidOperationException($"{feature} browser verification exited {browser.ExitCode}.");
             if (advanceBefore is not null)
             {
