@@ -1,0 +1,213 @@
+"""Classify original C3 and diagnostic completeness separately. Never waive a failed scenario."""
+import hashlib
+import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+GUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
+HEX = re.compile(r"[a-f0-9]{32}")
+EXPECTED = [
+    "CONFIRM|CONFIRMED|DIRECT|03 Duong DEV, Khu DEV, HCM, VN",
+    "COUNTS|5|2|2|2|0|0|0",
+    "LEDGER|PHYSICAL-IN|C2-TRUCK|10.000|100.0000",
+    "LEDGER|PHYSICAL-IN|C2-TRUCK|15.000|150.0000",
+    "LEDGER|PHYSICAL-OUT|C2-MAIN|-10.000|-100.0000",
+    "LEDGER|PHYSICAL-OUT|C2-MAIN|-15.000|-150.0000",
+    "MANIFEST|LOADED|PREPARED|APPLIED|10.000|100.0000",
+    "MANIFEST|LOADED|PREPARED|APPLIED|15.000|150.0000",
+    "PHYSICAL|C2-MAIN|75.000|750.0000",
+    "PHYSICAL|C2-TRUCK|25.000|250.0000",
+    "POOL|75.000|15.000|60.000",
+    "RIGHT|40.000|0.000|0.000|15.000",
+]
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+
+
+def time(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def exactly(items, label):
+    if len(items) != 1:
+        raise ValueError(label)
+    return items[0]
+
+
+def phase(records, name):
+    return exactly([r for r in records if r.get("phase") == name], name)
+
+
+def validate_browser(records, source, run):
+    if not records or any(r.get("schema") != "C3_SHIPTO_BROWSER_V1" or r.get("source") != source
+                          or r.get("runId") != run or r.get("tenant") != "tenant-a" for r in records):
+        raise ValueError("browser_identity")
+    start = phase(records, "network-start")
+    cid, cmd = start.get("id"), start.get("commandId")
+    if not isinstance(cid, str) or not HEX.fullmatch(cid) or not isinstance(cmd, str) or not GUID.fullmatch(cmd):
+        raise ValueError("command_identity")
+    if any(r.get("id") is not None and (r.get("id") != cid or r.get("route") != "C1_SHIP_TO") for r in records):
+        raise ValueError("unexpected_correlation")
+    phase(records, "fetch-start")
+    exactly([r for r in records if r.get("phase") in ("network-finished", "network-failed")], "network_terminal")
+    assertion = exactly([r for r in records if r.get("phase") in ("assertion-pass", "assertion-fail")], "assertion_terminal")
+    beginning = phase(records, "assertion-start")
+    teardown = phase(records, "teardown-start")
+    if not time(beginning["observedUtc"]) <= time(assertion["observedUtc"]) <= time(teardown["observedUtc"]):
+        raise ValueError("assertion_order")
+    if assertion["phase"] == "assertion-pass":
+        for name in ("network-headers", "fetch-headers"):
+            if phase(records, name).get("status") != 200:
+                raise ValueError("success_http")
+        for name in ("parse-start", "parse-complete", "network-finished"):
+            phase(records, name)
+    return cid, cmd, start, assertion
+
+
+def validate_snapshot(doc, source, run, cid, cmd, github_run, attempt):
+    if (doc.get("schema"), doc.get("source"), doc.get("runId"), doc.get("correlation"), doc.get("commandId"),
+        doc.get("githubRun"), doc.get("attempt"), doc.get("status")) != (
+            "C3_SHIPTO_COMMAND_STATE_V1", source, run, cid, cmd, github_run, attempt, "observed"):
+        raise ValueError("snapshot_identity")
+    snapshots = doc.get("snapshots", [])
+    if len(snapshots) != 2 or {r.get("tenant") for r in snapshots} != {"tenant-a", "tenant-b"}:
+        raise ValueError("snapshot_tenants")
+    values = {}
+    for r in snapshots:
+        if r.get("status") != "observed":
+            raise ValueError("snapshot_unavailable")
+        v = tuple(r.get(k) for k in ("commandRows", "selectionRows", "appliedRows", "matchedRows"))
+        if any(type(x) is not int or x < 0 for x in v):
+            raise ValueError("snapshot_counts")
+        values[r["tenant"]] = v
+    if values["tenant-b"] != (0, 0, 0, 0):
+        raise ValueError("peer_effect")
+    return values["tenant-a"]
+
+
+def validate_observer(evidence, source, run, tenant, start, assertion, spid, conn):
+    stem = "d2-peer-shipto-" + tenant
+    log = rows(evidence / (stem + "-sql.ndjson"))
+    first = exactly([r for r in log if r.get("event") == "start"], "observer_start")
+    last = exactly([r for r in log if r.get("event") == "stop"], "observer_stop")
+    for row in (first, read(evidence / (stem + "-observer.json")), read(evidence / (stem + "-cleanup.json"))):
+        if (row.get("source"), row.get("runId"), row.get("profile"), row.get("scope"), row.get("tenant")) != (source, run, "app02c3", "shipto", tenant):
+            raise ValueError("observer_identity")
+    startup = read(evidence / (stem + "-observer.json"))
+    cleanup = read(evidence / (stem + "-cleanup.json"))
+    if startup.get("status") != "ready" or cleanup.get("cleanup") != "exited" or cleanup.get("exitCode") != 0:
+        raise ValueError("observer_lifecycle")
+    if last.get("reason") != "parentEnded" or last.get("finalSampleStatus") != "usable":
+        raise ValueError("observer_terminal")
+    samples = [r for r in log if r.get("event") == "sample"]
+    if not samples or any(r.get("truncated") is not False for r in samples) or any(r.get("event") in ("sampleUnavailable", "unavailable") for r in log):
+        raise ValueError("observer_gap")
+    if not any(time(r["utc"]) <= time(start["observedUtc"]) for r in samples) or not any(time(r["utc"]) >= time(assertion["observedUtc"]) for r in samples):
+        raise ValueError("observer_does_not_bracket")
+    return sum(1 for r in samples for x in r.get("rows", [])
+               if x.get("spid") == spid and str(x.get("connectionId")).lower() == conn.lower())
+
+
+def validate(root, receipt):
+    arm, source = receipt["arm"], receipt["checkout"]
+    if (receipt.get("schema") != "C3_SHIPTO_COMPARISON_V1"
+        or receipt.get("sourceHead") != os.environ["SOURCE_HEAD"] or source != os.environ["GITHUB_SHA"]
+        or str(receipt.get("run")) != os.environ["GITHUB_RUN_ID"] or str(receipt.get("attempt")) != os.environ["GITHUB_RUN_ATTEMPT"]
+        or arm not in ("baseline", "instrumented") or arm != os.environ["ARM"] or str(receipt.get("iteration")) != os.environ["ITERATION"]
+        or receipt.get("bootstrapOutcome") != "success" or receipt.get("predecessorOutcome") != "success"):
+        raise ValueError("cell_identity")
+    browser = exactly(list((root / "web/test-results-app02c3").glob("*/junit.xml")), "c3_junit_inventory")
+    run = browser.parent.name
+    if not HEX.fullmatch(run):
+        raise ValueError("run_id")
+    case = exactly(list(ET.parse(browser).iter("testcase")), "c3_test_inventory")
+    if "C.2 reservation becomes two partial manifests and a failed attempt rolls back" not in case.get("name", ""):
+        raise ValueError("c3_test_identity")
+    failed = case.find("failure") is not None or case.find("error") is not None
+    if case.find("skipped") is not None:
+        raise ValueError("c3_skip")
+    outcome = receipt.get("scenarioOutcome")
+    if outcome not in ("success", "failure") or (outcome == "success" and failed):
+        raise ValueError("scenario_outcome")
+    if outcome == "success":
+        raw = read(root / "TestResults/app02c3" / (run + "-sql.json"))
+        if (raw.get("runId") != run or raw.get("source") != source or raw.get("expected") != EXPECTED or raw.get("actual") != EXPECTED
+            or raw.get("matches") is not True or raw.get("expectedTenantBEffects") != 0 or raw.get("actualTenantBEffects") != 0):
+            raise ValueError("original_sql")
+        for field, path in (("browserFixtureSha256", root / "web/e2e-app02c3/load.spec.ts"), ("browserReportSha256", browser)):
+            if str(raw.get(field)).lower() != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise ValueError("original_sql_hash")
+    if arm == "baseline":
+        return {"runId": run, "scenario": outcome, "diagnostics": "BASELINE_NOT_INSTRUMENTED"}
+    evidence = root / "TestResults/app02c3" / run
+    cid, cmd, start, assertion = validate_browser(rows(browser.parent / "shipto-browser.ndjson"), source, run)
+    snapshot = read(evidence / "shipto-command-state.json")
+    counts = validate_snapshot(snapshot, source, run, cid, cmd, str(receipt["run"]), str(receipt["attempt"]))
+    if type(snapshot.get("browserExit")) is not int or (snapshot["browserExit"] != 0) != failed:
+        raise ValueError("browser_exit")
+    if any(time(r["startedUtc"]) < time(assertion["observedUtc"]) or time(r["utc"]) < time(r["startedUtc"]) for r in snapshot["snapshots"]):
+        raise ValueError("snapshot_order")
+    markers = []
+    for line in (root / "TestResults/c3-shipto-server-markers.txt").read_text(encoding="utf-8-sig").splitlines():
+        if line.startswith(("D2_PEER_HTTP ", "DEV_HTTP_PROXY ")):
+            row = json.loads(line.split(" ", 1)[1])
+            if row.get("id") == cid:
+                markers.append(row)
+    if any(r.get("route") != "C1_SHIP_TO" for r in markers):
+        raise ValueError("wrong_server_route")
+    api = [r for r in markers if r.get("schema") == "D2_PEER_API_V1"]
+    proxy = [r for r in markers if r.get("schema") == "DEV_HTTP_PROXY_V1"]
+    api_start, end = phase(api, "start"), phase(api, "end")
+    phase(proxy, "ingress")
+    phase(proxy, "upstream-request")
+    exactly([r for r in proxy if r.get("phase") in ("client-finish", "client-close")], "proxy_terminal")
+    if api_start.get("apiPid") != end.get("apiPid") or len({r.get("vitePid") for r in proxy}) != 1:
+        raise ValueError("host_identity")
+    tx = end.get("shipToTransaction", {})
+    if tx.get("commandId") != cmd or tx.get("tenant") != "tenant-a" or tx.get("truncated") is not False:
+        raise ValueError("transaction_identity")
+    spid, conn = tx.get("spid"), tx.get("clientConnectionId")
+    if type(spid) is not int or spid <= 0 or not isinstance(conn, str) or not GUID.fullmatch(conn):
+        raise ValueError("sql_connection")
+    stages = tx.get("stages", [])
+    if not stages or any(a.get("elapsedMs", -1) > b.get("elapsedMs", -1) for a, b in zip(stages, stages[1:])):
+        raise ValueError("transaction_stages")
+    committed = any(r.get("phase") == "commit_returned" for r in stages)
+    if assertion["phase"] == "assertion-pass" and (not committed or counts != (1, 1, 1, 1) or end.get("faulted") is not False):
+        raise ValueError("successful_shipto_not_reconciled")
+    matched = validate_observer(evidence, source, run, "tenant-a", start, assertion, spid, conn)
+    validate_observer(evidence, source, run, "tenant-b", start, assertion, spid, conn)
+    # A fast SQL operation can fall between samples; zero rows never proves rollback.
+    state = "COMMIT_RETURNED_MATCHED" if committed and counts == (1, 1, 1, 1) else "OBSERVATION_ONLY_ROLLBACK_UNPROVEN"
+    return {"runId": run, "scenario": outcome, "diagnostics": "CAPTURED",
+            "correlation": cid, "commandId": cmd, "snapshotCounts": counts, "spid": spid,
+            "matchedSqlSamples": matched, "transactionDisposition": state, "causality": "UNCONFIRMED"}
+
+
+def main():
+    root = Path.cwd()
+    result = {"schema": "C3_SHIPTO_VERIFICATION_V1", "diagnostics": "INCOMPLETE"}
+    try:
+        receipt = read(root / "TestResults/c3-shipto-comparison.json")
+        result.update({key: receipt.get(key) for key in ("sourceHead", "checkout", "run", "attempt", "arm", "iteration", "scenarioOutcome")})
+        result.update(validate(root, receipt))
+        code = 0
+    except Exception as exc:
+        result["reason"] = str(exc) if isinstance(exc, ValueError) and re.fullmatch(r"[a-z_\-]+", str(exc)) else type(exc).__name__
+        code = 1
+    (root / "TestResults/c3-shipto-verification.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(json.dumps(result))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
