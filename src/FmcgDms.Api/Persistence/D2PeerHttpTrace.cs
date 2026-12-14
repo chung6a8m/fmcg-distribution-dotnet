@@ -42,6 +42,8 @@ internal static class D2PeerHttpTrace
         internal int? Spid;
         internal Guid? ClientConnectionId;
         internal bool Truncated;
+        internal Guid? CommandId;
+        internal string? Tenant;
         internal void Mark(string phase, SqlConnection? db, Exception? fault)
         {
             if (db is not null)
@@ -122,6 +124,33 @@ internal static class D2PeerHttpTrace
         try { Confirm.Value?.Mark(phase, db, fault); } catch { }
     }
 
+    private static readonly AsyncLocal<SaleObservation?> ShipTo = new();
+    internal const string ShipToStageHeader = "X-Fmcg-C1-ShipTo-Stage";
+
+    internal static void BindShipToCommand(Guid commandId, string tenant)
+    {
+        try
+        {
+            if (ShipTo.Value is { } observation && commandId != Guid.Empty && (tenant is "tenant-a" or "tenant-b"))
+            {
+                observation.CommandId = commandId;
+                observation.Tenant = tenant;
+            }
+        }
+        catch { }
+    }
+
+    // In-memory timestamps and connection identity only. No extra SQL or sink I/O.
+    internal static void MarkShipToTransaction(string phase, SqlConnection? db = null, Exception? fault = null)
+    {
+        if (phase is not ("connection_open" or "transaction_started" or "role_enter" or "role_returned"
+            or "command_lock_enter" or "command_lock_returned" or "command_lookup_enter" or "command_lookup_returned"
+            or "decide_enter" or "decide_returned" or "command_insert_enter" or "command_insert_returned"
+            or "apply_enter" or "apply_returned" or "commit_enter" or "commit_returned" or "fault" or "request_fault"))
+            return;
+        try { ShipTo.Value?.Mark(phase, db, fault); } catch { }
+    }
+
     private const string Sales = "/api/synthetic/app02d2/sales";
 
     internal static string? Route(string method, string? path)
@@ -156,7 +185,7 @@ internal static class D2PeerHttpTrace
         return parts.Length == 2 && parts.All(p => p.Length != 0) ? "D2_LOOKUP" : null;
     }
 
-    internal static async Task Observe(HttpContext context, Func<Task> next, Action<string> write, bool saleWitness = false, bool confirmWitness = false)
+    internal static async Task Observe(HttpContext context, Func<Task> next, Action<string> write, bool saleWitness = false, bool confirmWitness = false, bool shipToWitness = false)
     {
         string? route = Route(context.Request.Method, context.Request.Path.Value);
         if (route is null || !context.Request.Headers.TryGetValue(Header, out var values) ||
@@ -181,17 +210,30 @@ internal static class D2PeerHttpTrace
         var confirm = confirmWitness && route == "C2_CONFIRM" && context.Request.Headers[ConfirmStageHeader].Count == 1
             && context.Request.Headers[ConfirmStageHeader].ToString() == "1" ? new SaleObservation(start, 96) : null;
         Confirm.Value = confirm;
+        var priorShipTo = ShipTo.Value;
+        var shipTo = shipToWitness && route == "C1_SHIP_TO" && context.Request.Headers[ShipToStageHeader].Count == 1
+            && context.Request.Headers[ShipToStageHeader].ToString() == "1" ? new SaleObservation(start, 32) : null;
+        ShipTo.Value = shipTo;
         Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "start",
             apiPid = Environment.ProcessId, utc = DateTimeOffset.UtcNow });
         bool faulted = true;
         try { await next(); faulted = false; }
-        catch (Exception ex) { MarkSaleTransaction("request_fault", fault: ex); MarkConfirmTransaction("request_fault", fault: ex); throw; }
+        catch (Exception ex) { MarkSaleTransaction("request_fault", fault: ex); MarkConfirmTransaction("request_fault", fault: ex); MarkShipToTransaction("request_fault", fault: ex); throw; }
         finally
         {
             Load.Value = prior;
             Sale.Value = priorSale;
             Confirm.Value = priorConfirm;
-            if (confirm is not null)
+            ShipTo.Value = priorShipTo;
+            if (shipTo is not null)
+                Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,
+                    utc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds,
+                    status = context.Response.StatusCode, responseStarted = context.Response.HasStarted,
+                    requestAborted = context.RequestAborted.IsCancellationRequested, faulted,
+                    shipToTransaction = new { commandId = shipTo.CommandId, tenant = shipTo.Tenant,
+                        spid = shipTo.Spid, clientConnectionId = shipTo.ClientConnectionId,
+                        truncated = shipTo.Truncated, stages = shipTo.Stages.ToArray() } });
+            else if (confirm is not null)
                 Emit(new { schema = "D2_PEER_API_V1", id, route, phase = "end", apiPid = Environment.ProcessId,
                     utc = DateTimeOffset.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds,
                     status = context.Response.StatusCode, responseStarted = context.Response.HasStarted,
