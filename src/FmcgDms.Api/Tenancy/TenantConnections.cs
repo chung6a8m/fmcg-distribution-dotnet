@@ -24,6 +24,23 @@ public sealed class TenantConnections(IConfiguration config, IHostEnvironment ho
     internal bool UsesB01DVerifier { get; } = host.IsEnvironment("IntegrationTest")
         && config.GetValue<bool>("App03:B01BVerifier") && config.GetValue<bool>("App03:B01DVerifier");
     internal bool UsesOwnerB01Warehouse { get; } = B01OwnerWarehouseAdmission.Enabled(config, host);
+    private readonly B01E4TrialCaseAdmission.Binding? trialBinding = B01E4TrialCaseAdmission.ReadConfiguration(config,host);
+    internal bool UsesTrialCaseWork => trialBinding is { Work:true };
+    internal Task VerifyTrialBinding(SqlConnection db,string tenant,CancellationToken ct) =>
+        B01E4TrialCaseAdmission.VerifyBinding(db,null,trialBinding,tenant,ct);
+
+    internal async Task<App03TrialCaseIdentity.Option> AuthorizeTrialCaseWork(SqlConnection db,SqlTransaction tx,
+        ClaimsPrincipal user,CancellationToken ct)
+    {
+        if (!UsesTrialCaseWork || clockPath is null)
+            throw new UnauthorizedAccessException("Trial CASE work is not admitted.");
+        // Read the immutable business instant already attached to THIS connection,
+        // not a second file read that could disagree with its transaction.
+        DateTime day=await db.ExecuteScalarAsync<DateTime>(new CommandDefinition(
+            $"SELECT CONVERT(date,DATEADD(hour,7,{App02c6Clock.SqlUtcNow}))",
+            transaction:tx,cancellationToken:ct));
+        return await App03TrialCaseIdentity.RequireWorkScope(db,tx,trialBinding,user,day,ct);
+    }
     internal bool UsesApp03Field { get; } = config["App03:Profile"] is
         App03A1Profile.FieldName or App03A1Profile.SettlementName or App03A1Profile.FinanceName
         or App03A1Profile.CloseReadinessName or App03A1Profile.TripClosureName or App03A1Profile.SuccessorName;

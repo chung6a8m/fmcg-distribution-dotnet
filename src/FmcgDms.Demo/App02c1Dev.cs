@@ -84,6 +84,22 @@ internal static class App02c1Dev
         var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         string[] roles = c2 ? ["sales", "warehouse"] : ["sales"];
         string Sign(string tenant, string role, string actor) => Token(key, tenant, [role], actor, uniqueSession: true);
+        async Task<string?> TrialCaseCredential(string choice)
+        {
+            if (persistent?.OwnerTrialPreparation is not string preparation || persistent.OwnerB01WarehouseQualification)
+                return null;
+            var parts=choice.Split(' ',StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length!=3 || parts[0] is not ("case-maker" or "case-checker") ||
+                parts[1] is not ("tenant-a" or "tenant-b") || !Guid.TryParseExact(parts[2],"D",out var trip))
+                return null;
+            string tenant=parts[1], purpose=parts[0]=="case-maker"?App03TrialCaseIdentity.MakerPurpose:App03TrialCaseIdentity.CheckerPurpose;
+            await run.Verify(tenant,app03Session:true);
+            await using var db=new SqlConnection(run.Connection(tenant));
+            var eligible=await App03TrialCaseIdentity.ReadEligible(db,tenant,run.Id,source,preparation,
+                App02c6Clock.Read(persistent.ClockPath).AddHours(7).Date,lifetime.Token);
+            var matches=eligible.Where(r=>r.TripId==trip && r.Purpose==purpose).ToArray();
+            return matches.Length==1?Sign(tenant,purpose,matches[0].ActorId):null;
+        }
         var d1Run = d1 ? new App02d1Dev(root, run, source, apiSha256, Sign) : null;
         d1Run?.VerifyDocuments();
         string tokenA = d1Run?.Credential("tenant-a", "sales") ?? Token(key, "tenant-a", roles);
@@ -272,6 +288,11 @@ internal static class App02c1Dev
                 apiStart.Environment["App03__Workspace"] = "true";
                 if (persistent.OwnerB01WarehouseQualification)
                     apiStart.Environment["App03__OwnerWarehouseQualificationNonce"] = run.Id;
+                if (persistent.OwnerTrialPreparation is string preparationMode)
+                {
+                    apiStart.Environment["App03__TrialPreparationSource"] = source;
+                    apiStart.Environment["App03__TrialPreparationMode"] = preparationMode;
+                }
                 if (traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled))
                     apiStart.Environment["App03__CatalogWitness"] = "true";
                 if (persistent.UsesBusinessDay)
@@ -431,7 +452,8 @@ internal static class App02c1Dev
                     Sign("tenant-a", "case_checker", DevF05Evidence.Qa), financeCredentials, closeCredentials,
                     persistent?.UsesBusinessDay == true ? Sign("tenant-a", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null,
                     persistent?.UsesBusinessDay == true ? Sign("tenant-b", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null,
-                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", "warehouse", DevF05Evidence.Receiver) : null));
+                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", "warehouse", DevF05Evidence.Receiver) : null,
+                    persistent?.OwnerTrialPreparation is not null ? TrialCaseCredential : null));
                 await Task.Delay(Timeout.InfiniteTimeSpan, lifetime.Token);
                 return;
             }
@@ -452,12 +474,14 @@ internal static class App02c1Dev
                     if (persistent.UsesTripClosure) Console.WriteLine("Enter backup-assignee for the second day-close work assignee.");
                     if (persistent.UsesSuccessor) Console.WriteLine("Enter closure-checker for independent A remainder approval.");
                     if (settlement) Console.WriteLine("Enter cashier for trip custody and employee advance returns.");
+                    if (persistent.OwnerTrialPreparation is not null)
+                        Console.WriteLine("CASE identity only: case-maker|case-checker tenant-a|tenant-b <trip-guid>. No CASE writes admitted.");
                     Console.WriteLine($"Use Ctrl+C or Stop -RunId {run.Id} to stop and retain both databases.");
                     while (!Console.IsInputRedirected)
                     {
                         var choice = (await Task.Run(Console.ReadLine).WaitAsync(lifetime.Token))?.Trim().ToLowerInvariant();
                         if (choice is null) break;
-                        string? credential = choice switch
+                        string? credential = await TrialCaseCredential(choice) ?? (choice switch
                         {
                             "source" => Token(key, "tenant-a", roles, uniqueSession: true),
                             "peer" => Token(key, "tenant-b", roles, uniqueSession: true),
@@ -482,7 +506,7 @@ internal static class App02c1Dev
                             "accountant" or "reconciler" or "maker" or "checker" when finance =>
                                 Sign("tenant-a", choice, App03FinanceBootstrap.AccountingActor(choice)),
                             _ => null
-                        };
+                        });
                         if (credential is null)
                         {
                             Console.WriteLine("Choose source, receiver, finance, qa or peer.");

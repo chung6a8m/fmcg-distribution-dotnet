@@ -41,6 +41,7 @@ public sealed partial class B01BCommandJourneyTests
         string clock = Path.Combine(directory, "clock.utc");
         var comparisons = new List<Comparison>();
         var steps = new List<object>();
+        var e4ExpiryProofs = new List<object>();
         string? peerBefore = null, peerAfter = null;
         Guid sku = Guid.Empty, warehouse = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty;
         Guid quotaSource = Guid.Empty, loadSource = Guid.Empty, unloadSource = Guid.Empty;
@@ -304,6 +305,10 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(0m, expiry.Lots.Single(l => l.Code == "EARLY").EligibleQuantity);
             Assert.Equal(1m, expiry.Lots.Single(l => l.Code == "EARLY").FreeQuantity);
             Rejected(await commands.GrantB01BQuota(wh, NewQuota(newTrip, warehouse, sku, 7), ct));
+            var e4Commands=E4OrdinaryCommands(scratch,clock);
+            await E4EligibilityDenied(e4Commands,db,tenant,connectionString,peerConnection,wh,"partial-expiry",
+                newTrip,warehouse,sku,7,()=>E4ExpiryFacts(db,tenant,warehouse,sku,new DateTime(2026,11,25)),
+                [10,120000,10,3,7,6,1],e4ExpiryProofs);
             Rejected(await commands.GrantB01BQuota(wh, NewQuota(quotaOnlyTrip, warehouse, sku, 1), ct));
 
             // Actual full-load D3 path after the very lot on the vehicle
@@ -329,6 +334,9 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(7m, expiredPair.PoolFree);
             Assert.Equal(0m, expiredPair.EligibleFree);
             Rejected(await commands.GrantB01BQuota(wh, NewQuota(afterExpiryTrip, warehouse, sku, 1), ct));
+            await E4EligibilityDenied(e4Commands,db,tenant,connectionString,peerConnection,wh,"full-expiry",
+                afterExpiryTrip,warehouse,sku,1,()=>E4ExpiryFacts(db,tenant,warehouse,sku,new DateTime(2026,12,1)),
+                [10,120000,10,3,7,0,7],e4ExpiryProofs);
             steps.Add(new { fullQuotaSource, fullRight, fullLoadSource, expiredReturn,
                 returnedAfterExpiryFree = expiredPair.PoolFree, returnedAfterExpiryEligible = expiredPair.EligibleFree });
             peerAfter = await Digest(peerConnection);
@@ -356,6 +364,7 @@ public sealed partial class B01BCommandJourneyTests
         {
             // Retain partial actual comparisons even on a failed assertion.
             // Existing Full CI uploads TestResults recursively.
+            await WriteE4Eligibility(scratch,tenant,"expiry",completed,e4ExpiryProofs);
             await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01b-{tenant}-journey",
                 new
                 {
