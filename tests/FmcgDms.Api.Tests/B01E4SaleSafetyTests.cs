@@ -31,6 +31,7 @@ public sealed partial class B01BCommandJourneyTests
     {
         var negatives = new List<object>();
         var faults = new List<object>();
+        var recoveryCheckpoints = new List<object>();
         object? scope = null, recovery = null;
         bool complete = false;
         string peerStart = await B01DSaleDigest(peer);
@@ -244,12 +245,37 @@ public sealed partial class B01BCommandJourneyTests
             var committed=await Send(original,false); Guid source=Applied(committed);
             Assert.False(committed.Replayed);
             var postSale=await Facts(); var countsAfterSale=await Counts();
-            string beforeRecovery=await B01DSaleDigest(cs);
+            // Compare protected business rows and durable journal/scope counts at each
+            // individual service boundary, not only after the combined recovery sequence.
+            string? postedFull=null, revokedFull=null, postedEffects=null;
+            async Task<string> CaptureRecovery(string stage)
+            {
+                string full=await B01DSaleDigest(cs), effects=await Effects();
+                int[] counts=await Counts();
+                recoveryCheckpoints.Add(new {stage,fullDigest=full,effectDigest=effects,counts});
+                postedEffects ??= effects;
+                Assert.Equal(postedEffects,effects);
+                Assert.Equal(countsAfterSale,counts);
+                if (stage.StartsWith("revoked",StringComparison.Ordinal))
+                {
+                    revokedFull ??= full;
+                    Assert.Equal(revokedFull,full);
+                }
+                else
+                {
+                    postedFull ??= full;
+                    Assert.Equal(postedFull,full);
+                }
+                return full;
+            }
+            string beforeRecovery=await CaptureRecovery("posted");
             var reopened=new App01c2BPostingService(connections);
             var originalLookup=await reopened.GetB01E3AtomicCashOutcome(sales,original.TripId,original.ProducerId,original.CommandId,ct);
+            await CaptureRecovery("lookup");
             var originalReplay=await reopened.PostB01E3AtomicCashSale(sales,original,ct);
+            await CaptureRecovery("replay");
             var conflict=await reopened.PostB01E3AtomicCashSale(sales,original with {CountedCashAmount=39999},ct);
-            string afterRecovery=await B01DSaleDigest(cs);
+            string afterRecovery=await CaptureRecovery("conflict");
             bool lookupDenied=false,replayDenied=false;
             string revokedBefore="",revokedAfter="";
             await db.ExecuteAsync(new CommandDefinition("""
@@ -258,13 +284,14 @@ public sealed partial class B01BCommandJourneyTests
                 """,new {Tenant=tenant,Actor=SalesActor},cancellationToken:ct));
             try
             {
-                revokedBefore=await B01DSaleDigest(cs);
+                revokedBefore=await CaptureRecovery("revoked");
                 await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>reopened.GetB01E3AtomicCashOutcome(
                     sales,original.TripId,original.ProducerId,original.CommandId,ct));
                 lookupDenied=true;
+                await CaptureRecovery("revoked-lookup");
                 await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>reopened.PostB01E3AtomicCashSale(sales,original,ct));
                 replayDenied=true;
-                revokedAfter=await B01DSaleDigest(cs);
+                revokedAfter=await CaptureRecovery("revoked-replay");
             }
             finally
             {
@@ -273,6 +300,7 @@ public sealed partial class B01BCommandJourneyTests
                     WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='sales'
                     """,new {Tenant=tenant,Actor=SalesActor},cancellationToken:CancellationToken.None));
             }
+            await CaptureRecovery("restored");
             var journal=await Journal(original); string peerAfterRecovery=await B01DSaleDigest(peer);
             recovery=new {commandId=original.CommandId,source,committed,lookup=originalLookup,replay=originalReplay,conflict,
                 journal,before=preSale,after=postSale,countsBefore=countsBeforeSale,countsAfter=countsAfterSale,
@@ -281,7 +309,10 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal(E4Loaded,preSale); Assert.Equal(E4Sold,postSale);
             Assert.Equal(new[]{countsBeforeSale[0]+1,countsBeforeSale[1]+1},countsAfterSale);
             Assert.NotNull(originalLookup); Assert.Equal(source,originalLookup.SourceId); Assert.True(originalLookup.Replayed);
-            Assert.Equal(source,originalReplay.SourceId); Assert.True(originalReplay.Replayed); Assert.Equal("CONFLICT",conflict.Status);
+            Assert.Equal(source,originalReplay.SourceId); Assert.True(originalReplay.Replayed);
+            Assert.Equal("CONFLICT",conflict.Status); Assert.Equal("CONFLICT",conflict.OutcomeCode);
+            Assert.Equal("IDEMPOTENCY_PAYLOAD_MISMATCH",conflict.ReasonCode);
+            Assert.False(conflict.Replayed); Assert.Null(conflict.SourceId);
             Assert.NotNull(journal); Assert.Equal(source,journal.SourceId); Assert.Equal(original.TripId,journal.TripId);
             Assert.Equal(beforeRecovery,afterRecovery); Assert.Equal(revokedBefore,revokedAfter);
             Assert.True(lookupDenied&&replayDenied); Assert.Equal(peerStart,peerAfterRecovery);
@@ -295,7 +326,7 @@ public sealed partial class B01BCommandJourneyTests
                         Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
                     workflowSha=FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
                     runId=Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),attempt=Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
-                    fixtureNonce=scratch.Nonce,tenant,complete,columns=E4SaleColumns,scope,negatives,faults,recovery},
+                    fixtureNonce=scratch.Nonce,tenant,complete,columns=E4SaleColumns,scope,negatives,faults,recovery,recoveryCheckpoints},
                 CancellationToken.None);
         }
     }
