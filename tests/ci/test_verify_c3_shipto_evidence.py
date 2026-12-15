@@ -112,3 +112,46 @@ class ShipToEvidenceTests(unittest.TestCase):
         tx["abortWitness"]["callback"] = dict(elapsedMs=121, utc=stamp)
         self.assertEqual(mod.abort_attribution(dict(requestAborted=True, elapsedMs=120), tx, stages)["status"],
                          "INCOMPLETE_ABORT_CALLBACK_INVALID")
+
+    def proxy(self):
+        return [dict(phase=name, **extra) for name, extra in (
+            ("ingress", {}), ("upstream-request", {}), ("upstream-headers", {"status": 200}),
+            ("upstream-end", {}), ("client-finish", {"status": 200}))]
+
+    def test_proxy_success_requires_complete_coherent_delivery(self):
+        end = dict(status=200, responseStarted=True)
+        self.assertEqual(mod.proxy_attribution(self.proxy(), end, True)["status"], "NORMAL_HTTP_200")
+        for mutation, reason in (
+            ("no_headers", "MISSING_UPSTREAM_HEADERS"), ("no_upstream_end", "MISSING_UPSTREAM_TERMINAL"),
+            ("duplicate", "DUPLICATE_PHASE"), ("client_close", "SUCCESS_DELIVERY_NOT_RECONCILED"),
+            ("api_status", "API_PROXY_STATUS_MISMATCH"), ("client_status", "UPSTREAM_CLIENT_STATUS_MISMATCH"),
+            ("all_500", "SUCCESS_DELIVERY_NOT_RECONCILED"), ("no_response_start", "SUCCESS_DELIVERY_NOT_RECONCILED"),
+            ("late_error", "CONFLICTING_UPSTREAM_TERMINAL"), ("invalid_status", "INVALID_HTTP_STATUS"),
+        ):
+            proxy, api = self.proxy(), dict(end)
+            if mutation == "no_headers": proxy.pop(2)
+            elif mutation == "no_upstream_end": proxy.pop(3)
+            elif mutation == "duplicate": proxy.append(dict(proxy[3]))
+            elif mutation == "client_close": proxy[4] = dict(phase="client-close")
+            elif mutation == "api_status": api["status"] = 500
+            elif mutation == "client_status": proxy[4]["status"] = 500
+            elif mutation == "all_500": api["status"] = proxy[2]["status"] = proxy[4]["status"] = 500
+            elif mutation == "no_response_start": api["responseStarted"] = False
+            elif mutation == "late_error": proxy.append(dict(phase="upstream-error", errorCode="ECONNRESET"))
+            else: proxy[2]["status"] = "200"
+            with self.subTest(mutation=mutation):
+                self.assertEqual(mod.proxy_attribution(proxy, api, True), dict(status="INCOMPLETE", reason=reason))
+
+    def test_proxy_failure_retains_observed_delivery_or_gap(self):
+        end = dict(status=200, responseStarted=True)
+        self.assertEqual(mod.proxy_attribution(self.proxy(), end, False)["status"], "UPSTREAM_COMPLETE_CLIENT_FINISHED")
+        proxy = self.proxy()
+        proxy[-1] = dict(phase="client-close")
+        self.assertEqual(mod.proxy_attribution(proxy, end, False)["status"], "UPSTREAM_COMPLETE_CLIENT_CLOSED")
+        proxy[3:4] = [dict(phase="upstream-aborted"), dict(phase="upstream-error", errorCode="ECONNRESET")]
+        self.assertEqual(mod.proxy_attribution(proxy, end, False),
+                         dict(status="ERROR_PATH_OBSERVED", errorPhases=["upstream-aborted", "upstream-error"]))
+        self.assertEqual(mod.proxy_attribution(proxy, end, True)["status"], "INCOMPLETE")
+        self.assertEqual(mod.proxy_attribution(proxy[:3] + proxy[-1:], end, False)["reason"], "MISSING_UPSTREAM_TERMINAL")
+        proxy = self.proxy()[:2] + [dict(phase="proxy-error", errorCode="ECONNREFUSED"), dict(phase="client-finish", status=502)]
+        self.assertEqual(mod.proxy_attribution(proxy, dict(status=200, responseStarted=False), False)["status"], "ERROR_PATH_OBSERVED")

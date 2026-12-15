@@ -154,6 +154,61 @@ def abort_attribution(end, tx, stages):
             "faultOrder": order}
 
 
+def proxy_attribution(proxy, end, assertion_passed):
+    # The Vite witness emits a fixed phase inventory. A client terminal alone
+    # does not establish an upstream terminal or a coherent HTTP outcome.
+    def incomplete(reason):
+        return {"status": "INCOMPLETE", "reason": reason}
+
+    def valid_status(row):
+        return type(row.get("status")) is int and 100 <= row["status"] <= 599
+
+    allowed = ("ingress", "upstream-request", "upstream-headers", "upstream-end",
+               "upstream-aborted", "upstream-error", "proxy-error", "client-finish", "client-close")
+    events = {}
+    for row in proxy:
+        name = row.get("phase")
+        if name not in allowed:
+            return incomplete("UNKNOWN_PHASE")
+        if name in events:
+            return incomplete("DUPLICATE_PHASE")
+        events[name] = row
+    if not all(name in events for name in ("ingress", "upstream-request")):
+        return incomplete("MISSING_REQUEST_PATH")
+    clients = [name for name in ("client-finish", "client-close") if name in events]
+    if len(clients) != 1:
+        return incomplete("CLIENT_TERMINAL")
+    client = clients[0]
+    headers = events.get("upstream-headers")
+    normal = "upstream-end" in events
+    errors = [name for name in ("upstream-aborted", "upstream-error", "proxy-error") if name in events]
+    if not normal and not errors:
+        return incomplete("MISSING_UPSTREAM_TERMINAL")
+    if normal and errors:
+        return incomplete("CONFLICTING_UPSTREAM_TERMINAL")
+    if (normal or "upstream-aborted" in errors or "upstream-error" in errors) and headers is None:
+        return incomplete("MISSING_UPSTREAM_HEADERS")
+    if (not valid_status(end) or type(end.get("responseStarted")) is not bool
+            or (headers is not None and not valid_status(headers))
+            or (client == "client-finish" and not valid_status(events[client]))):
+        return incomplete("INVALID_HTTP_STATUS")
+    if headers is not None and end["responseStarted"] and end["status"] != headers["status"]:
+        return incomplete("API_PROXY_STATUS_MISMATCH")
+    if normal and client == "client-finish" and headers["status"] != events[client]["status"]:
+        return incomplete("UPSTREAM_CLIENT_STATUS_MISMATCH")
+    if assertion_passed:
+        if (not normal or client != "client-finish" or end["responseStarted"] is not True
+                or end["status"] != 200 or headers["status"] != 200 or events[client]["status"] != 200):
+            return incomplete("SUCCESS_DELIVERY_NOT_RECONCILED")
+        return {"status": "NORMAL_HTTP_200"}
+    # A failed assertion can coexist with a completed HTTP response or an
+    # observed transport failure. Neither establishes the cause of failure.
+    if normal:
+        return {"status": "UPSTREAM_COMPLETE_CLIENT_FINISHED" if client == "client-finish"
+                else "UPSTREAM_COMPLETE_CLIENT_CLOSED"}
+    return {"status": "ERROR_PATH_OBSERVED", "errorPhases": errors}
+
+
 def validate_observer(evidence, source, run, tenant, start, assertion, spid, conn, window_start, window_end):
     stem = "d2-peer-shipto-" + tenant
     log = rows(evidence / (stem + "-sql.ndjson"))
@@ -227,9 +282,7 @@ def validate(root, receipt):
     api = [r for r in markers if r.get("schema") == "D2_PEER_API_V1"]
     proxy = [r for r in markers if r.get("schema") == "DEV_HTTP_PROXY_V1"]
     api_start, end = phase(api, "start"), phase(api, "end")
-    phase(proxy, "ingress")
-    phase(proxy, "upstream-request")
-    exactly([r for r in proxy if r.get("phase") in ("client-finish", "client-close")], "proxy_terminal")
+    proxy_delivery = proxy_attribution(proxy, end, assertion["phase"] == "assertion-pass")
     if api_start.get("apiPid") != end.get("apiPid") or len({r.get("vitePid") for r in proxy}) != 1:
         raise ValueError("host_identity")
     tx = end.get("shipToTransaction", {})
@@ -258,6 +311,8 @@ def validate(root, receipt):
     attribution = sql_attribution(matched, window_ms, assertion["phase"] == "assertion-pass")
     abort = abort_attribution(end, tx, stages)
     gaps = []
+    if proxy_delivery["status"] == "INCOMPLETE":
+        gaps.append("INCOMPLETE_PROXY_" + proxy_delivery["reason"])
     if attribution.startswith("INCOMPLETE"):
         gaps.append(attribution)
     if abort["status"].startswith("INCOMPLETE"):
@@ -270,7 +325,8 @@ def validate(root, receipt):
             "diagnosticGaps": gaps, "correlation": cid, "commandId": cmd, "snapshotCounts": counts,
             "spid": spid, "clientConnectionId": conn, "sqlWindowMs": window_ms,
             "matchedSqlSamples": matched, "peerMatchedSqlSamples": peer_matched, "sqlAttribution": attribution,
-            "abortAttribution": abort, "transactionDisposition": state, "causality": "UNCONFIRMED"}
+            "abortAttribution": abort, "proxyAttribution": proxy_delivery,
+            "transactionDisposition": state, "causality": "UNCONFIRMED"}
 
 
 def main():
