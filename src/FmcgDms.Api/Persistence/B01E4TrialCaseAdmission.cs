@@ -4,7 +4,8 @@ using Microsoft.Data.SqlClient;
 namespace FmcgDms.Api.Persistence;
 
 // Server-side B01E.4 CASE-work candidate, not the W3C qualification flag.
-// The ordinary launcher does not install the separate admission marker yet.
+// Only the dedicated lifecycle evidence runner installs the separate marker.
+// The public launcher still issues no CASE-work credentials or admission switch.
 // Preparation metadata alone must NEVER admit business writes.
 internal static class B01E4TrialCaseAdmission
 {

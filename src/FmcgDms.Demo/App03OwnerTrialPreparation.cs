@@ -1,4 +1,5 @@
 using Dapper;
+using FmcgDms.Api.Persistence;
 using Microsoft.Data.SqlClient;
 
 namespace FmcgDms.Demo;
@@ -51,9 +52,12 @@ internal static class App03OwnerTrialPreparation
             THROW 51940,'Trial preparation ownership mismatch.',1;
         """;
 
-    internal static async Task Install(string connection, string runId, string tenant, string source, string mode)
+    internal static async Task Install(string connection, string runId, string tenant, string source, string mode,
+        string? workVersion = null)
     {
         RequireFreshStart("Start", source, true, false, mode);
+        if (workVersion is not null && workVersion != B01E4TrialCaseAdmission.Version)
+            throw new InvalidOperationException("Unsupported trial CASE work marker version.");
         await using var db = new SqlConnection(connection);
         await db.OpenAsync();
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
@@ -69,27 +73,48 @@ internal static class App03OwnerTrialPreparation
             INSERT dbo.LocalApp03OwnerTrialPreparation(Slot,RunId,TenantId,CreatedSource,Mode)
             VALUES(1,@RunId,@Tenant,@Source,@Mode);
             """,new {RunId=runId,Tenant=tenant,Source=source,Mode=mode},tx));
+        if (workVersion is not null)
+        {
+            // Preparation and CASE metadata are atomic within each owned tenant DB.
+            // A partially prepared pair never publishes a Ready session.
+            await db.ExecuteAsync(new CommandDefinition("""
+                IF OBJECT_ID(N'dbo.LocalApp03TrialCaseWorkAdmission',N'U') IS NOT NULL
+                    THROW 51944,'Trial CASE work marker already exists.',1;
+                CREATE TABLE dbo.LocalApp03TrialCaseWorkAdmission(
+                    Slot int NOT NULL PRIMARY KEY CHECK(Slot=1),
+                    RunId char(32) NOT NULL,
+                    TenantId nvarchar(64) NOT NULL,
+                    CreatedSource char(40) NOT NULL,
+                    Mode varchar(16) NOT NULL CHECK(Mode IN ('CashOnlyB','MixedAB')),
+                    AdmissionVersion varchar(32) NOT NULL);
+                INSERT dbo.LocalApp03TrialCaseWorkAdmission(Slot,RunId,TenantId,CreatedSource,Mode,AdmissionVersion)
+                VALUES(1,@RunId,@Tenant,@Source,@Mode,@Version);
+                """, new { RunId=runId, Tenant=tenant, Source=source, Mode=mode, Version=workVersion }, tx));
+        }
+        await B01E4TrialCaseAdmission.VerifyBinding(db, tx,
+            new(runId, source, mode, workVersion is not null), tenant, CancellationToken.None);
         await tx.CommitAsync();
     }
 
-    internal static async Task Verify(string connection, string runId, string tenant, string source, string? mode)
+    internal static async Task Verify(string connection, string runId, string tenant, string source,
+        string? mode, string? workVersion = null)
     {
+        if ((mode is not null && (!ValidMode(mode) || !ValidSource(source))) ||
+            (workVersion is not null && (mode is null || workVersion != B01E4TrialCaseAdmission.Version)))
+            throw new InvalidOperationException("Trial preparation manifest/database marker mismatch.");
         await using var db = new SqlConnection(connection);
-        // Even an ordinary resume must reject a stripped preparation marker.
-        // Do not add or repair markers on existing databases.
-        var present = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
-            SELECT CASE WHEN OBJECT_ID(N'dbo.LocalApp03OwnerTrialPreparation',N'U') IS NULL THEN 0 ELSE 1 END;
-            """));
-        if (mode is null && present == 0) return;
-        if (!ValidMode(mode) || !ValidSource(source) || present != 1)
-            throw new InvalidOperationException("Trial preparation manifest/database marker mismatch.");
-        var count = await db.ExecuteScalarAsync<int>(new CommandDefinition(Owned + """
-            SELECT COUNT(*) FROM dbo.LocalApp03OwnerTrialPreparation
-            WHERE Slot=1 AND RunId=@RunId AND TenantId COLLATE Latin1_General_100_BIN2=@Tenant
-                AND CreatedSource COLLATE Latin1_General_100_BIN2=@Source
-                AND Mode COLLATE Latin1_General_100_BIN2=@Mode;
-            """,new {RunId=runId,Tenant=tenant,Source=source,Mode=mode}));
-        if (count != 1)
-            throw new InvalidOperationException("Trial preparation manifest/database marker mismatch.");
+        await db.OpenAsync();
+        try
+        {
+            // Reuse the server's exact owned binding contract, including the absence
+            // of BOTH markers for ordinary sessions and exact work version when set.
+            await B01E4TrialCaseAdmission.VerifyBinding(db, null,
+                mode is null ? null : new(runId, source, mode, workVersion is not null),
+                tenant, CancellationToken.None);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new InvalidOperationException("Trial preparation manifest/database marker mismatch.", ex);
+        }
     }
 }

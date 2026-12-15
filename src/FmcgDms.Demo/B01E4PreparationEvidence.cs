@@ -57,6 +57,7 @@ internal static class B01E4PreparationEvidence
         App03OwnerTrialPreparation.RequireSource(source, source);
         foreach (string mode in new[] { "CashOnlyB", "MixedAB" })
             await RunMode(root, source, mode);
+        await B01E4CaseAdmissionLifecycleEvidence.Run(root, source);
     }
 
     private static async Task RunMode(string root, string source, string mode)

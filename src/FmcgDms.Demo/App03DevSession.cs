@@ -36,6 +36,7 @@ internal sealed class App03DevSession
     internal bool SplitSuccessorLots { get; private init; }
     internal bool OwnerB01WarehouseQualification { get; private init; }
     internal string? OwnerTrialPreparation { get; private set; }
+    internal string? TrialCaseWorkVersion { get; private set; }
     internal bool UsesBusinessDay { get; private set; } = true;
     internal bool UsesField { get; private set; }
     internal bool UsesSettlement { get; private set; }
@@ -59,10 +60,11 @@ internal sealed class App03DevSession
 
     private App03DevSession(string id, string source, bool resume, bool startBeforeField,
         bool settlement, bool finance, bool closeReadiness, bool tripClosure, bool successor,
-        string? ownerTrialPreparation = null)
+        string? ownerTrialPreparation = null, string? trialCaseWorkVersion = null)
     {
         this.source = source;
         OwnerTrialPreparation = ownerTrialPreparation;
+        TrialCaseWorkVersion = trialCaseWorkVersion;
         Resume = resume;
         UsesField = !startBeforeField;
         UsesSuccessor = successor;
@@ -81,7 +83,8 @@ internal sealed class App03DevSession
         expected = new Manifest(ManifestVersion, id, DemoRun.Instance,
             new Binding("tenant-a", RunId.Name("tenant-a"), id), new Binding("tenant-b", RunId.Name("tenant-b"), id),
             Profile, Schema, App03DayBootstrap.Version,
-            App03DayBootstrap.Clock(App03DayBootstrap.FirstDay), source, WebPort: 0, Ready: false, OwnerTrialPreparation: ownerTrialPreparation);
+            App03DayBootstrap.Clock(App03DayBootstrap.FirstDay), source, WebPort: 0, Ready: false, OwnerTrialPreparation: ownerTrialPreparation,
+            TrialCaseWorkVersion: trialCaseWorkVersion);
     }
 
     private static string Home => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -95,8 +98,12 @@ internal sealed class App03DevSession
         bool closeReadiness = false, bool tripClosure = false, bool successor = false, bool splitSuccessorLots = false,
         bool catalogWitness = false, App03SettlementHttpWitness.Context? resumeWitness = null,
         string resumeCheckpoint = "", bool ownerB01WarehouseQualification = false,
-        string? ownerTrialPreparation = null)
+        string? ownerTrialPreparation = null, bool trialCaseWorkCandidate = false)
     {
+        // No public Start flag, no existing-session conversion, no qualification authority.
+        if (trialCaseWorkCandidate && (operation != "Start" || id is null || observe is null ||
+            ownerTrialPreparation is null || !successor || ownerB01WarehouseQualification || splitSuccessorLots))
+            throw new InvalidOperationException("Trial CASE work candidate requires a fresh dedicated evidence Start.");
         if (ownerTrialPreparation is not null)
         {
             App03OwnerTrialPreparation.RequireFreshStart(operation, source, successor,
@@ -199,7 +206,8 @@ internal sealed class App03DevSession
         if (ownerB01WarehouseQualification && (observe is null || id is null || !successor || operation is not ("Start" or "Resume")))
             throw new InvalidOperationException("Owner warehouse qualification is restricted to the dedicated evidence runner.");
         var session = new App03DevSession(id ?? Guid.NewGuid().ToString("N"), source, operation == "Resume",
-            startBeforeField, settlement, finance, closeReadiness, tripClosure, successor, ownerTrialPreparation)
+            startBeforeField, settlement, finance, closeReadiness, tripClosure, successor, ownerTrialPreparation,
+            trialCaseWorkCandidate ? B01E4TrialCaseAdmission.Version : null)
         {
             VerifyHandoff = verifyHandoff,
             VerifyField = verifyField,
@@ -254,7 +262,7 @@ internal sealed class App03DevSession
         {
             session.StopToken = stop.Token;
             if (operation == "Start") await session.Begin();
-            else await session.Verify();
+            else await session.Verify(observe is not null);
             await App02c1Dev.Run("Interactive", root, source, "App03A1", session, observe, catalogWitness,
                 resumeWitness, resumeCheckpoint);
         }
@@ -275,8 +283,11 @@ internal sealed class App03DevSession
             {
                 await RunId.Verify(tenant, app03Session: true);
                 await App03OwnerTrialPreparation.Install(RunId.Connection(tenant), RunId.Id,
-                    tenant, source, mode);
+                    tenant, source, mode, TrialCaseWorkVersion);
             }
+            // Verify the complete pair again before publishing Ready; no repair or
+            // promotion of an incomplete session on Resume.
+            await VerifyBindings(expected);
         }
         await Write(expected with { WebPort = WebPort, Ready = true });
     }
@@ -296,7 +307,7 @@ internal sealed class App03DevSession
         if (OwnerTrialPreparation is not null) Console.WriteLine($"B01E.4 {OwnerTrialPreparation} PREPARATION_ONLY / OWNER_LOT_WRITE_DISABLED.");
     }
 
-    private async Task Verify()
+    private async Task Verify(bool hasObserver)
     {
         var metadata = await Read();
         if (!metadata.Ready)
@@ -304,7 +315,10 @@ internal sealed class App03DevSession
         await VerifyBindings(metadata);
         if (metadata.OwnerTrialPreparation is not null && OwnerB01WarehouseQualification)
             throw new InvalidOperationException("Trial preparation cannot use qualification-only authority.");
+        if (metadata.TrialCaseWorkVersion is not null && !hasObserver)
+            throw new InvalidOperationException("Trial CASE work candidate Resume requires the dedicated evidence runner.");
         OwnerTrialPreparation = metadata.OwnerTrialPreparation;
+        TrialCaseWorkVersion = metadata.TrialCaseWorkVersion;
         UsesBusinessDay = metadata.Seed == App03DayBootstrap.Version;
         if (!UsesBusinessDay)
         {
@@ -431,6 +445,8 @@ internal sealed class App03DevSession
             metadata.Profile != App03A1Profile.SuccessorName)
             throw new InvalidOperationException("CASE provisioning requires a ready B01E.4 preparation session.");
         await session.VerifyBindings(metadata);
+        if (metadata.TrialCaseWorkVersion is not null)
+            throw new InvalidOperationException("CASE work candidate role provisioning is not admitted in this slice.");
         bool created = await App03TrialCaseRoles.Provision(session.RunId, tenant, trip,
             metadata.ClockUtc.Date, metadata.CreatedSource, metadata.OwnerTrialPreparation);
         Console.WriteLine($"B01E.4 CASE role provisioning {(created ? "CREATED" : "UNCHANGED")} for {tenant}/{trip:D}; OWNER_LOT_WRITE_DISABLED.");
@@ -466,7 +482,7 @@ internal sealed class App03DevSession
         {
             await RunId.Verify(tenant, app03Session: true);
             await App03OwnerTrialPreparation.Verify(RunId.Connection(tenant), RunId.Id,
-                tenant, metadata.CreatedSource, metadata.OwnerTrialPreparation);
+                tenant, metadata.CreatedSource, metadata.OwnerTrialPreparation, metadata.TrialCaseWorkVersion);
         }
     }
 
@@ -534,9 +550,12 @@ internal sealed class App03DevSession
                 (!App03OwnerTrialPreparation.ValidMode(loaded.OwnerTrialPreparation) ||
                  !App03OwnerTrialPreparation.ValidSource(loaded.CreatedSource) ||
                  loaded.Profile != App03A1Profile.SuccessorName || loaded.Seed != App03DayBootstrap.Version))
+            || (loaded.TrialCaseWorkVersion is not null &&
+                (loaded.OwnerTrialPreparation is null || loaded.TrialCaseWorkVersion != B01E4TrialCaseAdmission.Version))
             || loaded != expected with { CreatedSource = loaded.CreatedSource, Ready = loaded.Ready,
                 WebPort = loaded.WebPort, Seed = loaded.Seed, ClockUtc = loaded.ClockUtc,
-                Profile = loaded.Profile, Schema = loaded.Schema, OwnerTrialPreparation = loaded.OwnerTrialPreparation })
+                Profile = loaded.Profile, Schema = loaded.Schema, OwnerTrialPreparation = loaded.OwnerTrialPreparation,
+                TrialCaseWorkVersion = loaded.TrialCaseWorkVersion })
             throw new InvalidOperationException("APP-03 session manifest does not match its run, bindings, profile, schema, seed or clock.");
         return loaded;
     }
@@ -583,5 +602,6 @@ internal sealed class App03DevSession
     private sealed record Binding(string TenantId, string Database, string Nonce);
     private sealed record Manifest(string Format, string RunId, string Instance, Binding TenantA, Binding TenantB,
         string Profile, string Schema, string Seed, DateTime ClockUtc, string CreatedSource, int WebPort, bool Ready,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OwnerTrialPreparation = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OwnerTrialPreparation = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? TrialCaseWorkVersion = null);
 }

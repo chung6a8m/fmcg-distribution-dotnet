@@ -292,6 +292,13 @@ internal static class App02c1Dev
                 {
                     apiStart.Environment["App03__TrialPreparationSource"] = source;
                     apiStart.Environment["App03__TrialPreparationMode"] = preparationMode;
+                    if (persistent.TrialCaseWorkVersion is not null)
+                    {
+                        if (persistent.TrialCaseWorkVersion != B01E4TrialCaseAdmission.Version || observe is null ||
+                            persistent.OwnerB01WarehouseQualification)
+                            throw new InvalidOperationException("Trial CASE work candidate host requires the dedicated evidence runner.");
+                        apiStart.Environment["App03__TrialCaseWorkNonce"] = run.Id;
+                    }
                 }
                 if (traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled))
                     apiStart.Environment["App03__CatalogWitness"] = "true";
