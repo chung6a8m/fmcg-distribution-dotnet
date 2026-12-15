@@ -89,10 +89,34 @@ internal static class App02c1Dev
             if (persistent?.OwnerTrialPreparation is not string preparation || persistent.OwnerB01WarehouseQualification)
                 return null;
             var parts=choice.Split(' ',StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length!=3 || parts[0] is not ("case-maker" or "case-checker") ||
-                parts[1] is not ("tenant-a" or "tenant-b") || !Guid.TryParseExact(parts[2],"D",out var trip))
+            if (parts.Length!=3 || parts[0] is not ("case-maker" or "case-checker" or "case-work-maker" or "case-work-checker") ||
+                parts[1] is not ("tenant-a" or "tenant-b") || !Guid.TryParseExact(parts[2],"D",out var trip) || trip==Guid.Empty)
                 return null;
-            string tenant=parts[1], purpose=parts[0]=="case-maker"?App03TrialCaseIdentity.MakerPurpose:App03TrialCaseIdentity.CheckerPurpose;
+            bool work=parts[0] is "case-work-maker" or "case-work-checker";
+            bool maker=parts[0] is "case-maker" or "case-work-maker";
+            string tenant=parts[1], purpose=maker?App03TrialCaseIdentity.MakerPurpose:App03TrialCaseIdentity.CheckerPurpose;
+            // Work credentials are internal observer-only, never copied to the interactive clipboard.
+            if (work)
+            {
+                if (observe is null || persistent.TrialCaseWorkVersion!=B01E4TrialCaseAdmission.Version)
+                    return null;
+                foreach(string boundTenant in DemoRun.Tenants)
+                {
+                    await run.Verify(boundTenant,app03Session:true);
+                    await App03OwnerTrialPreparation.Verify(run.Connection(boundTenant),run.Id,boundTenant,
+                        source,preparation,persistent.TrialCaseWorkVersion);
+                }
+                await using var workDb=new SqlConnection(run.Connection(tenant));
+                await workDb.OpenAsync(lifetime.Token);
+                await using var tx=(SqlTransaction)await workDb.BeginTransactionAsync(System.Data.IsolationLevel.Serializable,lifetime.Token);
+                await B01E4TrialCaseAdmission.VerifyBinding(workDb,tx,new(run.Id,source,preparation,true),tenant,lifetime.Token);
+                var eligibleWork=await App03TrialCaseIdentity.ReadEligible(workDb,tenant,run.Id,source,preparation,
+                    App02c6Clock.Read(persistent.ClockPath).AddHours(7).Date,lifetime.Token,tx);
+                var scoped=eligibleWork.Where(r=>r.TripId==trip && r.Purpose==purpose).ToArray();
+                await tx.CommitAsync(lifetime.Token);
+                return scoped.Length==1?Sign(tenant,maker?App03TrialCaseIdentity.WorkMakerPurpose:
+                    App03TrialCaseIdentity.WorkCheckerPurpose,scoped[0].ActorId):null;
+            }
             await run.Verify(tenant,app03Session:true);
             await using var db=new SqlConnection(run.Connection(tenant));
             var eligible=await App03TrialCaseIdentity.ReadEligible(db,tenant,run.Id,source,preparation,

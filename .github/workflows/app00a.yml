@@ -1320,6 +1320,7 @@ jobs:
             TestResults/b01e3-w3d-positive/
             TestResults/b01e4-preparation/
             TestResults/b01e4-case-admission-lifecycle/
+            TestResults/b01e4-signed-case-issuer/
           if-no-files-found: warn
       - name: Upload test evidence
         if: always()

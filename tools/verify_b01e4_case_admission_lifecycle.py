@@ -25,17 +25,19 @@ def index(rows, key, expected):
     return values
 
 
-def verify(doc, mode, nonce, checkout, source, run, attempt):
+def verify(doc, mode, nonce, checkout, source, run, attempt, signed=False):
     need(mode in MODES and re.fullmatch(r"[0-9a-f]{32}", nonce)
          and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (checkout, source))
          and run.isdecimal() and attempt.isdecimal(), "context")
     need((doc["schema"], doc["mode"], doc["runId"], doc["source"], doc["sourceHeadSha"],
           doc["workflowRunId"], doc["workflowAttempt"], doc["admissionVersion"]) ==
-         ("B01E4_CASE_ADMISSION_LIFECYCLE_V1", mode, nonce, checkout, source, run, attempt, VERSION), "identity")
+         ("B01E4_SIGNED_CASE_ISSUER_V1" if signed else "B01E4_CASE_ADMISSION_LIFECYCLE_V1",
+          mode, nonce, checkout, source, run, attempt, VERSION), "identity")
     need(doc["status"] == "LIFECYCLE_VERIFIED" and doc["removed"] is True
-         and doc["ownerLotWriteAdmission"] == "DISABLED" and doc["signedCaseWork"] == "NOT_ISSUED"
+         and doc["ownerLotWriteAdmission"] == "DISABLED"
+         and doc["signedCaseWork"] == ("CANDIDATE_ISSUER_VERIFIED" if signed else "NOT_ISSUED")
          and doc["physicalOwnerTrial"] == "NOT_VERIFIED", "scope")
-    need(doc["rejections"] == ["public-resume", "ordinary-observer-resume", "wrong-source", "stripped-manifest", "peer-version-mismatch"], "negative inventory")
+    need(doc["rejections"] == ["public-resume", "ordinary-observer-resume", "wrong-source", "stripped-manifest", "peer-version-mismatch"] + (["public-case-provision"] if signed else []), "negative inventory")
     stages = doc["stages"]
     need([s["phase"] for s in stages] == ["start", "resume", "next-day"], "stage inventory")
     previous = None
@@ -66,7 +68,50 @@ def verify(doc, mode, nonce, checkout, source, run, attempt):
         if previous is not None:
             need(previous <= min(stage["apiStart"], stage["viteStart"]), "process overlap")
         previous = max(stage["apiExit"], stage["viteExit"])
+    need(stages[0]["afterBusiness"] == stages[1]["beforeBusiness"], "same-day resume drift")
+    if signed:
+        verify_signed(doc, mode, nonce)
     return nonce
+
+
+def verify_signed(doc, mode, nonce):
+    roles = {"App02ActorRoleGrant", "App05TripOperator"}
+    cash = {"CashHandoverOffer", "CashHandoverAcceptance", "B01E3CashDiscrepancyRecount", "CashierCountEvidence"}
+    def digests(rows, tables):
+        indexed = index(rows, lambda r: (r["tenant"], r["table"]), {(t, a) for t in TENANTS for a in tables})
+        need(all(type(r["rows"]) is int and r["rows"] >= 0 and re.fullmatch(r"[0-9a-fA-F]{64}", r["sha256"])
+                 for r in indexed.values()), "signed digest")
+        return indexed
+    provisions = index(doc["provisionProofs"], lambda r: r["tenant"], TENANTS)
+    proofs = index(doc["signedProofs"], lambda r: r["tenant"], TENANTS)
+    stale = index(doc["staleProofs"], lambda r: r["tenant"], TENANTS)
+    need(len({p["trip"] for p in proofs.values()}) == 2, "trip isolation")
+    for tenant, p in proofs.items():
+        trip = p["trip"]
+        need(re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", trip)
+             and trip.replace("-", "") != "0"*32, "trip identity")
+        for label, role in (("maker", "cashier_supervisor"), ("checker", "case_checker")):
+            b = p[label+"Session"]
+            need(b["tenantId"] == tenant and b["actorId"] == "trial-case-"+label+"-"+trip.replace("-", "")
+                 and b["sessionId"] == nonce and b["businessDate"] == "2026-11-23"
+                 and b["trialCaseWork"] == {"tripId": trip, "roleCode": role, "mode": mode}
+                 and b["cashDiscrepancyWork"] is True and all(b[k] is False for k in
+                     ("sales", "warehouse", "ownerBLotWarehouse", "ownerBAddressBinding", "ownerBCashProposal", "ownerBCashChecker")),
+                 "signed session")
+            need(p[label+"List"] == [] and p[label+"Guards"] == [401]*4, "list/route")
+        need(p["prepDenied"] == 401 and all(p[k] == 403 for k in
+             ("ordinaryDenied", "crossTrip", "makerWrong", "checkerWrong", "revokedMaker", "revokedChecker"))
+             and all(p[k] is True for k in ("peerDenied", "unknownDenied", "makerReissueDenied", "checkerReissueDenied")),
+             "signed authority")
+        need(digests(p["roleBefore"], roles) == digests(p["roleAfter"], roles), "role drift")
+        need(digests(p["cashBefore"], cash) == digests(p["cashAfter"], cash), "cash drift")
+        q = provisions[tenant]
+        before, after, replay = (digests(q[k], roles) for k in ("before", "after", "replay"))
+        need(q["trip"] == trip and after == replay and all(after[k] == before[k] for k in after if k[0] != tenant)
+             and all(after[(tenant, t)]["rows"] == before[(tenant, t)]["rows"] + 2 for t in roles), "provision isolation/replay")
+        n = stale[tenant]
+        need(n["trip"] == trip and n["statuses"] == [401, 401] and n["makerDenied"] is True and n["checkerDenied"] is True,
+             "stale credential")
 
 
 def main():
@@ -78,6 +123,12 @@ def main():
               for p in receipts}
     need(len(nonces) == 2, "reused nonce")
     print("B01E.4 CASE admission lifecycle: 2 modes, 6 stages, 36 route denials; NOT Owner admission.")
+    signed = list(Path("TestResults/b01e4-signed-case-issuer").glob("*/*/case-admission-lifecycle.json"))
+    need(len(signed) == 2 and {p.parent.parent.name for p in signed} == MODES, "signed modes")
+    signed_nonces = {verify(json.loads(p.read_text(encoding="utf-8-sig")), p.parent.parent.name,
+                            p.parent.name, *env, signed=True) for p in signed}
+    need(len(signed_nonces) == 2 and not nonces & signed_nonces, "signed nonce isolation")
+    print("B01E.4 signed CASE issuer: four tenant/mode arms, eight scoped identities, empty CASE lists and role/revocation/stale guards. NOT positive CASE posting or Owner admission.")
 
 
 if __name__ == "__main__":

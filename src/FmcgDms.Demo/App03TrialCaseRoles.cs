@@ -1,5 +1,6 @@
 using System.Data;
 using Dapper;
+using FmcgDms.Api.Persistence;
 using Microsoft.Data.SqlClient;
 
 namespace FmcgDms.Demo;
@@ -13,13 +14,13 @@ internal static class App03TrialCaseRoles
     internal static string Checker(Guid trip) => "trial-case-checker-" + trip.ToString("N");
 
     internal static async Task<bool> Provision(DemoRun run, string tenant, Guid trip,
-        DateTime businessDate, string source, string mode)
+        DateTime businessDate, string source, string mode, string? workVersion = null)
     {
         // The caller holds the stopped session lock and verified BOTH database bindings.
         if (tenant is not ("tenant-a" or "tenant-b") || trip == Guid.Empty)
             throw new InvalidOperationException("Select a valid preparation tenant and trip.");
         await run.Verify(tenant, app03Session: true);
-        await App03OwnerTrialPreparation.Verify(run.Connection(tenant), run.Id, tenant, source, mode);
+        await App03OwnerTrialPreparation.Verify(run.Connection(tenant), run.Id, tenant, source, mode, workVersion);
         await using var db = new SqlConnection(run.Connection(tenant));
         await db.OpenAsync();
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable);
@@ -28,6 +29,8 @@ internal static class App03TrialCaseRoles
             Checker = Checker(trip), Provisioner };
         try
         {
+            if (workVersion is not null)
+                await B01E4TrialCaseAdmission.VerifyBinding(db,tx,new(run.Id,source,mode,true),tenant,CancellationToken.None);
             int result = await db.ExecuteScalarAsync<int>(new CommandDefinition("""
                 IF DB_NAME()<>@Name
                     OR NOT EXISTS(SELECT 1 FROM dbo.LocalDemoOwner WHERE RunId=@RunId)

@@ -436,7 +436,8 @@ internal sealed class App03DevSession
     // Called only under the existing stopped-session lock (or before the
     // newly acquired session launches). No W3D interruption switch is exposed.
     // Separate explicit operator action; never called by Start/Resume/NextDay or by an API route.
-    internal static async Task ProvisionTrialCaseRoles(string source, string id, string tenant, Guid trip)
+    internal static async Task ProvisionTrialCaseRoles(string source, string id, string tenant, Guid trip,
+        bool trialCaseWorkCandidate = false)
     {
         if (tenant is not ("tenant-a" or "tenant-b") || trip == Guid.Empty)
             throw new InvalidOperationException("Select a valid preparation tenant and trip.");
@@ -447,10 +448,10 @@ internal sealed class App03DevSession
             metadata.Profile != App03A1Profile.SuccessorName)
             throw new InvalidOperationException("CASE provisioning requires a ready B01E.4 preparation session.");
         await session.VerifyBindings(metadata);
-        if (metadata.TrialCaseWorkVersion is not null)
-            throw new InvalidOperationException("CASE work candidate role provisioning is not admitted in this slice.");
+        if ((metadata.TrialCaseWorkVersion is not null) != trialCaseWorkCandidate)
+            throw new InvalidOperationException("CASE work candidate role provisioning requires the dedicated evidence runner.");
         bool created = await App03TrialCaseRoles.Provision(session.RunId, tenant, trip,
-            metadata.ClockUtc.Date, metadata.CreatedSource, metadata.OwnerTrialPreparation);
+            metadata.ClockUtc.Date, metadata.CreatedSource, metadata.OwnerTrialPreparation, metadata.TrialCaseWorkVersion);
         Console.WriteLine($"B01E.4 CASE role provisioning {(created ? "CREATED" : "UNCHANGED")} for {tenant}/{trip:D}; OWNER_LOT_WRITE_DISABLED.");
     }
 
