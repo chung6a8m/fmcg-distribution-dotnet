@@ -250,8 +250,13 @@ internal sealed partial class App02c1Service(TenantConnections connections)
 
             // Local synthetic DEV has one writer at a time per tenant DB. A
             // retry sees the committed result before rechecking master versions.
+            if (kind == "SHIP_TO_SELECT") D2PeerHttpTrace.BindShipToCommand(input.CommandId, s.Tenant);
+            D2PeerHttpTrace.MarkShipToTransaction("command_lock_enter");
             await App02a3Sql.Lock(s.Db, s.Tx, "APP02C1:WRITE", ct);
+            D2PeerHttpTrace.MarkShipToTransaction("command_lock_returned");
+            D2PeerHttpTrace.MarkShipToTransaction("command_lookup_enter");
             var old = await s.Outcome(input.CommandId);
+            D2PeerHttpTrace.MarkShipToTransaction("command_lookup_returned");
             if (old is not null)
             {
                 if (old.HashVersion != 1 || !CryptographicOperations.FixedTimeEquals(old.RequestHash, hash))
@@ -261,8 +266,11 @@ internal sealed partial class App02c1Service(TenantConnections connections)
                 return old.ToOutcome();
             }
 
+            D2PeerHttpTrace.MarkShipToTransaction("decide_enter");
             var change = await decide(s);
+            D2PeerHttpTrace.MarkShipToTransaction("decide_returned");
             var result = change.Outcome;
+            D2PeerHttpTrace.MarkShipToTransaction("command_insert_enter");
             await s.Db.ExecuteAsync(s.Sql("""
                 INSERT dbo.C1Command(TenantId,ActorId,CommandId,Kind,HashVersion,RequestHash,HttpStatus,Code,ResultId,Revision)
                 VALUES(@Tenant,@Actor,@CommandId,@Kind,1,@Hash,@HttpStatus,@Code,@Id,@Revision)
@@ -271,7 +279,13 @@ internal sealed partial class App02c1Service(TenantConnections connections)
                 s.Tenant, s.Actor, input.CommandId, Kind = kind, Hash = hash,
                 result.HttpStatus, result.Code, result.Id, result.Revision
             }));
-            if (change.Apply is not null) await change.Apply();
+            D2PeerHttpTrace.MarkShipToTransaction("command_insert_returned");
+            if (change.Apply is not null)
+            {
+                D2PeerHttpTrace.MarkShipToTransaction("apply_enter");
+                await change.Apply();
+                D2PeerHttpTrace.MarkShipToTransaction("apply_returned");
+            }
             return result;
         }, ct, role);
 
@@ -282,6 +296,7 @@ internal sealed partial class App02c1Service(TenantConnections connections)
             throw new UnauthorizedAccessException("Current synthetic role required.");
         return InBoundSession(principal, async s =>
         {
+            D2PeerHttpTrace.MarkShipToTransaction("role_enter");
             if (role == App03CommercialRules.CheckerRole)
             {
                 RequireCommercialProfile();
@@ -292,6 +307,7 @@ internal sealed partial class App02c1Service(TenantConnections connections)
                     throw new UnauthorizedAccessException("Current commercial checker grant required.");
             }
             else await App02a3Sql.RequireRole(s.Db, s.Tx, s.Tenant, s.Actor, role, ct);
+            D2PeerHttpTrace.MarkShipToTransaction("role_returned");
             return await work(s);
         }, ct);
     }
@@ -301,10 +317,23 @@ internal sealed partial class App02c1Service(TenantConnections connections)
         string tenant = App02a3Sql.Tenant(principal);
         string actor = App02a3Sql.Actor(principal);
         await using var db = await connections.OpenApp02c1Async(principal, ct);
+        D2PeerHttpTrace.MarkShipToTransaction("connection_open", db);
         await using var tx = (SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        var result = await work(new Session(db, tx, tenant, actor, ct));
-        await tx.CommitAsync(ct);
-        return result;
+        D2PeerHttpTrace.MarkShipToTransaction("transaction_started");
+        try
+        {
+            var result = await work(new Session(db, tx, tenant, actor, ct));
+            D2PeerHttpTrace.MarkShipToTransaction("commit_enter");
+            await tx.CommitAsync(ct);
+            D2PeerHttpTrace.MarkShipToTransaction("commit_returned");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            D2PeerHttpTrace.MarkShipToTransaction("fault", fault: ex);
+            // Preserve existing await-using disposal and original exception.
+            throw;
+        }
     }
 
     private static bool ValidEdit(Guid? id, string? version) =>

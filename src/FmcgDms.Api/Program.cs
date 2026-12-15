@@ -80,7 +80,9 @@ if (!app03A1 && app.Environment.IsEnvironment("IntegrationTest")
     app.Use(next => context => D2PeerHttpTrace.Observe(context, () => next(context), Console.WriteLine,
         app02d2 && Environment.GetEnvironmentVariable("FMCG_F23209_WITNESS") == "1",
         app02d1 && app.Configuration.GetValue<bool>("App02D2:ConfirmWitness")
-        && Environment.GetEnvironmentVariable("FMCG_F23209C_WITNESS") == "1"));
+        && Environment.GetEnvironmentVariable("FMCG_F23209C_WITNESS") == "1",
+        app.Configuration.GetValue<bool>("App02C1:ShipToWitness")
+        && Environment.GetEnvironmentVariable("FMCG_C1_SHIPTO_WITNESS") == "1"));
 
 // Do not reveal misrouted tenant connection information or allow a fallback DB.
 app.Use(async (context, next) =>
