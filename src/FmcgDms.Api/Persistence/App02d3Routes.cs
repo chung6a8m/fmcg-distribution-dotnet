@@ -4,7 +4,7 @@ namespace FmcgDms.Api.Persistence;
 
 internal static class App02d3Routes
 {
-    internal static void Map(WebApplication app, bool settlement, bool ownerWarehouse = false)
+    internal static void Map(WebApplication app, bool settlement, bool ownerWarehouse = false, bool trialCaseWork = false)
     {
         var group = app.MapGroup("/api/synthetic/app02d3").RequireAuthorization();
         group.AddEndpointFilter(async (context, next) =>
@@ -35,9 +35,10 @@ internal static class App02d3Routes
             App01dCashierUnloadService service, CancellationToken ct) =>
             CommandHttp(await service.AcceptD3Async(user, input, ct)))
             .RequireAuthorization("SyntheticCashier");
+        if (settlement && (ownerWarehouse || trialCaseWork))
+            B01E3W3CCaseWork.Map(group);
         if (settlement && ownerWarehouse)
         {
-            B01E3W3CCaseWork.Map(group);
             group.MapPost("/recount", async (W3CRecountInput input, ClaimsPrincipal user,
                 App01dCashierUnloadService service, CancellationToken ct) =>
                 CommandHttp(await service.RecountW3C(user,input,ct)))

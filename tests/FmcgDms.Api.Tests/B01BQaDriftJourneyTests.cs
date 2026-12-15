@@ -30,6 +30,7 @@ public sealed partial class B01BCommandJourneyTests
         string peerCs = tenant == "tenant-a" ? scratch.TenantBConnectionString : scratch.TenantAConnectionString;
         var comparisons = new List<Comparison>();
         var steps = new List<object>();
+        var e4QaProofs = new List<object>();
         Guid warehouse = Guid.Empty, sku = Guid.Empty, trip = Guid.Empty, vehicle = Guid.Empty, qa = Guid.Empty;
         string? peerBefore = null, peerAfter = null;
         bool completed = false;
@@ -57,6 +58,7 @@ public sealed partial class B01BCommandJourneyTests
             }
 
             var connections = new TenantConnections(Configuration(scratch, clock), new TestEnvironment());
+            var e4Commands=E4OrdinaryCommands(scratch,clock);
             var commands = new App01a2CommandService(connections);
             var c1 = new App02c1Service(connections);
             var settlement = new App01dCashierUnloadService(connections);
@@ -141,6 +143,8 @@ public sealed partial class B01BCommandJourneyTests
                 [2,0,80000,48000,1,1,0,0,null]);
             await Readiness("qa-received-read", trip, 6, 6, 0, 6);
             await DenyQuota("qa-received-denial", trip, warehouse, sku, 7);
+            await E4EligibilityDenied(e4Commands,db,tenant,cs,peerCs,wh,"qa-received",trip,warehouse,sku,7,
+                ()=>E4QaFacts(db,tenant,warehouse,sku,qa,returnCase),[6,72000,6,0,2,0,1,0,0],e4QaProofs);
 
             var approve = new F05Command(Guid.NewGuid(), "APPROVE", returnCase, null, null, null, "Finance review", "B01B-QA-APPROVE");
             Guid approveSource = Applied(await commands.RecordReturn(finance, approve, ct));
@@ -150,6 +154,8 @@ public sealed partial class B01BCommandJourneyTests
                 [2,0,80000,48000,1,1,1,0,null]);
             await Readiness("qa-approved-read", trip, 6, 6, 0, 6);
             await DenyQuota("qa-approved-denial", trip, warehouse, sku, 7);
+            await E4EligibilityDenied(e4Commands,db,tenant,cs,peerCs,wh,"qa-approved",trip,warehouse,sku,7,
+                ()=>E4QaFacts(db,tenant,warehouse,sku,qa,returnCase),[6,72000,6,0,2,0,1,1,0],e4QaProofs);
 
             var release = new F05Command(Guid.NewGuid(), "RELEASE", returnCase, null, null, null, "Independent QA release", "B01B-QA-RELEASE");
             Guid qaReleaseSource = Applied(await commands.RecordReturn(qaChecker, release, ct));
@@ -605,6 +611,7 @@ public sealed partial class B01BCommandJourneyTests
         }
         finally
         {
+            await WriteE4Eligibility(scratch,tenant,"qa",completed,e4QaProofs);
             await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, $"b01b-{tenant}-qa-drift",
                 new
                 {

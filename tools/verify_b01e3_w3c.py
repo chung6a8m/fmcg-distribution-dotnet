@@ -4,6 +4,7 @@ import os
 from uuid import UUID
 from pathlib import Path
 from xml.etree import ElementTree
+from verify_b01e3_w3b import verify_process_instances
 
 def check(ok, message):
     if not ok:
@@ -94,9 +95,7 @@ def main(root=Path("TestResults/b01e3-w3c")):
     check(len(d["processes"]) == len(d["stops"]) == len(d["databases"]) == 4, "four real host stages")
     check([p["action"] for p in d["processes"]] == ["Start","Resume","Resume","Resume"], "host stage order")
     check([p["qualified"] for p in d["processes"]] == [False,True,True,True], "ordinary profile qualification")
-    check(len({p[k] for p in d["processes"] for k in ("apiPid","vitePid")}) == 8 and all(p[k]>0 for p in d["processes"] for k in ("apiPid","vitePid")), "distinct process PIDs")
-    check(all(p["apiPid"]==s["apiPid"] and p["vitePid"]==s["vitePid"] for p,s in zip(d["processes"],d["stops"])), "Stop process linkage")
-    check(all(s["apiExited"] and s["viteExited"] for s in d["stops"]), "actual Stop")
+    verify_process_instances(d["processes"], d["stops"])
     check(all(x == d["databases"][0] for x in d["databases"]), "database identity stable")
     dbs = index(d["databases"][0],lambda x:x["boundTenant"],tenants)
     check(len({x["databaseId"] for x in dbs.values()}) == 2 and all(x["owner"] == x["nonce"] == d["runId"] for x in dbs.values()),"physical two-tenant ownership")

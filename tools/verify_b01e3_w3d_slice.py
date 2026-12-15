@@ -317,10 +317,8 @@ def verify_close(d, root):
     check(len(ps) == len(stops) == len(dbs) == 6 and
           [p["action"] for p in ps] == ["Start"]+["Resume"]*5 and
           [p["qualified"] for p in ps] == [False]+[True]*5, "six real host stages")
-    check(all(x == dbs[0] for x in dbs) and len({p[k] for p in ps for k in ("apiPid","vitePid")}) == 12,
-          "database stable and distinct host PIDs")
-    check(all(p["apiPid"] == s["apiPid"] and p["vitePid"] == s["vitePid"] and s["apiExited"] and s["viteExited"]
-              for p,s in zip(ps,stops)), "actual host stops")
+    check(all(x == dbs[0] for x in dbs), "database stable")
+    w3b.verify_process_instances(ps, stops)
 
 
 def main(root=Path("TestResults/b01e3-w3d")):

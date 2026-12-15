@@ -409,9 +409,7 @@ def verify(root, mode):
           "manifest ahead of clock file and actual Resume recovery")
     check(len(ps)==len(stops)==len(dbs)==count and [p["action"] for p in ps]==["Start"]+["Resume"]*(count-1)
           and [p["qualified"] for p in ps]==[False]+[True]*(count-1),"persistent host inventory")
-    check(len({p[k] for p in ps for k in ("apiPid","vitePid")})==2*count and
-          all(p["apiPid"]==s["apiPid"] and p["vitePid"]==s["vitePid"] and s["apiExited"] and s["viteExited"]
-              for p,s in zip(ps,stops)),"actual process Stop/Resume")
+    w3b.verify_process_instances(ps,stops)
     check(all(x==dbs[0] for x in dbs) and len(dbs[0])==2 and
           {x["boundTenant"] for x in dbs[0]}==set(TENANTS) and
           len({x["databaseId"] for x in dbs[0]})==2 and
