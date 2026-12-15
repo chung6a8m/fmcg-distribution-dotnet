@@ -55,6 +55,7 @@ type Access = Identity & {
   accountingRoles?: string[]
   owner?: boolean
   cashDiscrepancyWork?: boolean
+  trialCasePreparation?: { tripId: string; roleCode: string; mode: string; admission: 'DISABLED' }
   tripClose?: boolean
   tripClosure?: boolean
   aSuccessor?: boolean
@@ -318,7 +319,13 @@ function Workspace() {
       setChecking(true)
       setAttempt(n => n + 1)
     }}>Thử lại</Button>}
-    {authorized && <WorkArea key={JSON.stringify([identityKey(authorized.access), authorized.access.sales,
+    {authorized?.access.trialCasePreparation && <section className="panel panel-content" aria-label="Danh tính CASE DEV">
+      <h2>Danh tính CASE — chuẩn bị DEV</h2>
+      <p>{authorized.access.trialCasePreparation.roleCode} · {authorized.access.trialCasePreparation.mode}</p>
+      <p>Chuyến: {authorized.access.trialCasePreparation.tripId}</p>
+      <p role="status">Danh tính đã xác minh; chưa được phép xử lý CASE hoặc ghi nghiệp vụ.</p>
+    </section>}
+    {authorized && !authorized.access.trialCasePreparation && <WorkArea key={JSON.stringify([identityKey(authorized.access), authorized.access.sales,
       authorized.access.warehouse, authorized.access.returnRole, authorized.access.fieldB,
       authorized.access.handoffRoles, authorized.access.advanceRole, authorized.access.giftRole,
       authorized.access.accountingRoles, authorized.access.adjustmentRole, authorized.access.refundRole, authorized.access.owner,

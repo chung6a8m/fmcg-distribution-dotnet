@@ -9,6 +9,31 @@ def check(condition, label):
     if not condition:
         raise SystemExit("W3B raw gate: " + label)
 
+def verify_process_instances(processes, stops):
+    """Each observed child must be stopped before the next host starts.
+    Windows can reuse a numeric PID after exit; identity includes creation time.
+    """
+    check(len(processes) == len(stops) and len(processes) > 0, "process instance inventory")
+    seen = set()
+    previous_exit = 0
+    for proc, stop in zip(processes, stops):
+        check(proc["apiPid"] != proc["vitePid"], "simultaneous host PIDs")
+        exits = []
+        for kind in ("api", "vite"):
+            pid = proc[kind + "Pid"]
+            start = proc[kind + "StartUtcTicks"]
+            end = stop[kind + "ExitUtcTicks"]
+            check(type(pid) is int and pid > 0 and type(start) is int and start > 0
+                  and type(end) is int and end >= start and start >= previous_exit,
+                  "fresh nonoverlapping process instance")
+            check((pid, start) not in seen, "reused process instance")
+            check(stop[kind + "Pid"] == pid and stop[kind + "StartUtcTicks"] == start
+                  and stop[kind + "Exited"] is True, "stop instance linkage")
+            seen.add((pid, start))
+            exits.append(end)
+        previous_exit = max(exits)
+
+
 def keyed(rows, key, expected):
     result = {key(x): x for x in rows}
     check(len(result) == len(rows) == len(expected) and set(result) == set(expected), "inventory " + str(expected))
@@ -55,11 +80,7 @@ def verify(d):
     check(len(d["processes"]) == len(d["stops"]) == len(d["databases"]) == 3, "process stages")
     check([p["action"] for p in d["processes"]] == ["Start","Resume","Resume"]
           and [p["qualified"] for p in d["processes"]] == [False,True,True], "ordinary profile stages")
-    check(len({p[k] for p in d["processes"] for k in ("apiPid", "vitePid")}) == 6
-          and all(p[k] > 0 for p in d["processes"] for k in ("apiPid", "vitePid")), "fresh process identities")
-    for proc, stop in zip(d["processes"], d["stops"]):
-        check(proc["apiPid"] == stop["apiPid"] and proc["vitePid"] == stop["vitePid"] and
-              stop["apiExited"] and stop["viteExited"], "stop exits")
+    verify_process_instances(d["processes"], d["stops"])
     check(d["databases"][0] == d["databases"][1] == d["databases"][2], "persistent DB identity")
     db = keyed(d["databases"][0], lambda x:x["boundTenant"], tenants)
     check(len({x["databaseId"] for x in db.values()}) == 2 and

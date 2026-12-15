@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
+using FmcgDms.Api.Persistence;
 
 namespace FmcgDms.Api.Authentication;
 
@@ -58,6 +59,14 @@ public static class SyntheticAuth
                                 || !string.Equals(actor, subject, StringComparison.Ordinal)
                                 || string.IsNullOrWhiteSpace(tenant))
                                 context.Fail("Bound synthetic actor and tenant required.");
+                            // No general business role is ever added to a trial bearer.
+                            // Work identities have a separate exact method/path allowlist;
+                            // SQL admission and live trip authority are checked in the service.
+                            var roles=principal?.FindAll("synthetic_role").Select(c=>c.Value).ToArray() ?? [];
+                            if (roles.Any(App03TrialCaseIdentity.IsPurpose) &&
+                                !App03TrialCaseIdentity.AllowsRequest(roles,context.Request.Method,
+                                    context.Request.Path.Value,cfg[B01E4TrialCaseAdmission.WorkNonceKey] is not null))
+                                context.Fail("Trial CASE identity is restricted to its explicitly admitted routes.");
                             return Task.CompletedTask;
                         }
                     }

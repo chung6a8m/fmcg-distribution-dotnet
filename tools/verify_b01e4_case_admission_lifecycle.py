@@ -1,0 +1,84 @@
+"""Independent raw gate for the internal B01E.4 CASE admission lifecycle."""
+import json
+import os
+from pathlib import Path
+import re
+
+MODES = {"CashOnlyB", "MixedAB"}
+TENANTS = {"tenant-a", "tenant-b"}
+VERSION = "B01E4_CASE_WORK_V1"
+TABLES = {"PhysicalStockBalance", "StockPool", "StockRight", "BusinessCommand",
+          "BusinessSource", "LedgerEffect", "SaleDelivery", "CashReceipt",
+          "B01E3CashDiscrepancy", "B01E3CashDiscrepancyAction"}
+ROUTES = {"/api/synthetic/app03/b-lot-warehouse/quota",
+          "/api/synthetic/app03/b-lot-warehouse/load", "/api/synthetic/app03/b-cash/sales"}
+
+
+def need(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def index(rows, key, expected):
+    values = {key(row): row for row in rows}
+    need(len(values) == len(rows) and set(values) == expected, "inventory")
+    return values
+
+
+def verify(doc, mode, nonce, checkout, source, run, attempt):
+    need(mode in MODES and re.fullmatch(r"[0-9a-f]{32}", nonce)
+         and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (checkout, source))
+         and run.isdecimal() and attempt.isdecimal(), "context")
+    need((doc["schema"], doc["mode"], doc["runId"], doc["source"], doc["sourceHeadSha"],
+          doc["workflowRunId"], doc["workflowAttempt"], doc["admissionVersion"]) ==
+         ("B01E4_CASE_ADMISSION_LIFECYCLE_V1", mode, nonce, checkout, source, run, attempt, VERSION), "identity")
+    need(doc["status"] == "LIFECYCLE_VERIFIED" and doc["removed"] is True
+         and doc["ownerLotWriteAdmission"] == "DISABLED" and doc["signedCaseWork"] == "NOT_ISSUED"
+         and doc["physicalOwnerTrial"] == "NOT_VERIFIED", "scope")
+    need(doc["rejections"] == ["public-resume", "ordinary-observer-resume", "wrong-source", "stripped-manifest", "peer-version-mismatch"], "negative inventory")
+    stages = doc["stages"]
+    need([s["phase"] for s in stages] == ["start", "resume", "next-day"], "stage inventory")
+    previous = None
+    for i, stage in enumerate(stages):
+        need(stage["clockUtc"] == ("2026-11-23T02:00:00Z" if i < 2 else "2026-11-24T02:00:00Z"), "clock")
+        before = index(stage["before"], lambda row: row["tenant"], TENANTS)
+        need(stage["before"] == stage["after"] and stage["before"] == stages[0]["before"], "DB identity")
+        for tenant, marker in before.items():
+            need(marker["tenantId"] == tenant and marker["database"] == "Fmcg_App00_" + nonce +
+                 ("_A" if tenant == "tenant-a" else "_B") and marker["runId"] == nonce
+                 and marker["createdSource"] == checkout and marker["mode"] == mode
+                 and marker["admissionVersion"] == VERSION and type(marker["databaseId"]) is int
+                 and marker["databaseId"] > 0 and marker["createdAt"], "marker")
+        need(len({m["databaseId"] for m in before.values()}) == 2, "DB isolation")
+        protected = index(stage["beforeBusiness"], lambda row: (row["tenant"], row["table"]),
+                          {(t, table) for t in TENANTS for table in TABLES})
+        need(stage["beforeBusiness"] == stage["afterBusiness"], "business drift")
+        need(all(type(r["rows"]) is int and r["rows"] >= 0 and
+                 re.fullmatch(r"[0-9a-fA-F]{64}", r["sha256"]) for r in protected.values()), "digest")
+        denials = index(stage["denials"], lambda row: (row["tenant"], row["route"]),
+                        {(t, route) for t in TENANTS for route in ROUTES})
+        need(all(row["status"] == 404 for row in denials.values()), "restricted route")
+        need(stage["oldCredentialStatuses"] == ([] if i == 0 else [401]*4), "credential rotation")
+        need(all(type(stage[k]) is int and stage[k] > 0 for k in
+                 ("apiPid", "vitePid", "apiStart", "viteStart", "apiExit", "viteExit"))
+             and stage["apiPid"] != stage["vitePid"]
+             and stage["apiStart"] < stage["apiExit"] and stage["viteStart"] < stage["viteExit"], "process identity")
+        if previous is not None:
+            need(previous <= min(stage["apiStart"], stage["viteStart"]), "process overlap")
+        previous = max(stage["apiExit"], stage["viteExit"])
+    return nonce
+
+
+def main():
+    env = tuple(os.environ[k] for k in
+                ("GITHUB_SHA", "APP03_SOURCE_HEAD_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    receipts = list(Path("TestResults/b01e4-case-admission-lifecycle").glob("*/*/case-admission-lifecycle.json"))
+    need(len(receipts) == 2 and {p.parent.parent.name for p in receipts} == MODES, "two modes")
+    nonces = {verify(json.loads(p.read_text(encoding="utf-8-sig")), p.parent.parent.name, p.parent.name, *env)
+              for p in receipts}
+    need(len(nonces) == 2, "reused nonce")
+    print("B01E.4 CASE admission lifecycle: 2 modes, 6 stages, 36 route denials; NOT Owner admission.")
+
+
+if __name__ == "__main__":
+    main()
