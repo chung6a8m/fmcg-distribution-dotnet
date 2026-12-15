@@ -76,6 +76,7 @@ public static class App03A1Profile
         foreach (string tenant in new[] { "tenant-a", "tenant-b" })
         {
             await using var db = await connections.OpenApp02c4Async(App02a3Sql.WorkerPrincipal(tenant), ct);
+            await connections.VerifyTrialBinding(db,tenant,ct);
             var state = await ReadSchema(db, nonce, ct);
             RequireSchema(state, complete: true, field: connections.UsesApp03Field, settlement: connections.UsesApp03Settlement,
                 finance: connections.UsesApp03Finance, closeReadiness: connections.UsesApp05CloseReadiness,

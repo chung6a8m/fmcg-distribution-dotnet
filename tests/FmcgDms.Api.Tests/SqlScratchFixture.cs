@@ -85,7 +85,7 @@ public sealed class SqlScratchFixture : IAsyncLifetime
         new(this, tenantAOverride, syntheticEnabled, environment, c1Enabled, c1Nonce, c2Enabled, dedicatedC2, c3Enabled, c4Enabled, visits, advances);
 
     public static string IssueSyntheticToken(string tenantId,
-        string actor = "synthetic-actor", string[]? roles = null, string? subject = null, int expiresInSeconds = 900)
+        string actor = "synthetic-actor", string[]? roles = null, string? subject = null, int expiresInSeconds = 900, string? signingKey = null)
     {
         roles ??= ["warehouse", "sales", "auditor"]; // legacy composite TEST actor only
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -99,7 +99,7 @@ public sealed class SqlScratchFixture : IAsyncLifetime
             ["tenant_id"] = tenantId, ["iat"] = now, ["nbf"] = now - 1, ["exp"] = now + expiresInSeconds
         }));
         string data = head + "." + body;
-        var mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(TestKey), Encoding.ASCII.GetBytes(data));
+        var mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(signingKey ?? TestKey), Encoding.ASCII.GetBytes(data));
         return data + "." + Base64Url(mac);
     }
 

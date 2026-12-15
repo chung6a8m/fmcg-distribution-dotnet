@@ -67,7 +67,36 @@ public sealed partial class B01BCommandJourneyTests
     public Task W3C_case_and_exact_accept_are_mutually_exclusive(string tenant) =>
         VerifyW3AOwnedJourney(tenant, raceOnly: true);
 
-    private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly)
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public Task B01E4_ordinary_quota_competes_across_trips_without_consuming_A_hold(string tenant) =>
+        VerifyW3AOwnedJourney(tenant, raceOnly: false, ownerQuotaRaceOnly: true);
+
+    [Theory]
+    [InlineData("tenant-a")]
+    [InlineData("tenant-b")]
+    public Task B01E4_ordinary_sale_negative_rollback_and_service_recovery(string tenant) =>
+        VerifyW3AOwnedJourney(tenant, raceOnly: false, saleSafetyOnly: true);
+
+    [Theory]
+    [InlineData("tenant-a","CashOnlyB")]
+    [InlineData("tenant-b","CashOnlyB")]
+    [InlineData("tenant-a","MixedAB")]
+    [InlineData("tenant-b","MixedAB")]
+    public Task B01E4_case_work_candidate_scope_and_append_only_service(string tenant,string mode) =>
+        VerifyW3AOwnedJourney(tenant,raceOnly:false,trialCaseMode:mode);
+
+    [Theory]
+    [InlineData("tenant-a","CashOnlyB")]
+    [InlineData("tenant-b","CashOnlyB")]
+    [InlineData("tenant-a","MixedAB")]
+    [InlineData("tenant-b","MixedAB")]
+    public Task B01E4_positive_signed_case_work_http_and_sql(string tenant,string mode) =>
+        VerifyW3AOwnedJourney(tenant,raceOnly:false,trialCaseMode:mode,signedCaseHttp:true);
+
+    private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly, bool ownerQuotaRaceOnly = false,
+        bool saleSafetyOnly = false,string? trialCaseMode = null,bool signedCaseHttp = false)
     {
         await using var scratch = new SqlScratchFixture();
         await scratch.InitializeAsync();
@@ -157,12 +186,19 @@ public sealed partial class B01BCommandJourneyTests
             // The original D2 selection may be perfectly valid yet lack W1
             // provenance for THIS trip. A real other-trip W1 command must not
             // be usable to sell from the current vehicle.
-            var (otherTrip, _) = await PrepareTrip(db, tenant, "W3A-OTHER", new DateTime(2026, 11, 23));
+            var (otherTrip, otherVehicle) = await PrepareTrip(db, tenant, "W3A-OTHER", new DateTime(2026, 11, 23));
             Guid otherSelection = Applied(await c1.SelectAddress(sales,
                 new(Guid.NewGuid(), customer, null, null, null,
                     new C1Address("VN", "HN", "DEV", "02 W3A", "Other receiver")), ct));
             Guid otherShipTo = Applied(await c1.BindB01E3Address(sales,
                 new B01E3AddressInput(Guid.NewGuid(), otherTrip, customer, otherSelection, null), ct));
+            if (ownerQuotaRaceOnly)
+            {
+                await VerifyB01E4QuotaCompetition(scratch, commands, c1,
+                    new App01dCashierUnloadService(connections), db, tenant, cs, peer,
+                    sales, wh, customer, selection, warehouse, sku, trip, vehicle, otherTrip, otherVehicle);
+                return;
+            }
             Guid quotaSource = Applied(await commands.GrantOwnerB01Quota(wh,
                 new B01OwnerQuotaInput(Guid.NewGuid(), trip, warehouse, sku, 5), ct));
             Guid right = await db.QuerySingleAsync<Guid>(new CommandDefinition("""
@@ -186,6 +222,13 @@ public sealed partial class B01BCommandJourneyTests
                 SalesActor, Guid.NewGuid().ToString("N"), "W3A-S-" + Guid.NewGuid().ToString("N"),
                 trip, customer, shipTo, selection, null, manifest, sku, qty, money, "VND", true);
             var original = NewSale();
+            if (saleSafetyOnly)
+            {
+                await VerifyE4SaleSafety(scratch, connections, c1, posting, db, cs, peer, tenant,
+                    sales, checker, original, initial, second, warehouse, vehicle, right,
+                    otherTrip, otherShipTo, otherSelection, clock);
+                return;
+            }
             // W3B read path uses the same assigned actor, W1 proof, B01C price
             // and FEFO prefix; it does not advertise isolated legacy sales.
             var product = await posting.GetW3BSaleWorkspace(sales, trip, customer, shipTo, selection, null, ct);
@@ -467,11 +510,11 @@ public sealed partial class B01BCommandJourneyTests
             if (raceOnly)
                 await VerifyW3CCaseAcceptRace(scratch, connections, db, tenant, trip, peer);
             else
-                await VerifyW3CDiscrepancy(scratch, connections, db, tenant, trip, peer);
+                await VerifyW3CDiscrepancy(scratch, connections, db, tenant, trip, peer,trialCaseMode,clock,signedCaseHttp);
         }
         finally
         {
-            if (!raceOnly)
+            if (!raceOnly && !ownerQuotaRaceOnly && !saleSafetyOnly && trialCaseMode is null)
                 await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3a-" + tenant,
                 new { schema = "B01E3_W3A_ATOMIC_CASH_SQL_V1", sourceHeadSha = FailureDiagnostics.Sha(
                     Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??

@@ -10,6 +10,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from verify_b01e3_w3d_positive import verify_successor_journal, verify_boundary_replay, REPLAY_TABLES, TENANTS, verify_downstream_roles, verify_transfer_proof, TRANSFER_TABLES
 
 
+from verify_b01e3_w3b import verify_process_instances
+
+
+class ProcessIdentityTests(unittest.TestCase):
+    def fixture(self):
+        processes = [
+            dict(apiPid=12,vitePid=13,apiStartUtcTicks=100,viteStartUtcTicks=110),
+            dict(apiPid=14,vitePid=13,apiStartUtcTicks=200,viteStartUtcTicks=210),
+        ]
+        stops = [dict(p, apiExited=True,viteExited=True,
+                      apiExitUtcTicks=p["apiStartUtcTicks"]+40,
+                      viteExitUtcTicks=p["viteStartUtcTicks"]+40) for p in processes]
+        return processes,stops
+
+    def test_pid_reuse_after_real_exit(self):
+        verify_process_instances(*self.fixture())
+
+    def test_different_pid_is_not_enough(self):
+        p,s=self.fixture()
+        p[1]["apiStartUtcTicks"]=s[1]["apiStartUtcTicks"]=120
+        with self.assertRaises(SystemExit):
+            verify_process_instances(p,s)
+
+    def test_wrong_instance_stop_and_missing_exit(self):
+        for changes in (dict(viteStartUtcTicks=111),dict(viteExited=False),
+                        dict(viteExitUtcTicks=99)):
+            p,s=self.fixture()
+            s[0].update(changes)
+            with self.assertRaises(SystemExit):
+                verify_process_instances(p,s)
+
+
 def uid(n):
     return str(UUID(int=n))
 
