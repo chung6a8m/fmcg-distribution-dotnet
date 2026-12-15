@@ -28,7 +28,7 @@ public sealed partial class B01BCommandJourneyTests
     // Reuse the already proven W3A ordinary owned trip, with 80,000 cash in
     // custody, and emit a separate receipt rather than alter the W3A oracle.
     private async Task VerifyW3CDiscrepancy(SqlScratchFixture scratch, TenantConnections connections,
-        SqlConnection db, string tenant, Guid trip, string peer)
+        SqlConnection db, string tenant, Guid trip, string peer,string? trialCaseMode=null,string? trialClock=null)
     {
         var observations = new List<object>();
         bool complete = false;
@@ -65,7 +65,7 @@ public sealed partial class B01BCommandJourneyTests
                 new(SalesActor, Next(), Next(), trip, 40000m), ct));
             Applied(await service.AcceptApp03CashAsync(cashier,
                 new(CashierActor, Next(), Next(), trip, firstOffer, 40000m), ct));
-            decimal offeredAmount = tenant == "tenant-a" ? 40000m : 39999.5m;
+            decimal offeredAmount = trialCaseMode is not null || tenant == "tenant-a" ? 40000m : 39999.5m;
             Guid offer = Applied(await service.OfferD3Async(sales,
                 new(SalesActor, Next(), Next(), trip, offeredAmount), ct));
 
@@ -216,6 +216,13 @@ public sealed partial class B01BCommandJourneyTests
             Assert.Equal("CONFLICT",(await B01E3W3CCaseWork.Record(connections,worker,
                 work with { Reason="Changed original" },ct)).Status);
             Assert.Equal(reported.ActionId,(await B01E3W3CCaseWork.Lookup(connections,worker,trip,caseId,work.CommandId,ct))?.ActionId);
+            if (trialCaseMode is not null)
+            {
+                await VerifyE4CaseWorkCandidate(scratch,db,tenant,trip,peer,caseId,reported.ActionId!.Value,
+                    trialCaseMode,trialClock!,FinancialState);
+                complete=true;
+                return;
+            }
             var proposal = new W3CCaseWorkInput(Guid.NewGuid(),trip,caseId,B01E3W3CCaseWork.Propose,reported.ActionId,
                 "Request a fresh exact recount, no posting", "W3C-recount-proposal");
             var proposed = await B01E3W3CCaseWork.Record(connections,maker,proposal,ct);
@@ -351,7 +358,8 @@ public sealed partial class B01BCommandJourneyTests
         }
         finally
         {
-            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3c-" + tenant,
+            if (trialCaseMode is null)
+                await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory, "b01e3-w3c-" + tenant,
                 new { schema = "B01E3_W3C_DISCREPANCY_SQL_V1",
                     sourceHeadSha = FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA")
                         ?? Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",

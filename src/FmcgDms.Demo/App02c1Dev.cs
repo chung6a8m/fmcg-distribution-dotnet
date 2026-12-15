@@ -65,6 +65,8 @@ internal static class App02c1Dev
         bool d2 = increment == "App02D2";
         bool sharedHttpWitness = persistent is null && mode == "Verify" && (d2 || adjustments || increment is "DevF01" or "App02C3" or "App02C4") && D2PeerWitness.Enabled;
         bool c4ConnectWitness = sharedHttpWitness && increment == "App02C4";
+        bool c3ShipToWitness = sharedHttpWitness && increment == "App02C3"
+            && Environment.GetEnvironmentVariable("FMCG_C1_SHIPTO_WITNESS") == "1";
         bool confirmSetupOnly = Environment.GetEnvironmentVariable("FMCG_F23209C_SETUP_ONLY") == "1";
         if (confirmSetupOnly && (!d2 || !sharedHttpWitness || !D2PeerWitness.F232ConfirmEnabled
             || Environment.GetEnvironmentVariable("FMCG_D2_LOAD_SETUP_WITNESS") != "1"))
@@ -84,6 +86,22 @@ internal static class App02c1Dev
         var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         string[] roles = c2 ? ["sales", "warehouse"] : ["sales"];
         string Sign(string tenant, string role, string actor) => Token(key, tenant, [role], actor, uniqueSession: true);
+        async Task<string?> TrialCaseCredential(string choice)
+        {
+            if (persistent?.OwnerTrialPreparation is not string preparation || persistent.OwnerB01WarehouseQualification)
+                return null;
+            var parts=choice.Split(' ',StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length!=3 || parts[0] is not ("case-maker" or "case-checker") ||
+                parts[1] is not ("tenant-a" or "tenant-b") || !Guid.TryParseExact(parts[2],"D",out var trip))
+                return null;
+            string tenant=parts[1], purpose=parts[0]=="case-maker"?App03TrialCaseIdentity.MakerPurpose:App03TrialCaseIdentity.CheckerPurpose;
+            await run.Verify(tenant,app03Session:true);
+            await using var db=new SqlConnection(run.Connection(tenant));
+            var eligible=await App03TrialCaseIdentity.ReadEligible(db,tenant,run.Id,source,preparation,
+                App02c6Clock.Read(persistent.ClockPath).AddHours(7).Date,lifetime.Token);
+            var matches=eligible.Where(r=>r.TripId==trip && r.Purpose==purpose).ToArray();
+            return matches.Length==1?Sign(tenant,purpose,matches[0].ActorId):null;
+        }
         var d1Run = d1 ? new App02d1Dev(root, run, source, apiSha256, Sign) : null;
         d1Run?.VerifyDocuments();
         string tokenA = d1Run?.Credential("tenant-a", "sales") ?? Token(key, "tenant-a", roles);
@@ -272,6 +290,11 @@ internal static class App02c1Dev
                 apiStart.Environment["App03__Workspace"] = "true";
                 if (persistent.OwnerB01WarehouseQualification)
                     apiStart.Environment["App03__OwnerWarehouseQualificationNonce"] = run.Id;
+                if (persistent.OwnerTrialPreparation is string preparationMode)
+                {
+                    apiStart.Environment["App03__TrialPreparationSource"] = source;
+                    apiStart.Environment["App03__TrialPreparationMode"] = preparationMode;
+                }
                 if (traceResume || (catalogWitness && settlement && observe is not null && App03SettlementSqlObserver.Enabled))
                     apiStart.Environment["App03__CatalogWitness"] = "true";
                 if (persistent.UsesBusinessDay)
@@ -298,6 +321,8 @@ internal static class App02c1Dev
                 apiStart.Environment["App02C6__ClockFile"] = d1Run.ClockPath;
             }
             if (d3) apiStart.Environment["App02D2__Enabled"] = "true";
+            apiStart.Environment.Remove("App02C1__ShipToWitness");
+            if (c3ShipToWitness) apiStart.Environment["App02C1__ShipToWitness"] = "true";
             apiStart.Environment.Remove("App02D2__PeerWitness");
             apiStart.Environment.Remove("App02D2__ConfirmWitness");
             if (confirmSetupOnly) apiStart.Environment["App02D2__ConfirmWitness"] = "true";
@@ -431,7 +456,8 @@ internal static class App02c1Dev
                     Sign("tenant-a", "case_checker", DevF05Evidence.Qa), financeCredentials, closeCredentials,
                     persistent?.UsesBusinessDay == true ? Sign("tenant-a", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null,
                     persistent?.UsesBusinessDay == true ? Sign("tenant-b", App03CommercialRules.CheckerRole, App03CommercialRules.CheckerActor) : null,
-                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", "warehouse", DevF05Evidence.Receiver) : null));
+                    persistent?.UsesBusinessDay == true ? Sign("tenant-b", "warehouse", DevF05Evidence.Receiver) : null,
+                    persistent?.OwnerTrialPreparation is not null ? TrialCaseCredential : null));
                 await Task.Delay(Timeout.InfiniteTimeSpan, lifetime.Token);
                 return;
             }
@@ -452,12 +478,14 @@ internal static class App02c1Dev
                     if (persistent.UsesTripClosure) Console.WriteLine("Enter backup-assignee for the second day-close work assignee.");
                     if (persistent.UsesSuccessor) Console.WriteLine("Enter closure-checker for independent A remainder approval.");
                     if (settlement) Console.WriteLine("Enter cashier for trip custody and employee advance returns.");
+                    if (persistent.OwnerTrialPreparation is not null)
+                        Console.WriteLine("CASE identity only: case-maker|case-checker tenant-a|tenant-b <trip-guid>. No CASE writes admitted.");
                     Console.WriteLine($"Use Ctrl+C or Stop -RunId {run.Id} to stop and retain both databases.");
                     while (!Console.IsInputRedirected)
                     {
                         var choice = (await Task.Run(Console.ReadLine).WaitAsync(lifetime.Token))?.Trim().ToLowerInvariant();
                         if (choice is null) break;
-                        string? credential = choice switch
+                        string? credential = await TrialCaseCredential(choice) ?? (choice switch
                         {
                             "source" => Token(key, "tenant-a", roles, uniqueSession: true),
                             "peer" => Token(key, "tenant-b", roles, uniqueSession: true),
@@ -482,7 +510,7 @@ internal static class App02c1Dev
                             "accountant" or "reconciler" or "maker" or "checker" when finance =>
                                 Sign("tenant-a", choice, App03FinanceBootstrap.AccountingActor(choice)),
                             _ => null
-                        };
+                        });
                         if (credential is null)
                         {
                             Console.WriteLine("Choose source, receiver, finance, qa or peer.");
@@ -569,6 +597,8 @@ internal static class App02c1Dev
             browserStart.Environment["APP02C1_BROWSER_TOKEN_B"] = tokenB;
             browserStart.Environment.Remove("FMCG_C4_CONNECT_SOURCE");
             if (c4ConnectWitness) browserStart.Environment["FMCG_C4_CONNECT_SOURCE"] = sourceHead;
+            browserStart.Environment.Remove("FMCG_C3_SHIPTO_SOURCE");
+            if (c3ShipToWitness) browserStart.Environment["FMCG_C3_SHIPTO_SOURCE"] = sourceHead;
             if (advance)
             {
                 browserStart.Environment["DEV_F02_FINANCE"] = financeToken!;
@@ -739,6 +769,9 @@ internal static class App02c1Dev
             await using var c4BrowserWitness = c4ConnectWitness
                 ? await D2PeerWitness.TryStart(root, source, run, "app02c4", "browser",
                     () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
+            await using var c3ShipToObserver = c3ShipToWitness
+                ? await D2PeerWitness.TryStart(root, source, run, "app02c3", "shipto",
+                    () => (api!.Id, viteProcess!.Id), lifetime.Token) : null;
             browser = Start(browserStart);
             if (d1Run is not null)
             {
@@ -789,6 +822,8 @@ internal static class App02c1Dev
                 ? await DevF08Evidence.ServeCheckpoints(run, root, browser, lifetime.Token)
                 : null;
             await browser.WaitForExitAsync(lifetime.Token);
+            if (c3ShipToWitness)
+                await C3ShipToWitness.Capture(root, sourceHead, run, Actor, browser.ExitCode);
             if (browser.ExitCode != 0) throw new InvalidOperationException($"{feature} browser verification exited {browser.ExitCode}.");
             if (advanceBefore is not null)
             {

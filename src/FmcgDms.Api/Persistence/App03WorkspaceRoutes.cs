@@ -33,6 +33,9 @@ internal static class App03WorkspaceRoutes
                 || expiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
                 return Results.Unauthorized();
 
+            if (user.FindAll("synthetic_role").Any(c=>App03TrialCaseIdentity.IsPurpose(c.Value)))
+                return await App03TrialCaseIdentity.Session(connections,app.Configuration,user,clock,expiresAt,ct);
+
             var orderAccess = WhenGranted(() => service.IdentityC2(user, ct));
             var returnAccess = WhenGranted(() => service.ReturnIdentity(user, ct));
             var handoffAccess = settlement ? WhenGranted(() => handoffService.D3Identity(user, ct)) : Task.FromResult<D3Session?>(null);

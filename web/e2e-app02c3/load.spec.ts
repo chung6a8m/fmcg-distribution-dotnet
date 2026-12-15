@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { installShipToWitness, markShipTo, observeShipToAssertion } from './shipto-witness'
 
 async function signIn(page: Page, route: 'customers' | 'orders' | 'load', slot: 'A' | 'B' = 'A') {
   const token = process.env[(route === 'load' ? 'APP02C3_WAREHOUSE_TOKEN_' : 'APP02C1_BROWSER_TOKEN_') + slot]
@@ -8,9 +9,12 @@ async function signIn(page: Page, route: 'customers' | 'orders' | 'load', slot: 
   await page.getByRole('button', { name: 'Kết nối', exact: true }).click()
 }
 
+test.afterEach(({ page }) => markShipTo(page, 'teardown-start'))
+
 test('C.2 reservation becomes two partial manifests and a failed attempt rolls back', async ({ page, browser, context }, info) => {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
+  await installShipToWitness(page)
   await signIn(page, 'customers')
   await page.getByRole('button', { name: /C2-FIXTURE/ }).click()
   await page.getByRole('button', { name: 'Nhập địa chỉ một lần' }).click()
@@ -19,8 +23,10 @@ test('C.2 reservation becomes two partial manifests and a failed attempt rolls b
   await page.getByLabel('Khu vực').fill('Khu DEV')
   await page.getByLabel('Địa chỉ giao', { exact: true }).fill('03 Duong DEV')
   await page.getByLabel('Người nhận').fill('Nguoi Nhan')
+  markShipTo(page, 'click-start')
   await page.getByRole('button', { name: 'Lưu lựa chọn' }).click()
-  await expect(page.getByText('03 Duong DEV, Khu DEV, HCM, VN')).toBeVisible()
+  markShipTo(page, 'click-returned')
+  await observeShipToAssertion(page, () => expect(page.getByText('03 Duong DEV, Khu DEV, HCM, VN')).toBeVisible())
 
   await signIn(page, 'orders')
   await page.getByRole('combobox', { name: 'Khách hàng', exact: true }).selectOption({ label: 'C2-FIXTURE · Khách hàng C.2 DEV' })

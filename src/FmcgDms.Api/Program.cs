@@ -80,7 +80,9 @@ if (!app03A1 && app.Environment.IsEnvironment("IntegrationTest")
     app.Use(next => context => D2PeerHttpTrace.Observe(context, () => next(context), Console.WriteLine,
         app02d2 && Environment.GetEnvironmentVariable("FMCG_F23209_WITNESS") == "1",
         app02d1 && app.Configuration.GetValue<bool>("App02D2:ConfirmWitness")
-        && Environment.GetEnvironmentVariable("FMCG_F23209C_WITNESS") == "1"));
+        && Environment.GetEnvironmentVariable("FMCG_F23209C_WITNESS") == "1",
+        app.Configuration.GetValue<bool>("App02C1:ShipToWitness")
+        && Environment.GetEnvironmentVariable("FMCG_C1_SHIPTO_WITNESS") == "1"));
 
 // Do not reveal misrouted tenant connection information or allow a fallback DB.
 app.Use(async (context, next) =>
@@ -155,7 +157,7 @@ else if (app02d1)
     App02d2Routes.MapChannelBlocked(app);
 
 if (app02d3)
-    App02d3Routes.Map(app, app03Settlement, tenantCatalog.UsesOwnerB01Warehouse);
+    App02d3Routes.Map(app, app03Settlement, tenantCatalog.UsesOwnerB01Warehouse, tenantCatalog.UsesTrialCaseWork);
 if (app02d4)
     app.Services.GetRequiredService<App02d4Runtime>().Map(app);
 

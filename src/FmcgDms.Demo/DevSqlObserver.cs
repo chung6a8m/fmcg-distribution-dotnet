@@ -392,7 +392,8 @@ internal sealed partial class DevSqlObserver : IAsyncDisposable
             bool first = true;
             var planCandidates = new Dictionary<ConfirmPlanKey, int>();
             bool candidateOverflow = false;
-            string sampleSql = confirmPlanWitness ? ConfirmSampleSql : SampleSql;
+            string sampleSql = confirmPlanWitness ? ConfirmSampleSql
+                : profile == "app02c3" && scope == "shipto" ? ShipToSampleSql : SampleSql;
             reason = "deadline";
             while (!ct.IsCancellationRequested)
             {
@@ -483,6 +484,29 @@ internal sealed partial class DevSqlObserver : IAsyncDisposable
         public Guid? ConnectionId { get; set; }
         public long? TransactionId { get; set; }
     }
+
+    // Same database/row/lock fences. New C1 allowlisted families and statement metadata only.
+    private static readonly string ShipToSampleSql = SampleSql
+        .Replace("CASE WHEN currentStatement.text LIKE '%INSERT dbo.SaleDelivery(%'", """
+            CASE WHEN currentStatement.text LIKE '%FROM dbo.C1Command%' THEN 'C1CommandLookup'
+                 WHEN currentStatement.text LIKE '%INSERT dbo.C1Command%' THEN 'C1CommandInsert'
+                 WHEN currentStatement.text LIKE '%INSERT dbo.C1ShipToSelection%' THEN 'C1ShipToInsert'
+                 WHEN currentStatement.text LIKE '%sp_getapplock%' THEN 'ApplicationLock'
+                 WHEN currentStatement.text LIKE '%INSERT dbo.SaleDelivery(%'
+            """, StringComparison.Ordinal)
+        .Replace("COALESCE(l.obj, 'none') AS lockObject", """
+            COALESCE(l.obj, 'none') AS lockObject,
+            CONVERT(varchar(130),r.plan_handle,2) AS planHandle,
+            CONVERT(varchar(16),r.query_hash,2) AS queryHash,
+            CONVERT(varchar(16),r.query_plan_hash,2) AS queryPlanHash,
+            CONVERT(varchar(64),HASHBYTES('SHA2_256',currentStatement.text),2) AS statementHash,
+            r.statement_start_offset AS statementStartOffset, r.statement_end_offset AS statementEndOffset,
+            r.status AS requestStatus, r.command AS requestCommand, r.connection_id AS connectionId,
+            r.transaction_id AS transactionId
+            """, StringComparison.Ordinal)
+        .Replace("WHEN 'BusinessCommand' THEN 'BusinessCommand'",
+            "WHEN 'C1Command' THEN 'C1Command' WHEN 'C1ShipToSelection' THEN 'C1ShipToSelection' WHEN 'BusinessCommand' THEN 'BusinessCommand'",
+            StringComparison.Ordinal);
 
     private const string SampleSql = """
         SELECT TOP (33) CAST(r.session_id AS int) AS spid, r.request_id AS requestId,
