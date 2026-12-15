@@ -87,8 +87,16 @@ public sealed partial class B01BCommandJourneyTests
     public Task B01E4_case_work_candidate_scope_and_append_only_service(string tenant,string mode) =>
         VerifyW3AOwnedJourney(tenant,raceOnly:false,trialCaseMode:mode);
 
+    [Theory]
+    [InlineData("tenant-a","CashOnlyB")]
+    [InlineData("tenant-b","CashOnlyB")]
+    [InlineData("tenant-a","MixedAB")]
+    [InlineData("tenant-b","MixedAB")]
+    public Task B01E4_positive_signed_case_work_http_and_sql(string tenant,string mode) =>
+        VerifyW3AOwnedJourney(tenant,raceOnly:false,trialCaseMode:mode,signedCaseHttp:true);
+
     private async Task VerifyW3AOwnedJourney(string tenant, bool raceOnly, bool ownerQuotaRaceOnly = false,
-        bool saleSafetyOnly = false,string? trialCaseMode = null)
+        bool saleSafetyOnly = false,string? trialCaseMode = null,bool signedCaseHttp = false)
     {
         await using var scratch = new SqlScratchFixture();
         await scratch.InitializeAsync();
@@ -502,7 +510,7 @@ public sealed partial class B01BCommandJourneyTests
             if (raceOnly)
                 await VerifyW3CCaseAcceptRace(scratch, connections, db, tenant, trip, peer);
             else
-                await VerifyW3CDiscrepancy(scratch, connections, db, tenant, trip, peer,trialCaseMode,clock);
+                await VerifyW3CDiscrepancy(scratch, connections, db, tenant, trip, peer,trialCaseMode,clock,signedCaseHttp);
         }
         finally
         {

@@ -28,7 +28,7 @@ public sealed partial class B01BCommandJourneyTests
     // Reuse the already proven W3A ordinary owned trip, with 80,000 cash in
     // custody, and emit a separate receipt rather than alter the W3A oracle.
     private async Task VerifyW3CDiscrepancy(SqlScratchFixture scratch, TenantConnections connections,
-        SqlConnection db, string tenant, Guid trip, string peer,string? trialCaseMode=null,string? trialClock=null)
+        SqlConnection db, string tenant, Guid trip, string peer,string? trialCaseMode=null,string? trialClock=null,bool signedCaseHttp=false)
     {
         var observations = new List<object>();
         bool complete = false;
@@ -219,7 +219,7 @@ public sealed partial class B01BCommandJourneyTests
             if (trialCaseMode is not null)
             {
                 await VerifyE4CaseWorkCandidate(scratch,db,tenant,trip,peer,caseId,reported.ActionId!.Value,
-                    trialCaseMode,trialClock!,FinancialState);
+                    trialCaseMode,trialClock!,FinancialState,signedCaseHttp);
                 complete=true;
                 return;
             }

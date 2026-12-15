@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Security.Claims;
 using Dapper;
 using FmcgDms.Api.Persistence;
 using FmcgDms.Api.Tenancy;
@@ -48,7 +49,7 @@ public sealed partial class B01BCommandJourneyTests
     // This is direct service/SQL scope coverage, not signed HTTP or product admission.
     private async Task VerifyE4CaseWorkCandidate(SqlScratchFixture scratch,SqlConnection db,
         string tenant,Guid trip,string peer,Guid caseId,Guid reportId,string mode,string clock,
-        Func<Task<string>> financialState)
+        Func<Task<string>> financialState,bool signedHttp=false)
     {
         string source=Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA")
             ?? Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? new string('a',40);
@@ -56,6 +57,8 @@ public sealed partial class B01BCommandJourneyTests
             throw new InvalidOperationException("Expected exact fixture source SHA.");
         var steps=new List<object>();
         var checkpoints=new List<object>();
+        var httpRequests=new List<object>();
+        var issued=new List<object>();
         bool complete=false;
         string makerActor="trial-case-maker-"+trip.ToString("N");
         string checkerActor="trial-case-checker-"+trip.ToString("N");
@@ -186,59 +189,68 @@ public sealed partial class B01BCommandJourneyTests
                 Assert.Equal(1,c.RootElement.GetArrayLength());
                 Assert.Equal(moneyBefore,financial);
             }
+            // Keep the original direct-service path as a separate mandatory gate.
+            await using var http=signedHttp?await B01E4SignedCaseHttpEvidence.Start(cfg,binding,scratch,
+                tenant,trip,clock,issued,httpRequests,ct):null;
+            Task<B01E3W3CCaseWork.WorkItem[]> ReadList(ClaimsPrincipal p,CancellationToken token) =>
+                http is null?B01E3W3CCaseWork.List(candidate,p,token):http.List(p,token);
+            Task<W3CCaseWorkResult> WriteAction(ClaimsPrincipal p,W3CCaseWorkInput input,CancellationToken token) =>
+                http is null?B01E3W3CCaseWork.Record(candidate,p,input,token):http.Record(p,input,token);
+            Task<W3CCaseWorkResult?> ReadOutcome(ClaimsPrincipal p,Guid tr,Guid id,Guid cmd,CancellationToken token) =>
+                http is null?B01E3W3CCaseWork.Lookup(candidate,p,tr,id,cmd,token):http.Lookup(p,tr,id,cmd,token);
             await Capture("before",1);
             var maker=Principal(tenant,makerActor,App03TrialCaseIdentity.WorkMakerPurpose);
             var checker=Principal(tenant,checkerActor,App03TrialCaseIdentity.WorkCheckerPurpose);
             var prep=Principal(tenant,makerActor,App03TrialCaseIdentity.MakerPurpose);
             var broad=Principal(tenant,makerActor,"cashier_supervisor");
-            var before=Assert.Single(await B01E3W3CCaseWork.List(candidate,maker,ct));
+            var before=Assert.Single(await ReadList(maker,ct));
             Assert.Equal(caseId,before.Original.CaseId);
             Assert.True(before.CanPropose);
             Assert.False(before.CanApprove);
             var proposal=new W3CCaseWorkInput(Guid.NewGuid(),trip,caseId,B01E3W3CCaseWork.Propose,reportId,
                 "Candidate independent recount proposal","E4-candidate-proposal");
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.List(candidate,prep,ct));
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.List(candidate,broad,ct));
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.List(candidate,
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadList(prep,ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadList(broad,ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadList(
                 Principal(peerTenant,makerActor,App03TrialCaseIdentity.WorkMakerPurpose),ct));
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(candidate,checker,proposal,ct));
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(candidate,maker,
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>WriteAction(checker,proposal,ct));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>WriteAction(maker,
                 proposal with {TripId=Guid.NewGuid()},ct));
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Lookup(candidate,maker,
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadOutcome(maker,
                 Guid.NewGuid(),caseId,proposal.CommandId,ct));
 
             await Capture("denied",1);
-            var proposed=await B01E3W3CCaseWork.Record(candidate,maker,proposal,ct);
+            var proposed=await WriteAction(maker,proposal,ct);
             Assert.Equal("APPLIED",proposed.Status);
             Assert.NotNull(proposed.ActionId);
             await Capture("proposed",2,proposed);
-            var proposalLookup=await B01E3W3CCaseWork.Lookup(candidate,maker,trip,caseId,proposal.CommandId,ct);
+            var proposalLookup=await ReadOutcome(maker,trip,caseId,proposal.CommandId,ct);
             Assert.Equal(proposed.ActionId,proposalLookup?.ActionId);
             await Capture("proposal-lookup",2,proposalLookup);
-            var proposalReplay=await B01E3W3CCaseWork.Record(candidate,maker,proposal,ct);
+            var proposalReplay=await WriteAction(maker,proposal,ct);
             Assert.True(proposalReplay.Replayed);
             await Capture("proposal-replay",2,proposalReplay);
-            var proposalConflict=await B01E3W3CCaseWork.Record(candidate,maker,proposal with {Reason="Changed original payload"},ct);
+            var proposalConflict=await WriteAction(maker,proposal with {Reason="Changed original payload"},ct);
             Assert.Equal("CONFLICT",proposalConflict.Status);
             await Capture("proposal-conflict",2,proposalConflict);
             var approval=new W3CCaseWorkInput(Guid.NewGuid(),trip,caseId,B01E3W3CCaseWork.Approve,proposed.ActionId,
                 "Candidate independent recount approval","E4-candidate-approval");
-            Assert.True(Assert.Single(await B01E3W3CCaseWork.List(candidate,checker,ct)).CanApprove);
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(candidate,maker,approval,ct));
-            var approved=await B01E3W3CCaseWork.Record(candidate,checker,approval,ct);
+            Assert.True(Assert.Single(await ReadList(checker,ct)).CanApprove);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>WriteAction(maker,approval,ct));
+            var approved=await WriteAction(checker,approval,ct);
             Assert.Equal("APPLIED",approved.Status);
             Assert.NotNull(approved.ActionId);
             await Capture("approved",3,approved);
-            var approvalLookup=await B01E3W3CCaseWork.Lookup(candidate,checker,trip,caseId,approval.CommandId,ct);
+            var approvalLookup=await ReadOutcome(checker,trip,caseId,approval.CommandId,ct);
             Assert.Equal(approved.ActionId,approvalLookup?.ActionId);
             await Capture("approval-lookup",3,approvalLookup);
-            var approvalReplay=await B01E3W3CCaseWork.Record(candidate,checker,approval,ct);
+            var approvalReplay=await WriteAction(checker,approval,ct);
             Assert.True(approvalReplay.Replayed);
             await Capture("approval-replay",3,approvalReplay);
-            var approvalConflict=await B01E3W3CCaseWork.Record(candidate,checker,approval with {EvidenceRef="Changed original approval"},ct);
+            var approvalConflict=await WriteAction(checker,approval with {EvidenceRef="Changed original approval"},ct);
             Assert.Equal("CONFLICT",approvalConflict.Status);
             await Capture("approval-conflict",3,approvalConflict);
-            var final=Assert.Single(await B01E3W3CCaseWork.List(candidate,checker,ct));
+            var final=Assert.Single(await ReadList(checker,ct));
             Assert.Equal("RECOUNT_APPROVED_NOT_RECEIVED",final.State);
             Assert.Equal(3,final.History.Length);
             Assert.Equal(new[]{reportId,proposed.ActionId!.Value,approved.ActionId!.Value},
@@ -256,12 +268,12 @@ public sealed partial class B01BCommandJourneyTests
                 """,new {Tenant=tenant,Trip=trip,Maker=makerActor,Checker=checkerActor},cancellationToken:ct));
             try
             {
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.List(candidate,maker,ct));
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Lookup(candidate,maker,trip,caseId,proposal.CommandId,ct));
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(candidate,maker,proposal,ct));
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.List(candidate,checker,ct));
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Lookup(candidate,checker,trip,caseId,approval.CommandId,ct));
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(candidate,checker,approval,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadList(maker,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadOutcome(maker,trip,caseId,proposal.CommandId,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>WriteAction(maker,proposal,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadList(checker,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadOutcome(checker,trip,caseId,approval.CommandId,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>WriteAction(checker,approval,ct));
                 await Capture("revoked",3);
             }
             finally
@@ -274,8 +286,8 @@ public sealed partial class B01BCommandJourneyTests
             try
             {
                 await File.WriteAllTextAsync(clock,"2026-11-24T01:00:00.0000000Z",ct);
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Lookup(candidate,maker,trip,caseId,proposal.CommandId,ct));
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(candidate,checker,approval,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadOutcome(maker,trip,caseId,proposal.CommandId,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>WriteAction(checker,approval,ct));
                 await Capture("old-day",3);
             }
             finally { await File.WriteAllTextAsync(clock,initialClock,ct); }
@@ -287,8 +299,8 @@ public sealed partial class B01BCommandJourneyTests
                 """,cancellationToken:ct));
             try
             {
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Lookup(candidate,checker,trip,caseId,approval.CommandId,ct));
-                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>B01E3W3CCaseWork.Record(candidate,maker,proposal,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>ReadOutcome(checker,trip,caseId,approval.CommandId,ct));
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>WriteAction(maker,proposal,ct));
                 await Capture("changed-marker",3);
             }
             finally
@@ -298,7 +310,7 @@ public sealed partial class B01BCommandJourneyTests
                     """,new {Version=B01E4TrialCaseAdmission.Version},cancellationToken:ct));
             }
             Assert.Equal(final.History.Select(x=>x.ActionId).ToArray(),
-                Assert.Single(await B01E3W3CCaseWork.List(candidate,checker,ct)).History.Select(x=>x.ActionId).ToArray());
+                Assert.Single(await ReadList(checker,ct)).History.Select(x=>x.ActionId).ToArray());
             await Capture("restored",3);
             string moneyAfter=await financialState(),peerAfter=await B01DSaleDigest(peer);
             Assert.Equal(moneyBefore,moneyAfter);
@@ -309,14 +321,15 @@ public sealed partial class B01BCommandJourneyTests
         }
         finally
         {
-            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory,"b01e4-case-work-candidate-"+mode+"-"+tenant,
-                new {schema="B01E4_CASE_WORK_CANDIDATE_SQL_V2",sourceHeadSha=FailureDiagnostics.Sha(
+            await FailureDiagnostics.WriteAsync(AppContext.BaseDirectory,(signedHttp?"b01e4-case-work-signed-http-":"b01e4-case-work-candidate-")+mode+"-"+tenant,
+                new {schema=signedHttp?"B01E4_SIGNED_CASE_HTTP_SQL_V1":"B01E4_CASE_WORK_CANDIDATE_SQL_V2",sourceHeadSha=FailureDiagnostics.Sha(
                     Environment.GetEnvironmentVariable("APP02A4_SOURCE_HEAD_SHA") ??
                     Environment.GetEnvironmentVariable("APP03_SOURCE_HEAD_SHA") ?? "LOCAL") ?? "INVALID",
                     workflowSha=FailureDiagnostics.Sha(Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "LOCAL") ?? "INVALID",
                     runId=Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),attempt=Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
                     fixtureNonce=scratch.Nonce,tenant,mode,complete,steps,checkpoints,
-                    productAdmission="NOT_ADMITTED",scope="SERVICE_SQL_CANDIDATE_ONLY"},CancellationToken.None);
+                    productAdmission="NOT_ADMITTED",scope=signedHttp?"SIGNED_HTTP_ROUTE_SQL_CANDIDATE_ONLY":"SERVICE_SQL_CANDIDATE_ONLY",
+                    issued,httpRequests},CancellationToken.None);
         }
     }
 }
