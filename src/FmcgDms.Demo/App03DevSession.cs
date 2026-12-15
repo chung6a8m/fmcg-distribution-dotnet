@@ -101,9 +101,11 @@ internal sealed class App03DevSession
         string? ownerTrialPreparation = null, bool trialCaseWorkCandidate = false)
     {
         // No public Start flag, no existing-session conversion, no qualification authority.
-        if (trialCaseWorkCandidate && (operation != "Start" || id is null || observe is null ||
-            ownerTrialPreparation is null || !successor || ownerB01WarehouseQualification || splitSuccessorLots))
-            throw new InvalidOperationException("Trial CASE work candidate requires a fresh dedicated evidence Start.");
+        if (trialCaseWorkCandidate && (operation is not ("Start" or "Resume") || id is null || observe is null ||
+            ownerB01WarehouseQualification || splitSuccessorLots ||
+            (operation == "Start" && (ownerTrialPreparation is null || !successor)) ||
+            (operation == "Resume" && ownerTrialPreparation is not null)))
+            throw new InvalidOperationException("Trial CASE work candidate requires the dedicated evidence runner.");
         if (ownerTrialPreparation is not null)
         {
             App03OwnerTrialPreparation.RequireFreshStart(operation, source, successor,
@@ -262,7 +264,7 @@ internal sealed class App03DevSession
         {
             session.StopToken = stop.Token;
             if (operation == "Start") await session.Begin();
-            else await session.Verify(observe is not null);
+            else await session.Verify(trialCaseWorkCandidate);
             await App02c1Dev.Run("Interactive", root, source, "App03A1", session, observe, catalogWitness,
                 resumeWitness, resumeCheckpoint);
         }
@@ -307,7 +309,7 @@ internal sealed class App03DevSession
         if (OwnerTrialPreparation is not null) Console.WriteLine($"B01E.4 {OwnerTrialPreparation} PREPARATION_ONLY / OWNER_LOT_WRITE_DISABLED.");
     }
 
-    private async Task Verify(bool hasObserver)
+    private async Task Verify(bool trialCaseWorkCandidate)
     {
         var metadata = await Read();
         if (!metadata.Ready)
@@ -315,8 +317,8 @@ internal sealed class App03DevSession
         await VerifyBindings(metadata);
         if (metadata.OwnerTrialPreparation is not null && OwnerB01WarehouseQualification)
             throw new InvalidOperationException("Trial preparation cannot use qualification-only authority.");
-        if (metadata.TrialCaseWorkVersion is not null && !hasObserver)
-            throw new InvalidOperationException("Trial CASE work candidate Resume requires the dedicated evidence runner.");
+        if ((metadata.TrialCaseWorkVersion is not null) != trialCaseWorkCandidate)
+            throw new InvalidOperationException("Trial CASE work candidate Resume requires the dedicated evidence runner and matching persisted mode.");
         OwnerTrialPreparation = metadata.OwnerTrialPreparation;
         TrialCaseWorkVersion = metadata.TrialCaseWorkVersion;
         UsesBusinessDay = metadata.Seed == App03DayBootstrap.Version;

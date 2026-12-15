@@ -35,7 +35,7 @@ class LifecycleTests(unittest.TestCase):
                     source=self.checkout, sourceHeadSha=self.source, workflowRunId="42", workflowAttempt="1",
                     admissionVersion=mod.VERSION, status="LIFECYCLE_VERIFIED", removed=True,
                     ownerLotWriteAdmission="DISABLED", signedCaseWork="NOT_ISSUED", physicalOwnerTrial="NOT_VERIFIED",
-                    rejections=["public-resume", "wrong-source", "stripped-manifest", "peer-version-mismatch"], stages=stages)
+                    rejections=["public-resume", "ordinary-observer-resume", "wrong-source", "stripped-manifest", "peer-version-mismatch"], stages=stages)
 
     def check(self, doc):
         return mod.verify(doc, self.mode, self.nonce, self.checkout, self.source, "42", "1")

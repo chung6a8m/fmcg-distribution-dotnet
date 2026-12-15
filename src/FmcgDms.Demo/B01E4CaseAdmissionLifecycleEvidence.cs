@@ -62,9 +62,11 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
             await Phase("start", "Start", firstDay);
             await Reject("public-resume", "dedicated evidence runner",
                 () => App03DevSession.Run("Resume", root, source, run.Id));
+            await Reject("ordinary-observer-resume", "dedicated evidence runner",
+                () => App03DevSession.Run("Resume", root, source, run.Id, UnexpectedHost));
             await Reject("wrong-source", "exact clean creating source",
                 () => App03DevSession.Run("Resume", root, new string(source[0] == '0' ? '1' : '0', 40),
-                    run.Id, UnexpectedHost));
+                    run.Id, UnexpectedHost, trialCaseWorkCandidate: true));
             // Alter only this stopped, fresh evidence manifest, then restore its
             // original bytes. No production or existing Owner data is involved.
             byte[] original = await File.ReadAllBytesAsync(manifest, ct);
@@ -74,7 +76,7 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
                 Require(stripped.Remove("TrialCaseWorkVersion"), "Candidate manifest version missing.");
                 await File.WriteAllTextAsync(manifest, stripped.ToJsonString(), ct);
                 await Reject("stripped-manifest", "manifest/database marker mismatch",
-                    () => App03DevSession.Run("Resume", root, source, run.Id, UnexpectedHost));
+                    () => App03DevSession.Run("Resume", root, source, run.Id, UnexpectedHost, trialCaseWorkCandidate: true));
             }
             finally { await File.WriteAllBytesAsync(manifest, original); }
             // One-sided mismatch must block before the API starts. Restore the
@@ -87,7 +89,7 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
                 {
                     Require(await ChangeVersion(db, version, "INVALID") == 1, "Peer marker mutation failed.");
                     await Reject("peer-version-mismatch", "manifest/database marker mismatch",
-                        () => App03DevSession.Run("Resume", root, source, run.Id, UnexpectedHost));
+                        () => App03DevSession.Run("Resume", root, source, run.Id, UnexpectedHost, trialCaseWorkCandidate: true));
                 }
                 finally
                 {
@@ -161,7 +163,7 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
                 ready.SetResult(host);
                 return Task.CompletedTask;
             }, successor: operation == "Start", ownerTrialPreparation: operation == "Start" ? mode : null,
-                trialCaseWorkCandidate: operation == "Start");
+                trialCaseWorkCandidate: true);
             if (await Task.WhenAny(ready.Task, hostTask).WaitAsync(ct) == hostTask) await hostTask;
             return await ready.Task.WaitAsync(ct);
         }

@@ -35,7 +35,7 @@ def verify(doc, mode, nonce, checkout, source, run, attempt):
     need(doc["status"] == "LIFECYCLE_VERIFIED" and doc["removed"] is True
          and doc["ownerLotWriteAdmission"] == "DISABLED" and doc["signedCaseWork"] == "NOT_ISSUED"
          and doc["physicalOwnerTrial"] == "NOT_VERIFIED", "scope")
-    need(doc["rejections"] == ["public-resume", "wrong-source", "stripped-manifest", "peer-version-mismatch"], "negative inventory")
+    need(doc["rejections"] == ["public-resume", "ordinary-observer-resume", "wrong-source", "stripped-manifest", "peer-version-mismatch"], "negative inventory")
     stages = doc["stages"]
     need([s["phase"] for s in stages] == ["start", "resume", "next-day"], "stage inventory")
     previous = None
