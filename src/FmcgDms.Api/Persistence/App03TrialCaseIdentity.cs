@@ -106,6 +106,28 @@ internal static class App03TrialCaseIdentity
         return rows.Where(r=>r.ActorId==("trial-case-"+(r.Purpose==MakerPurpose?"maker-":"checker-")+r.TripId.ToString("N"))).ToArray();
     }
 
+    // Shared by the dedicated launcher observer and signed-route evidence.
+    // Both owned bindings must match; target selection is transactional.
+    internal static async Task<Option?> SelectWorkCredential(B01E4TrialCaseAdmission.Binding binding,
+        string tenant, Guid trip, bool maker, DateTime day, Func<string,SqlConnection> connect,CancellationToken ct)
+    {
+        if (!binding.Work || tenant is not ("tenant-a" or "tenant-b") || trip==Guid.Empty) return null;
+        foreach(string boundTenant in new[]{"tenant-a","tenant-b"})
+        {
+            await using var owned=connect(boundTenant);
+            await owned.OpenAsync(ct);
+            await B01E4TrialCaseAdmission.VerifyBinding(owned,null,binding,boundTenant,ct);
+        }
+        await using var db=connect(tenant);
+        await db.OpenAsync(ct);
+        await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+        await B01E4TrialCaseAdmission.VerifyBinding(db,tx,binding,tenant,ct);
+        var eligible=await ReadEligible(db,tenant,binding.Nonce,binding.Source,binding.Mode,day,ct,tx);
+        var scoped=eligible.Where(r=>r.TripId==trip && r.Purpose==(maker?MakerPurpose:CheckerPurpose)).ToArray();
+        await tx.CommitAsync(ct);
+        return scoped.Length==1?scoped[0]:null;
+    }
+
     internal static async Task<Option> RequireWorkScope(SqlConnection db, SqlTransaction tx,
         B01E4TrialCaseAdmission.Binding? binding, ClaimsPrincipal user, DateTime day, CancellationToken ct)
     {

@@ -106,16 +106,11 @@ internal static class App02c1Dev
                     await App03OwnerTrialPreparation.Verify(run.Connection(boundTenant),run.Id,boundTenant,
                         source,preparation,persistent.TrialCaseWorkVersion);
                 }
-                await using var workDb=new SqlConnection(run.Connection(tenant));
-                await workDb.OpenAsync(lifetime.Token);
-                await using var tx=(SqlTransaction)await workDb.BeginTransactionAsync(System.Data.IsolationLevel.Serializable,lifetime.Token);
-                await B01E4TrialCaseAdmission.VerifyBinding(workDb,tx,new(run.Id,source,preparation,true),tenant,lifetime.Token);
-                var eligibleWork=await App03TrialCaseIdentity.ReadEligible(workDb,tenant,run.Id,source,preparation,
-                    App02c6Clock.Read(persistent.ClockPath).AddHours(7).Date,lifetime.Token,tx);
-                var scoped=eligibleWork.Where(r=>r.TripId==trip && r.Purpose==purpose).ToArray();
-                await tx.CommitAsync(lifetime.Token);
-                return scoped.Length==1?Sign(tenant,maker?App03TrialCaseIdentity.WorkMakerPurpose:
-                    App03TrialCaseIdentity.WorkCheckerPurpose,scoped[0].ActorId):null;
+                var scoped=await App03TrialCaseIdentity.SelectWorkCredential(new(run.Id,source,preparation,true),
+                    tenant,trip,maker,App02c6Clock.Read(persistent.ClockPath).AddHours(7).Date,
+                    t=>new SqlConnection(run.Connection(t)),lifetime.Token);
+                return scoped is not null?Sign(tenant,maker?App03TrialCaseIdentity.WorkMakerPurpose:
+                    App03TrialCaseIdentity.WorkCheckerPurpose,scoped.ActorId):null;
             }
             await run.Verify(tenant,app03Session:true);
             await using var db=new SqlConnection(run.Connection(tenant));
