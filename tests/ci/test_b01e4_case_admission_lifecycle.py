@@ -97,7 +97,13 @@ class LifecycleTests(unittest.TestCase):
                 makerGuards=[401]*4, checkerGuards=[401]*4, prepDenied=401, ordinaryDenied=403, crossTrip=403,
                 makerWrong=403, checkerWrong=403, revokedMaker=403, revokedChecker=403, peerDenied=True,
                 unknownDenied=True, makerReissueDenied=True, checkerReissueDenied=True,
-                roleBefore=copy.deepcopy(after), roleAfter=copy.deepcopy(after), cashBefore=rows(cash), cashAfter=rows(cash)))
+                roleBefore=copy.deepcopy(after), roleBeforeRevocation=copy.deepcopy(after),
+                roleAfter=copy.deepcopy(after), cashBefore=rows(cash), cashAfter=rows(cash),
+                roleVersionProof=dict(actor="trial-case-checker-"+trip.replace("-", ""), before="0000000000000001",
+                    revoked="0000000000000002", after="0000000000000003", logicalBefore="A"*64, logicalAfter="A"*64)))
+            for row in d["signedProofs"][-1]["roleAfter"]:
+                if row["tenant"] == tenant and row["table"] == "App02ActorRoleGrant":
+                    row["sha256"] = "a"*64
             d["staleProofs"].append(dict(tenant=tenant, trip=trip, statuses=[401,401], makerDenied=True, checkerDenied=True))
         return d
 
@@ -109,7 +115,8 @@ class LifecycleTests(unittest.TestCase):
 
     def test_signed_fail_closed(self):
         for label in ("missing_arm", "broad_role", "wrong_actor", "wrong_mode", "list_leak", "wrong_role",
-                      "revoked", "old_day", "peer_provision", "replay", "cash_drift", "no_provision"):
+                      "revoked", "old_day", "peer_provision", "replay", "cash_drift", "no_provision",
+                      "role_drift", "pre_revocation_drift", "version_no_advance", "logical_drift", "wrong_version_actor"):
             d = self.signed_fixture()
             p = d["signedProofs"][0]
             q = d["provisionProofs"][0]
@@ -127,6 +134,12 @@ class LifecycleTests(unittest.TestCase):
                 q["replay"] = copy.deepcopy(q["after"])
             elif label == "replay": q["replay"][0]["rows"] += 1
             elif label == "cash_drift": p["cashAfter"][0]["rows"] += 1
+            elif label == "role_drift":
+                next(r for r in p["roleAfter"] if r["tenant"] != p["tenant"])["sha256"] = "1"*64
+            elif label == "pre_revocation_drift": p["roleBeforeRevocation"][0]["rows"] += 1
+            elif label == "version_no_advance": p["roleVersionProof"]["after"] = p["roleVersionProof"]["revoked"]
+            elif label == "logical_drift": p["roleVersionProof"]["logicalAfter"] = "B"*64
+            elif label == "wrong_version_actor": p["roleVersionProof"]["actor"] = "other-checker"
             else: d["provisionProofs"].pop()
             with self.subTest(label=label), self.assertRaises(ValueError):
                 self.check_signed(d)

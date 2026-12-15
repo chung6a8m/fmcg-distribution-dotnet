@@ -103,7 +103,19 @@ def verify_signed(doc, mode, nonce):
              ("ordinaryDenied", "crossTrip", "makerWrong", "checkerWrong", "revokedMaker", "revokedChecker"))
              and all(p[k] is True for k in ("peerDenied", "unknownDenied", "makerReissueDenied", "checkerReissueDenied")),
              "signed authority")
-        need(digests(p["roleBefore"], roles) == digests(p["roleAfter"], roles), "role drift")
+        role_before = digests(p["roleBefore"], roles)
+        role_after = digests(p["roleAfter"], roles)
+        need(role_before == digests(p["roleBeforeRevocation"], roles), "pre-revocation role drift")
+        changed = (tenant, "App02ActorRoleGrant")
+        need(all(role_before[k] == role_after[k] for k in role_before if k != changed)
+             and role_before[changed]["rows"] == role_after[changed]["rows"]
+             and role_before[changed]["sha256"] != role_after[changed]["sha256"], "role drift")
+        v = p["roleVersionProof"]
+        need(v["actor"] == "trial-case-checker-"+trip.replace("-", "")
+             and all(re.fullmatch(r"[0-9A-F]{16}", v[k]) for k in ("before", "revoked", "after"))
+             and v["before"] < v["revoked"] < v["after"]
+             and re.fullmatch(r"[0-9A-F]{64}", v["logicalBefore"])
+             and v["logicalBefore"] == v["logicalAfter"], "scoped rowversion")
         need(digests(p["cashBefore"], cash) == digests(p["cashAfter"], cash), "cash drift")
         q = provisions[tenant]
         before, after, replay = (digests(q[k], roles) for k in ("before", "after", "replay"))

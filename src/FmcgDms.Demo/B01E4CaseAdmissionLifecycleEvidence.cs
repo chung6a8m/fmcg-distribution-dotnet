@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
@@ -252,6 +254,29 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
             return doc.RootElement.Clone();
         }
 
+        // Full-row digests remain the rule. Only the explicitly toggled checker
+        // grant's SQL-generated rowversion may change during revoke/restore.
+        // JSON_MODIFY removes that one property on that one row; all other
+        // fields (including ChangedAtUtc/ChangedBy) and all other rows are bound.
+        async Task<(string Logical, string Version)> CheckerGrantState(string tenant,string actor)
+        {
+            await run.Verify(tenant,app03Session:true);
+            await using var db=new SqlConnection(run.Connection(tenant));
+            await db.OpenAsync(ct);
+            var args=new {Tenant=tenant,Actor=actor};
+            string version=await db.QuerySingleAsync<string>(new CommandDefinition("""
+                SELECT CONVERT(char(16),RowVersion,2) FROM dbo.App02ActorRoleGrant
+                WHERE TenantId=@Tenant AND ActorId=@Actor AND RoleCode='case_checker'
+                """,args,cancellationToken:ct));
+            string[] images=(await db.QueryAsync<string>(new CommandDefinition("""
+                SELECT CASE WHEN source.TenantId=@Tenant AND source.ActorId=@Actor AND source.RoleCode='case_checker'
+                    THEN JSON_MODIFY((SELECT source.* FOR JSON PATH,WITHOUT_ARRAY_WRAPPER,INCLUDE_NULL_VALUES),'$.RowVersion',NULL)
+                    ELSE (SELECT source.* FOR JSON PATH,WITHOUT_ARRAY_WRAPPER,INCLUDE_NULL_VALUES) END
+                FROM dbo.App02ActorRoleGrant source
+                """,args,cancellationToken:ct))).Order(StringComparer.Ordinal).ToArray();
+            return (Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(images)))),version);
+        }
+
         async Task SignedPhase(App03DevHost host,string phase)
         {
             var issue=host.TrialCaseCredential??throw new InvalidOperationException("Candidate selector missing.");
@@ -283,6 +308,7 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
                     continue;
                 }
                 var cashBefore=await DevF01Evidence.Capture(run,cashTables);
+                var roleBefore=await DevF01Evidence.Capture(run,roleTables);
                 string maker=await issue(makerChoice)??throw new InvalidOperationException("Work Maker not issued.");
                 string checker=await issue(checkerChoice)??throw new InvalidOperationException("Work Checker not issued.");
                 tokens.Add(tenant,(maker,checker));
@@ -334,7 +360,8 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
                 // Independently revoke a live assignment and a live role. Restore only this owned fixture
                 // so NextDay refusal is tested against active roles on an old trip, not revoked authority.
                 await using var scopedDb=new SqlConnection(run.Connection(tenant));
-                var roleBefore=await DevF01Evidence.Capture(run,roleTables);
+                var roleBeforeRevocation=await DevF01Evidence.Capture(run,roleTables);
+                Require(roleBefore.SequenceEqual(roleBeforeRevocation),"Signed denial changed role rows.");
                 const string makerSql="""
                     UPDATE dbo.App05TripOperator SET IsActive=@Active
                     WHERE TenantId=@Tenant AND TripId=@Trip AND ActorId=@Actor AND IsActive<>@Active
@@ -355,17 +382,37 @@ internal static class B01E4CaseAdmissionLifecycleEvidence
                 await Change(makerSql,makerActor,false);
                 try { revokedMaker=await Status(host,maker,workRoute,false); makerReissueDenied=await issue(makerChoice) is null; }
                 finally { await Change(makerSql,makerActor,true); }
+                var checkerBefore=await CheckerGrantState(tenant,checkerActor);
+                string checkerRevokedVersion;
                 await Change(checkerSql,checkerActor,false);
-                try { revokedChecker=await Status(host,checker,sessionRoute,false); checkerReissueDenied=await issue(checkerChoice) is null; }
+                try
+                {
+                    checkerRevokedVersion=(await CheckerGrantState(tenant,checkerActor)).Version;
+                    revokedChecker=await Status(host,checker,sessionRoute,false);
+                    checkerReissueDenied=await issue(checkerChoice) is null;
+                }
                 finally { await Change(checkerSql,checkerActor,true); }
+                var checkerAfter=await CheckerGrantState(tenant,checkerActor);
                 Require(revokedMaker==403&&revokedChecker==403&&makerReissueDenied&&checkerReissueDenied,
                     "Revoked CASE authority accepted.");
                 var roleAfter=await DevF01Evidence.Capture(run,roleTables);
                 var cashAfter=await DevF01Evidence.Capture(run,cashTables);
-                Require(roleBefore.SequenceEqual(roleAfter)&&cashBefore.SequenceEqual(cashAfter),"Signed guard changed protected rows.");
+                var roleVersionProof=new { actor=checkerActor, before=checkerBefore.Version,
+                    revoked=checkerRevokedVersion, after=checkerAfter.Version,
+                    logicalBefore=checkerBefore.Logical,logicalAfter=checkerAfter.Logical };
+                // Preserve the raw snapshots even if the invariant below fails.
                 signedProofs.Add(new {tenant,trip,makerSession,checkerSession,makerList,checkerList,prepDenied,ordinaryDenied,
                     peerDenied,unknownDenied,makerGuards,checkerGuards,crossTrip,makerWrong,checkerWrong,revokedMaker,revokedChecker,
-                    makerReissueDenied,checkerReissueDenied,roleBefore,roleAfter,cashBefore,cashAfter});
+                    makerReissueDenied,checkerReissueDenied,roleBefore,roleBeforeRevocation,roleAfter,roleVersionProof,cashBefore,cashAfter});
+                bool IsChangedGrant(DevF01Evidence.TableState r)=>r.Tenant==tenant && r.Table=="App02ActorRoleGrant";
+                var grantBefore=roleBefore.Single(IsChangedGrant);
+                var grantAfter=roleAfter.Single(IsChangedGrant);
+                Require(roleBefore.Where(r=>!IsChangedGrant(r)).SequenceEqual(roleAfter.Where(r=>!IsChangedGrant(r))) &&
+                    grantBefore.Rows==grantAfter.Rows && grantBefore.Sha256!=grantAfter.Sha256 &&
+                    checkerBefore.Logical==checkerAfter.Logical &&
+                    string.CompareOrdinal(checkerBefore.Version,checkerRevokedVersion)<0 &&
+                    string.CompareOrdinal(checkerRevokedVersion,checkerAfter.Version)<0 &&
+                    cashBefore.SequenceEqual(cashAfter),"Signed guard changed protected rows beyond the scoped checker rowversion.");
             }
         }
 
