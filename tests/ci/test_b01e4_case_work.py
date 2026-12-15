@@ -72,3 +72,52 @@ class CaseWorkGateTests(unittest.TestCase):
         rows=[example(m,t) for m in gate.MODES for t in gate.TENANTS]
         rows[-1]=copy.deepcopy(rows[0])
         with self.assertRaises(ValueError):gate.verify_all(rows,"a"*40,"b"*40,"123","1")
+
+
+
+def signed_example(mode="CashOnlyB",tenant="tenant-a"):
+    r=example(mode,tenant);w=r["steps"][2];h=w["history"]
+    r.update(schema="B01E4_SIGNED_CASE_HTTP_SQL_V1",scope="SIGNED_HTTP_ROUTE_SQL_CANDIDATE_ONLY")
+    r["issued"]=[dict(tenant=tenant,trip=w["trip"],actorId=h[i]["actorId"],roleCode=role,purpose=purpose)
+        for i,role,purpose in ((1,"cashier_supervisor","trial_case_work_maker"),
+                               (2,"case_checker","trial_case_work_checker"))]
+    r["httpRequests"]=[]
+    cps={x["stage"]:x for x in r["checkpoints"]}
+    for who,what,status,stage in gate.HTTP_STEPS:
+        t,actor,purpose=gate.http_identity(r,w,who)
+        method,route,payload=gate.http_shape(w,what,str(uuid.uuid4()) if what.startswith("wrong-") else None)
+        body=None
+        if status not in (401,403):
+            cp=cps[stage]
+            if what=="list":
+                original=copy.deepcopy(cp["original"][0]);original["acceptanceId"]=None
+                body=[dict(original=original,history=copy.deepcopy(h[:len(cp["actions"])]),recounts=[],
+                    canReport=False,canPropose=stage=="before",canApprove=stage=="proposed",
+                    state=w["state"] if stage in ("approved","restored") else "OPEN")]
+            else: body=copy.deepcopy(cp["result"])
+        r["httpRequests"].append(dict(tenant=t,actorId=actor,purpose=purpose,method=method,
+            route=route,input=payload,status=status,body=body))
+    return r
+
+
+class SignedCaseHttpGateTests(unittest.TestCase):
+    def check(self,r): return gate.verify(r,"a"*40,"b"*40,"123","1",signed=True)
+    def test_four_arms(self):
+        gate.verify_all([signed_example(m,t) for m in gate.MODES for t in gate.TENANTS],
+                        "a"*40,"b"*40,"123","1",signed=True)
+    def test_mutants(self):
+        for change in (
+            lambda r:r["httpRequests"].pop(),
+            lambda r:r["issued"][0].update(purpose="cashier_supervisor"),
+            lambda r:r["httpRequests"][1].update(status=200),
+            lambda r:r["httpRequests"][3].update(tenant=r["tenant"]),
+            lambda r:r["httpRequests"][7]["input"].update(reason="wrong"),
+            lambda r:r["httpRequests"][8]["body"].update(replayed=False),
+            lambda r:r["httpRequests"][10].update(status=200),
+            lambda r:r["httpRequests"][17]["body"][0]["history"].pop(),
+            lambda r:r["httpRequests"][17]["body"][0]["original"].update(acceptanceId=str(uuid.uuid4())),
+            lambda r:r["httpRequests"][19].update(status=200),
+            lambda r:r["httpRequests"][26].update(route=gate.PREFIX),
+        ):
+            row=signed_example();change(row)
+            with self.assertRaises((ValueError,KeyError,TypeError)):self.check(row)
